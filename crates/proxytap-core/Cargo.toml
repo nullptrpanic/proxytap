@@ -1,0 +1,22 @@
+[package]
+name = "proxytap-core"
+version = { workspace = true }
+edition = { workspace = true }
+
+[dependencies]
+base64 = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+proxytap-logger = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+shadowsocks = { workspace = true }
+shadowsocks-service = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+
+[dev-dependencies]
+shadowsocks-service = { version = "1.25.0", default-features = false, features = ["local", "local-http-rustls", "server", "aead-cipher", "aead-cipher-2022"] }

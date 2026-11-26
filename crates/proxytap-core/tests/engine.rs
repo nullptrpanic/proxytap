@@ -1,0 +1,88 @@
+use std::net::TcpListener;
+
+use proxytap_core::{
+    EndpointConfig, EngineStartSpec, LocalProxyEngine, ProxyEngine, ShadowsocksCipher,
+};
+
+#[test]
+fn start_rolls_back_http_server_when_pac_port_is_occupied() {
+    let pac_blocker = TcpListener::bind("127.0.0.1:0").unwrap();
+    let pac_port = pac_blocker.local_addr().unwrap().port();
+
+    let free_http = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_port = free_http.local_addr().unwrap().port();
+    drop(free_http);
+
+    let engine = LocalProxyEngine::new().unwrap();
+    let spec = EngineStartSpec {
+        http_listen_addr: "127.0.0.1".to_string(),
+        http_port,
+        pac_port,
+        endpoint: EndpointConfig {
+            host: "127.0.0.1".to_string(),
+            port: 8388,
+            cipher: ShadowsocksCipher::Aes256Gcm,
+            password: "secret".to_string(),
+        },
+        pac_script: "function FindProxyForURL(){return 'DIRECT';}".to_string(),
+    };
+
+    let err = engine.start(&spec);
+    assert!(err.is_err(), "start must fail when PAC port is occupied");
+    assert!(!engine.status().running);
+
+    // HTTP port MUST be released (rolled back), not leaked!
+    let rebound = TcpListener::bind(("127.0.0.1", http_port));
+    assert!(
+        rebound.is_ok(),
+        "HTTP proxy port should be released on partial-start rollback"
+    );
+
+    drop(pac_blocker);
+    engine.shutdown();
+}
+
+#[test]
+fn start_update_pac_and_stop_lifecycle_works() {
+    let engine = LocalProxyEngine::new().unwrap();
+    let spec = EngineStartSpec {
+        http_listen_addr: "127.0.0.1".to_string(),
+        http_port: 0,
+        pac_port: 0,
+        endpoint: EndpointConfig {
+            host: "127.0.0.1".to_string(),
+            port: 8388,
+            cipher: ShadowsocksCipher::Aes256Gcm,
+            password: "secret".to_string(),
+        },
+        pac_script: "v1-pac".to_string(),
+    };
+
+    let status = engine.start(&spec).expect("engine should start");
+    assert!(status.running);
+    let pac_addr = status.pac_addr.expect("pac_addr");
+    assert!(status.http_addr.is_some());
+
+    engine.update_pac_script("v2-pac".to_string());
+    let body = fetch_pac_sync(pac_addr);
+    assert_eq!(body, "v2-pac");
+
+    engine.stop();
+    assert!(!engine.status().running);
+    engine.shutdown();
+}
+
+fn fetch_pac_sync(addr: std::net::SocketAddr) -> String {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    write!(
+        stream,
+        "GET /proxy.pac HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    raw.split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_string())
+        .unwrap_or_default()
+}

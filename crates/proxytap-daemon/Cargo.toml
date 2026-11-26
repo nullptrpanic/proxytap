@@ -1,0 +1,20 @@
+[package]
+name = "proxytap-daemon"
+version = { workspace = true }
+edition = { workspace = true }
+
+[[bin]]
+name = "proxytap-daemon"
+path = "src/bin/proxytap-daemon.rs"
+
+[dependencies]
+block2 = { workspace = true }
+objc2 = { workspace = true }
+objc2-core-foundation = { workspace = true }
+objc2-foundation = { workspace = true }
+objc2-service-management = { workspace = true }
+objc2-system-configuration = { workspace = true }
+proxytap-logger = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

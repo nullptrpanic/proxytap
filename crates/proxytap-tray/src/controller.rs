@@ -1,0 +1,614 @@
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use chrono::Local;
+use proxytap_core::pac::{compile_rules, decode_gfwlist, generate_pac};
+use proxytap_core::{CoreError, EngineStartSpec, EngineStatus, ProxyEngine};
+use proxytap_daemon::{DaemonStatus, SysProxyClient, SysProxyError};
+use proxytap_logger::{
+    FileLogHandle, LOG_FILE_NAME, LoggerEntry, error, info, resolve_log_dir, warn,
+};
+use thiserror::Error;
+
+use crate::config::{
+    Config, ConfigError, ConfigStore, HttpConfig, PacConfig, ProxyMode, ServerConfig, SsUrlError,
+    parse_ss_url,
+};
+use crate::tray::{TrayServerItem, TraySnapshot};
+
+#[derive(Debug, Error)]
+pub enum ControllerError {
+    #[error("请先在「服务器设置」中添加并选择一个服务器")]
+    NoServerSelected,
+    #[error("未找到指定的服务器")]
+    ServerNotFound,
+    #[error("{0}")]
+    Config(#[from] ConfigError),
+    #[error("{0}")]
+    SsUrl(#[from] SsUrlError),
+    #[error("{0}")]
+    Core(#[from] CoreError),
+    #[error("{0}")]
+    SysProxy(#[from] SysProxyError),
+    #[error("读取或清理日志失败：{0}")]
+    LogIo(#[from] std::io::Error),
+    #[error("控制器状态锁异常")]
+    LockPoisoned,
+}
+
+pub trait SysProxyBackend: Send + Sync {
+    fn daemon_status(&self) -> DaemonStatus;
+    fn register_daemon(&self) -> Result<DaemonStatus, SysProxyError>;
+    fn open_login_items_settings(&self);
+    fn set_login_item(&self, enabled: bool) -> Result<(), SysProxyError>;
+    fn apply_pac(&self, pac_url: &str) -> Result<(), SysProxyError>;
+    fn apply_global(&self, host: &str, port: u16) -> Result<(), SysProxyError>;
+    fn clear_if_approved(&self) -> Result<(), SysProxyError>;
+}
+
+#[derive(Debug, Default)]
+pub struct RealSysProxyBackend {
+    client: SysProxyClient,
+}
+
+impl RealSysProxyBackend {
+    pub fn new() -> Self {
+        Self {
+            client: SysProxyClient::new(),
+        }
+    }
+}
+
+impl SysProxyBackend for RealSysProxyBackend {
+    fn daemon_status(&self) -> DaemonStatus {
+        self.client.daemon_status()
+    }
+
+    fn register_daemon(&self) -> Result<DaemonStatus, SysProxyError> {
+        self.client.register_daemon()
+    }
+
+    fn open_login_items_settings(&self) {
+        self.client.open_login_items_settings();
+    }
+
+    fn set_login_item(&self, enabled: bool) -> Result<(), SysProxyError> {
+        self.client.set_login_item(enabled)
+    }
+
+    fn apply_pac(&self, pac_url: &str) -> Result<(), SysProxyError> {
+        self.client.apply_pac(pac_url)
+    }
+
+    fn apply_global(&self, host: &str, port: u16) -> Result<(), SysProxyError> {
+        self.client.apply_global(host, port)
+    }
+
+    fn clear_if_approved(&self) -> Result<(), SysProxyError> {
+        self.client.clear_if_approved()
+    }
+}
+
+struct ControllerState {
+    config: Config,
+    helper_needs_approval: bool,
+}
+
+pub struct TrayAppController<E: ProxyEngine, B: SysProxyBackend> {
+    store: ConfigStore,
+    engine: Arc<E>,
+    sysproxy: Arc<B>,
+    log_handle: Option<FileLogHandle>,
+    state: Mutex<ControllerState>,
+}
+
+impl<E: ProxyEngine, B: SysProxyBackend> TrayAppController<E, B> {
+    pub fn new(
+        store: ConfigStore,
+        engine: Arc<E>,
+        sysproxy: Arc<B>,
+        log_handle: Option<FileLogHandle>,
+    ) -> Result<Self, ControllerError> {
+        let mut config = store.load()?;
+        if config.pac.rule_count == 0
+            && let Ok(text) = decode_gfwlist(&store.read_gfwlist_b64())
+        {
+            let rules = compile_rules(&text, &store.read_user_rules());
+            config.pac.rule_count = rules.rule_count();
+        }
+        Ok(Self {
+            store,
+            engine,
+            sysproxy,
+            log_handle,
+            state: Mutex::new(ControllerState {
+                config,
+                helper_needs_approval: false,
+            }),
+        })
+    }
+
+    pub fn config(&self) -> Config {
+        self.state
+            .lock()
+            .map(|s| s.config.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn engine_status(&self) -> EngineStatus {
+        self.engine.status()
+    }
+
+    pub fn tray_snapshot(&self) -> TraySnapshot {
+        let Ok(guard) = self.state.lock() else {
+            return TraySnapshot::default();
+        };
+        let cfg = &guard.config;
+        let selected_id = cfg.selected_server.as_deref();
+        let servers = cfg
+            .servers
+            .iter()
+            .map(|s| TrayServerItem {
+                id: s.id.clone(),
+                label: s.display_label(),
+                selected: selected_id == Some(s.id.as_str()),
+            })
+            .collect();
+        let selected_server_label = cfg.selected().map(ServerConfig::display_label);
+        TraySnapshot {
+            enabled: cfg.enabled,
+            mode: cfg.mode,
+            helper_needs_approval: cfg.enabled
+                && cfg.mode != ProxyMode::Manual
+                && guard.helper_needs_approval,
+            servers,
+            selected_server_label,
+        }
+    }
+
+    pub fn reconcile_on_launch(&self) -> Result<(), ControllerError> {
+        let cfg = self.config();
+        if !cfg.enabled {
+            return Ok(());
+        }
+        self.set_enabled(true)
+    }
+
+    pub fn set_enabled(&self, enabled: bool) -> Result<(), ControllerError> {
+        if !enabled {
+            {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .map_err(|_| ControllerError::LockPoisoned)?;
+                guard.config.enabled = false;
+                guard.helper_needs_approval = false;
+                self.store.save(&guard.config)?;
+            }
+            if let Err(err) = self.sysproxy.clear_if_approved() {
+                let entry = LoggerEntry::new().with_error(&err);
+                warn!(entry = entry, "clear system proxy on disable failed");
+            }
+            self.engine.stop();
+            info!("proxytap disabled");
+            return Ok(());
+        }
+
+        let cfg = self.config();
+        self.start_engine_or_rollback(&cfg)?;
+
+        let mode = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| ControllerError::LockPoisoned)?;
+            guard.config.enabled = true;
+            self.store.save(&guard.config)?;
+            guard.config.mode
+        };
+
+        self.apply_system_proxy_for_mode(mode, &self.config());
+        info!("proxytap enabled");
+        Ok(())
+    }
+
+    pub fn toggle_enabled(&self) -> Result<(), ControllerError> {
+        let next = !self.config().enabled;
+        self.set_enabled(next)
+    }
+
+    pub fn set_mode(&self, mode: ProxyMode) -> Result<(), ControllerError> {
+        let cfg = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| ControllerError::LockPoisoned)?;
+            guard.config.mode = mode;
+            if mode == ProxyMode::Manual {
+                guard.helper_needs_approval = false;
+            }
+            self.store.save(&guard.config)?;
+            guard.config.clone()
+        };
+
+        if cfg.enabled {
+            if mode == ProxyMode::Manual {
+                let _ = self.sysproxy.clear_if_approved();
+            } else {
+                self.apply_system_proxy_for_mode(mode, &cfg);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn select_server(&self, server_id: &str) -> Result<(), ControllerError> {
+        let cfg = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| ControllerError::LockPoisoned)?;
+            if !guard.config.servers.iter().any(|s| s.id == server_id) {
+                return Err(ControllerError::ServerNotFound);
+            }
+            guard.config.selected_server = Some(server_id.to_string());
+            self.store.save(&guard.config)?;
+            guard.config.clone()
+        };
+
+        if cfg.enabled {
+            self.start_engine_or_rollback(&cfg)?;
+        }
+        Ok(())
+    }
+
+    pub fn import_ss_url(&self, raw: &str) -> Result<ServerConfig, ControllerError> {
+        let server = parse_ss_url(raw)?;
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| ControllerError::LockPoisoned)?;
+        let should_select = guard.config.selected_server.is_none();
+        if should_select {
+            guard.config.selected_server = Some(server.id.clone());
+        }
+        guard.config.servers.push(server.clone());
+        self.store.save(&guard.config)?;
+        Ok(server)
+    }
+
+    pub fn save_servers(
+        &self,
+        servers: Vec<ServerConfig>,
+        selected_server: Option<String>,
+    ) -> Result<(), ControllerError> {
+        let (prev_enabled, cfg) = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| ControllerError::LockPoisoned)?;
+            let prev_enabled = guard.config.enabled;
+            let resolved_selected = selected_server
+                .filter(|id| servers.iter().any(|s| s.id == *id))
+                .or_else(|| servers.first().map(|s| s.id.clone()));
+            guard.config.servers = servers;
+            guard.config.selected_server = resolved_selected;
+            self.store.save(&guard.config)?;
+            (prev_enabled, guard.config.clone())
+        };
+
+        if prev_enabled {
+            if cfg.selected().is_some() {
+                self.start_engine_or_rollback(&cfg)?;
+            } else {
+                self.set_enabled(false)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn save_preferences(
+        &self,
+        http: HttpConfig,
+        pac: PacConfig,
+        log_dir: Option<String>,
+        log_max_size_mb: u64,
+        launch_at_login: bool,
+    ) -> Result<(), ControllerError> {
+        let normalized_log_dir = log_dir
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let (prev_cfg, next_cfg) = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| ControllerError::LockPoisoned)?;
+            let prev = guard.config.clone();
+            guard.config.http = http;
+            guard.config.pac.port = pac.port;
+            guard.config.pac.gfwlist_url = pac.gfwlist_url;
+            guard.config.log_dir = normalized_log_dir;
+            guard.config.log_max_size_mb = log_max_size_mb;
+            guard.config.launch_at_login = launch_at_login;
+            self.store.save(&guard.config)?;
+            (prev, guard.config.clone())
+        };
+
+        if prev_cfg.launch_at_login != next_cfg.launch_at_login
+            && let Err(err) = self.sysproxy.set_login_item(next_cfg.launch_at_login)
+        {
+            let entry = LoggerEntry::new().with_error(&err);
+            warn!(entry = entry, "failed to update login item");
+        }
+
+        if let Some(handle) = &self.log_handle {
+            let dir = resolve_log_dir(next_cfg.log_dir.as_deref());
+            handle.set_config(dir, next_cfg.log_max_size_bytes())?;
+        }
+
+        let network_changed =
+            prev_cfg.http != next_cfg.http || prev_cfg.pac.port != next_cfg.pac.port;
+        if next_cfg.enabled && network_changed {
+            self.start_engine_or_rollback(&next_cfg)?;
+            if next_cfg.mode != ProxyMode::Manual {
+                self.apply_system_proxy_for_mode(next_cfg.mode, &next_cfg);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn get_user_rules(&self) -> String {
+        self.store.read_user_rules()
+    }
+
+    pub fn set_user_rules(&self, text: &str) -> Result<usize, ControllerError> {
+        self.store.write_user_rules(text)?;
+        let (pac_js, rule_count, cfg) = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| ControllerError::LockPoisoned)?;
+            let (pac_js, rule_count) = self.compile_pac_for(&guard.config);
+            guard.config.pac.rule_count = rule_count;
+            self.store.save(&guard.config)?;
+            (pac_js, rule_count, guard.config.clone())
+        };
+        self.engine.update_pac_script(pac_js);
+        if cfg.enabled
+            && cfg.mode == ProxyMode::Pac
+            && self.sysproxy.daemon_status() == DaemonStatus::Enabled
+        {
+            let _ = self
+                .sysproxy
+                .apply_pac(&pac_url_with_timestamp(cfg.pac.port));
+        }
+        Ok(rule_count)
+    }
+
+    pub fn update_gfwlist(&self) -> Result<(String, usize), ControllerError> {
+        let cfg = self.config();
+        let proxy_url = if self.engine.status().running {
+            Some(format!(
+                "http://{}:{}",
+                cfg.effective_http_connect_host(),
+                cfg.http.port
+            ))
+        } else {
+            None
+        };
+
+        let raw_b64 = self
+            .engine
+            .fetch_gfwlist(&cfg.pac.gfwlist_url, proxy_url.as_deref())?;
+        self.store.write_gfwlist_b64(&raw_b64)?;
+
+        let timestamp = Local::now().format("%Y-%m-%d %H:%M").to_string();
+        let (pac_js, rule_count, updated_cfg) = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| ControllerError::LockPoisoned)?;
+            let (pac_js, rule_count) = self.compile_pac_for(&guard.config);
+            guard.config.pac.last_updated = Some(timestamp.clone());
+            guard.config.pac.rule_count = rule_count;
+            self.store.save(&guard.config)?;
+            (pac_js, rule_count, guard.config.clone())
+        };
+
+        self.engine.update_pac_script(pac_js);
+        if updated_cfg.enabled
+            && updated_cfg.mode == ProxyMode::Pac
+            && self.sysproxy.daemon_status() == DaemonStatus::Enabled
+        {
+            let _ = self
+                .sysproxy
+                .apply_pac(&pac_url_with_timestamp(updated_cfg.pac.port));
+        }
+
+        Ok((timestamp, rule_count))
+    }
+
+    pub fn refresh_helper_status(&self) {
+        let (enabled, mode, was_pending, cfg) = {
+            let Ok(guard) = self.state.lock() else {
+                return;
+            };
+            (
+                guard.config.enabled,
+                guard.config.mode,
+                guard.helper_needs_approval,
+                guard.config.clone(),
+            )
+        };
+
+        if !enabled || mode == ProxyMode::Manual {
+            if let Ok(mut guard) = self.state.lock() {
+                guard.helper_needs_approval = false;
+            }
+            return;
+        }
+
+        let status = self.sysproxy.daemon_status();
+        if status == DaemonStatus::Enabled {
+            if was_pending {
+                let res = self.apply_to_enabled_daemon(mode, &cfg);
+                if let Ok(mut guard) = self.state.lock() {
+                    guard.helper_needs_approval = res.is_err();
+                }
+            } else if let Ok(mut guard) = self.state.lock() {
+                guard.helper_needs_approval = false;
+            }
+        } else if let Ok(mut guard) = self.state.lock() {
+            guard.helper_needs_approval = true;
+        }
+    }
+
+    pub fn open_approval_settings(&self) {
+        self.sysproxy.open_login_items_settings();
+    }
+
+    pub fn shell_export_command(&self) -> String {
+        self.config().shell_export_command()
+    }
+
+    pub fn log_size_bytes(&self) -> u64 {
+        if let Some(handle) = &self.log_handle {
+            return handle.size_bytes();
+        }
+        let path = self.log_path();
+        std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+    }
+
+    pub fn clear_logs(&self) -> Result<(), ControllerError> {
+        if let Some(handle) = &self.log_handle {
+            handle.clear()?;
+        } else {
+            let path = self.log_path();
+            if path.exists() {
+                std::fs::write(path, b"")?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn log_path(&self) -> PathBuf {
+        if let Some(handle) = &self.log_handle {
+            return handle.log_path();
+        }
+        let cfg = self.config();
+        resolve_log_dir(cfg.log_dir.as_deref()).join(LOG_FILE_NAME)
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.sysproxy.clear_if_approved();
+        self.engine.shutdown();
+    }
+
+    fn start_engine_or_rollback(&self, cfg: &Config) -> Result<(), ControllerError> {
+        let spec = self.build_start_spec(cfg)?;
+        if let Err(err) = self.engine.start(&spec) {
+            {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .map_err(|_| ControllerError::LockPoisoned)?;
+                guard.config.enabled = false;
+                guard.helper_needs_approval = false;
+                let _ = self.store.save(&guard.config);
+            }
+            let _ = self.sysproxy.clear_if_approved();
+            let entry = LoggerEntry::new().with_error(&err);
+            error!(
+                entry = entry,
+                "engine start failed; rolled back to off and cleared system proxy"
+            );
+            return Err(ControllerError::Core(err));
+        }
+        Ok(())
+    }
+
+    fn build_start_spec(&self, cfg: &Config) -> Result<EngineStartSpec, ControllerError> {
+        let server = cfg.selected().ok_or(ControllerError::NoServerSelected)?;
+        let (pac_script, _) = self.compile_pac_for(cfg);
+        Ok(EngineStartSpec {
+            http_listen_addr: cfg.http.listen_addr.clone(),
+            http_port: cfg.http.port,
+            pac_port: cfg.pac.port,
+            endpoint: server.to_endpoint(),
+            pac_script,
+        })
+    }
+
+    fn compile_pac_for(&self, cfg: &Config) -> (String, usize) {
+        let gfwlist_text = decode_gfwlist(&self.store.read_gfwlist_b64()).unwrap_or_default();
+        let user_rules = self.store.read_user_rules();
+        let compiled = compile_rules(&gfwlist_text, &user_rules);
+        let pac_js = generate_pac(&compiled, &cfg.http.listen_addr, cfg.http.port);
+        (pac_js, compiled.rule_count())
+    }
+
+    fn apply_system_proxy_for_mode(&self, mode: ProxyMode, cfg: &Config) {
+        if mode == ProxyMode::Manual {
+            if let Ok(mut guard) = self.state.lock() {
+                guard.helper_needs_approval = false;
+            }
+            return;
+        }
+
+        let mut status = self.sysproxy.daemon_status();
+        if status != DaemonStatus::Enabled {
+            match self.sysproxy.register_daemon() {
+                Ok(next_status) => status = next_status,
+                Err(err) => {
+                    let entry = LoggerEntry::new().with_error(&err);
+                    warn!(
+                        entry = entry,
+                        "daemon registration failed; degrading to local mode"
+                    );
+                    if let Ok(mut guard) = self.state.lock() {
+                        guard.helper_needs_approval = true;
+                    }
+                    return;
+                }
+            }
+        }
+
+        if status != DaemonStatus::Enabled {
+            if let Ok(mut guard) = self.state.lock() {
+                guard.helper_needs_approval = true;
+            }
+            return;
+        }
+
+        let apply_res = self.apply_to_enabled_daemon(mode, cfg);
+        if let Ok(mut guard) = self.state.lock() {
+            guard.helper_needs_approval = apply_res.is_err();
+        }
+    }
+
+    fn apply_to_enabled_daemon(&self, mode: ProxyMode, cfg: &Config) -> Result<(), SysProxyError> {
+        let res = match mode {
+            ProxyMode::Pac => self
+                .sysproxy
+                .apply_pac(&pac_url_with_timestamp(cfg.pac.port)),
+            ProxyMode::Global => self
+                .sysproxy
+                .apply_global(&cfg.http.listen_addr, cfg.http.port),
+            ProxyMode::Manual => Ok(()),
+        };
+        if let Err(ref err) = res {
+            let entry = LoggerEntry::new().with_error(err);
+            warn!(entry = entry, "failed to apply system proxy via daemon");
+        }
+        res
+    }
+}
+
+pub fn pac_url_with_timestamp(pac_port: u16) -> String {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("http://127.0.0.1:{pac_port}/proxy.pac?t={ts}")
+}

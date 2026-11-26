@@ -1,0 +1,177 @@
+use proxytap_core::pac::effective_connect_host;
+use proxytap_core::{EndpointConfig, ShadowsocksCipher};
+use serde::{Deserialize, Serialize};
+
+pub type CipherMethod = ShadowsocksCipher;
+
+pub const DEFAULT_GFWLIST_URL: &str =
+    "https://raw.githubusercontent.com/gfwlist/gfwlist/master/gfwlist.txt";
+pub const DEFAULT_LOG_MAX_SIZE_MB: u64 = 10;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyMode {
+    #[default]
+    Pac,
+    Global,
+    Manual,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerConfig {
+    pub id: String,
+    pub remark: String,
+    pub host: String,
+    pub port: u16,
+    pub method: CipherMethod,
+    pub password: String,
+}
+
+impl ServerConfig {
+    pub fn display_label(&self) -> String {
+        let trimmed = self.remark.trim();
+        if trimmed.is_empty() {
+            format_host_port(&self.host, self.port)
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    pub fn to_endpoint(&self) -> EndpointConfig {
+        EndpointConfig {
+            host: self.host.clone(),
+            port: self.port,
+            cipher: self.method,
+            password: self.password.clone(),
+        }
+    }
+}
+
+pub fn format_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpConfig {
+    #[serde(default = "default_listen_addr")]
+    pub listen_addr: String,
+    #[serde(default = "default_http_port")]
+    pub port: u16,
+}
+
+impl Default for HttpConfig {
+    fn default() -> Self {
+        Self {
+            listen_addr: default_listen_addr(),
+            port: default_http_port(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PacConfig {
+    #[serde(default = "default_pac_port")]
+    pub port: u16,
+    #[serde(default = "default_gfwlist_url")]
+    pub gfwlist_url: String,
+    #[serde(default)]
+    pub last_updated: Option<String>,
+    #[serde(default)]
+    pub rule_count: usize,
+}
+
+impl Default for PacConfig {
+    fn default() -> Self {
+        Self {
+            port: default_pac_port(),
+            gfwlist_url: default_gfwlist_url(),
+            last_updated: None,
+            rule_count: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Config {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub mode: ProxyMode,
+    #[serde(default)]
+    pub selected_server: Option<String>,
+    #[serde(default)]
+    pub servers: Vec<ServerConfig>,
+    #[serde(default)]
+    pub http: HttpConfig,
+    #[serde(default)]
+    pub pac: PacConfig,
+    #[serde(default)]
+    pub log_dir: Option<String>,
+    #[serde(default = "default_log_max_size_mb")]
+    pub log_max_size_mb: u64,
+    #[serde(default)]
+    pub launch_at_login: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: ProxyMode::Pac,
+            selected_server: None,
+            servers: Vec::new(),
+            http: HttpConfig::default(),
+            pac: PacConfig::default(),
+            log_dir: None,
+            log_max_size_mb: default_log_max_size_mb(),
+            launch_at_login: false,
+        }
+    }
+}
+
+impl Config {
+    pub fn selected(&self) -> Option<&ServerConfig> {
+        let id = self.selected_server.as_deref()?;
+        self.servers.iter().find(|s| s.id == id)
+    }
+
+    pub fn effective_http_connect_host(&self) -> &str {
+        effective_connect_host(&self.http.listen_addr)
+    }
+
+    pub fn shell_export_command(&self) -> String {
+        let host = self.effective_http_connect_host();
+        let port = self.http.port;
+        format!(
+            "export http_proxy=http://{host}:{port} https_proxy=http://{host}:{port} all_proxy=http://{host}:{port}"
+        )
+    }
+
+    pub fn log_max_size_bytes(&self) -> u64 {
+        self.log_max_size_mb.saturating_mul(1024 * 1024)
+    }
+}
+
+fn default_listen_addr() -> String {
+    "127.0.0.1".to_string()
+}
+
+fn default_http_port() -> u16 {
+    1087
+}
+
+fn default_pac_port() -> u16 {
+    1089
+}
+
+fn default_gfwlist_url() -> String {
+    DEFAULT_GFWLIST_URL.to_string()
+}
+
+fn default_log_max_size_mb() -> u64 {
+    DEFAULT_LOG_MAX_SIZE_MB
+}

@@ -1,8 +1,10 @@
 #![deny(unused)]
 
 mod entry;
+mod file_sink;
 use chrono::Local;
 pub use entry::*;
+pub use file_sink::*;
 pub use log;
 pub use log::LevelFilter;
 use log::kv::{Key, Value};
@@ -12,31 +14,30 @@ use std::io;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
-pub use crate::{debug, error, info, output, warn};
 const ENTRY_KEY: &str = "entry";
 
 #[macro_export]
 macro_rules! info {
-    (entry = $entry:expr, $($arg:tt)+) => ($crate::logger::log::log!($crate::logger::log::Level::Info, entry=$entry; $($arg)+));
-    ($($arg:tt)+) => ($crate::logger::log::log!($crate::logger::log::Level::Info, $($arg)+))
+    (entry = $entry:expr, $($arg:tt)+) => ($crate::log::log!($crate::log::Level::Info, entry=$entry; $($arg)+));
+    ($($arg:tt)+) => ($crate::log::log!($crate::log::Level::Info, $($arg)+))
 }
 
 #[macro_export]
 macro_rules! debug {
-    (entry = $entry:expr, $($arg:tt)+) => ($crate::logger::log::log!($crate::logger::log::Level::Debug, entry=$entry; $($arg)+));
-    ($($arg:tt)+) => ($crate::logger::log::log!($crate::logger::log::Level::Debug, $($arg)+))
+    (entry = $entry:expr, $($arg:tt)+) => ($crate::log::log!($crate::log::Level::Debug, entry=$entry; $($arg)+));
+    ($($arg:tt)+) => ($crate::log::log!($crate::log::Level::Debug, $($arg)+))
 }
 
 #[macro_export]
 macro_rules! warn {
-    (entry = $entry:expr, $($arg:tt)+) => ($crate::logger::log::log!($crate::logger::log::Level::Warn, entry=$entry; $($arg)+));
-    ($($arg:tt)+) => ($crate::logger::log::log!($crate::logger::log::Level::Warn, $($arg)+))
+    (entry = $entry:expr, $($arg:tt)+) => ($crate::log::log!($crate::log::Level::Warn, entry=$entry; $($arg)+));
+    ($($arg:tt)+) => ($crate::log::log!($crate::log::Level::Warn, $($arg)+))
 }
 
 #[macro_export]
 macro_rules! error {
-    (entry = $entry:expr, $($arg:tt)+) => ($crate::logger::log::log!($crate::logger::log::Level::Error, entry=$entry; $($arg)+));
-    ($($arg:tt)+) => ($crate::logger::log::log!($crate::logger::log::Level::Error, $($arg)+))
+    (entry = $entry:expr, $($arg:tt)+) => ($crate::log::log!($crate::log::Level::Error, entry=$entry; $($arg)+));
+    ($($arg:tt)+) => ($crate::log::log!($crate::log::Level::Error, $($arg)+))
 }
 
 #[macro_export]
@@ -45,9 +46,9 @@ macro_rules! output {
         {
             let entry = $entry;
             if entry.is_error() {
-                $crate::logger::log::log!($crate::logger::log::Level::Error, entry=entry; $($arg)+)
+                $crate::log::log!($crate::log::Level::Error, entry=entry; $($arg)+)
             } else {
-                $crate::logger::log::log!($crate::logger::log::Level::Info, entry=entry; $($arg)+)
+                $crate::log::log!($crate::log::Level::Info, entry=entry; $($arg)+)
             }
         }
     };
@@ -123,7 +124,7 @@ impl<W: Send + Write> log::Log for JLogger<W> {
             } else {
                 serde_json::to_string(&RecordEx { record })
             };
-            let line = result.unwrap_or_else(|err| {
+            let mut line = result.unwrap_or_else(|err| {
                 serde_json::to_string(&RecordFallback {
                     record: RecordEx { record },
                     logger_error: err.to_string(),
@@ -132,7 +133,8 @@ impl<W: Send + Write> log::Log for JLogger<W> {
                     "{\"message\":\"logger serialization failed\",\"level\":\"ERROR\"}".to_string()
                 })
             });
-            let _ = writeln!(guard, "{}", line);
+            line.push('\n');
+            let _ = guard.write_all(line.as_bytes());
         }
     }
 

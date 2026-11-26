@@ -1,0 +1,24 @@
+[package]
+name = "proxytap-tray"
+version = { workspace = true }
+edition = { workspace = true }
+
+[dependencies]
+async-channel = { workspace = true }
+base64 = { workspace = true }
+chrono = { workspace = true }
+objc2 = { workspace = true }
+objc2-app-kit = { workspace = true }
+objc2-core-foundation = { workspace = true }
+objc2-foundation = { workspace = true }
+percent-encoding = { workspace = true }
+proxytap-core = { workspace = true }
+proxytap-daemon = { workspace = true }
+proxytap-logger = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -1,0 +1,191 @@
+use std::net::SocketAddr;
+use std::process::Command;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use http_body_util::Full;
+use hyper::body::Bytes;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Request, Response};
+use hyper_util::rt::TokioIo;
+use tokio::net::TcpListener;
+
+use proxytap_core::pac::{
+    BUNDLED_GFWLIST_B64, PacServer, compile_rules, decode_gfwlist, fetch_gfwlist, generate_pac,
+};
+
+#[test]
+fn bundled_gfwlist_decodes_and_compiles_thousands_of_domains() {
+    let text = decode_gfwlist(BUNDLED_GFWLIST_B64).expect("bundled gfwlist must decode");
+    assert!(text.contains("[AutoProxy"));
+    let rules = compile_rules(&text, "");
+    assert!(
+        rules.proxy_domains.len() > 1000,
+        "expected >1000 proxy domains, got {}",
+        rules.proxy_domains.len()
+    );
+    assert!(rules.proxy_domains.contains("google.com"));
+}
+
+#[test]
+fn compile_rules_applies_precedence_and_skips_regex_and_keywords() {
+    let gfwlist = "\
+[AutoProxy 0.2.9]
+! comment line
+||blocked.com
+@@||allowed.cn
+|https://port-site.org:8443/a/b?q=1
+/^https?:\\/\\/regex\\.example/
+plainkeyword
+";
+    let user_rules = "\
+! user overrides
+@@||sub.blocked.com
+||allowed.cn
+.dot-domain.net
+";
+
+    let compiled = compile_rules(gfwlist, user_rules);
+    assert!(compiled.proxy_domains.contains("blocked.com"));
+    assert!(compiled.direct_domains.contains("sub.blocked.com"));
+    assert!(compiled.proxy_domains.contains("allowed.cn"));
+    assert!(
+        !compiled.direct_domains.contains("allowed.cn"),
+        "user proxy rule must override GFWList @@ exception"
+    );
+    assert!(compiled.proxy_domains.contains("port-site.org"));
+    assert!(compiled.proxy_domains.contains("dot-domain.net"));
+    assert_eq!(compiled.skipped_count, 2);
+}
+
+#[test]
+fn generate_pac_rewrites_wildcard_host_and_evaluates_correctly_in_jxa() {
+    let gfwlist = "||blocked.com\n@@||allowed.cn\n";
+    let user = "@@||sub.blocked.com\n||allowed.cn\n";
+    let compiled = compile_rules(gfwlist, user);
+    let pac = generate_pac(&compiled, "0.0.0.0", 1087);
+
+    assert!(pac.contains("PROXY 127.0.0.1:1087; DIRECT"));
+    assert!(!pac.contains("0.0.0.0"));
+
+    // Actually execute FindProxyForURL using macOS JavaScript for Automation (osascript).
+    let script = format!(
+        "{pac}\n\
+         const out = [\n\
+           FindProxyForURL('https://api.blocked.com/v1', 'api.blocked.com'),\n\
+           FindProxyForURL('https://sub.blocked.com/', 'sub.blocked.com'),\n\
+           FindProxyForURL('https://deep.sub.blocked.com/', 'deep.sub.blocked.com'),\n\
+           FindProxyForURL('https://allowed.cn/', 'allowed.cn'),\n\
+           FindProxyForURL('https://example.local/', 'example.local'),\n\
+           FindProxyForURL('http://127.0.0.1:8080/', '127.0.0.1')\n\
+         ];\n\
+         JSON.stringify(out);\n"
+    );
+
+    let output = Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", &script])
+        .output()
+        .expect("osascript must run on macOS");
+    assert!(
+        output.status.success(),
+        "osascript failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let results: Vec<String> = serde_json::from_str(&stdout).expect("valid JSON output");
+    assert_eq!(
+        results,
+        vec![
+            "PROXY 127.0.0.1:1087; DIRECT",
+            "DIRECT",
+            "DIRECT",
+            "PROXY 127.0.0.1:1087; DIRECT",
+            "DIRECT",
+            "DIRECT",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn pac_server_serves_content_type_and_hot_swaps_script() {
+    let server = PacServer::start(0, "pac-v1".to_string())
+        .await
+        .expect("start pac server");
+    let addr = server.local_addr();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let resp = client
+        .get(format!("http://{addr}/proxy.pac?t=12345"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/x-ns-proxy-autoconfig")
+    );
+    assert_eq!(resp.text().await.unwrap(), "pac-v1");
+
+    server.update_pac("pac-v2".to_string());
+    let resp2 = client
+        .get(format!("http://{addr}/proxy.pac"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp2.text().await.unwrap(), "pac-v2");
+
+    let resp404 = client
+        .get(format!("http://{addr}/other"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp404.status(), 404);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn fetch_gfwlist_downloads_and_rejects_invalid_base64() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let valid_b64 = STANDARD.encode("[AutoProxy 0.2.9]\n||example.org\n");
+    let valid_clone = valid_b64.clone();
+
+    let task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let valid_body = valid_clone.clone();
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |req: Request<hyper::body::Incoming>| {
+                            let body = if req.uri().path() == "/ok" {
+                                valid_body.clone()
+                            } else {
+                                "!!!not-valid-base64!!!".to_string()
+                            };
+                            async move {
+                                Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::from(body))))
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let ok = fetch_gfwlist(&format!("http://{addr}/ok"), None)
+        .await
+        .expect("valid base64 should succeed");
+    assert_eq!(ok.trim(), valid_b64);
+
+    let err = fetch_gfwlist(&format!("http://{addr}/bad"), None).await;
+    assert!(err.is_err());
+
+    task.abort();
+}

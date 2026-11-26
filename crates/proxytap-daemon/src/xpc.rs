@@ -1,0 +1,231 @@
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ptr;
+
+use block2::{Block, RcBlock};
+use proxytap_logger::{LoggerEntry, error, info, warn};
+
+use crate::mutation::build_patch;
+use crate::sc_prefs::apply_patch_to_system;
+use crate::{
+    APP_BUNDLE_ID, DAEMON_LABEL, DAEMON_VERSION, DaemonRequest, DaemonResponse, SysProxyError,
+    TEAM_ID,
+};
+
+type XpcObject = *mut c_void;
+type XpcConnection = *mut c_void;
+type XpcType = *const c_void;
+type DispatchQueue = *mut c_void;
+
+const XPC_CONNECTION_MACH_SERVICE_LISTENER: u64 = 1 << 0;
+const XPC_CONNECTION_MACH_SERVICE_PRIVILEGED: u64 = 1 << 1;
+const PAYLOAD_KEY: &[u8] = b"payload\0";
+
+#[link(name = "System", kind = "dylib")]
+unsafe extern "C" {
+    static _xpc_type_connection: c_void;
+    static _xpc_type_dictionary: c_void;
+    static _xpc_type_error: c_void;
+
+    fn xpc_connection_create_mach_service(
+        name: *const c_char,
+        targetq: DispatchQueue,
+        flags: u64,
+    ) -> XpcConnection;
+    fn xpc_connection_set_event_handler(
+        connection: XpcConnection,
+        handler: &Block<dyn Fn(XpcObject)>,
+    );
+    fn xpc_connection_set_peer_code_signing_requirement(
+        connection: XpcConnection,
+        requirement: *const c_char,
+    ) -> c_int;
+    fn xpc_connection_resume(connection: XpcConnection);
+    fn xpc_connection_cancel(connection: XpcConnection);
+    fn xpc_connection_send_message(connection: XpcConnection, message: XpcObject);
+    fn xpc_connection_send_message_with_reply_sync(
+        connection: XpcConnection,
+        message: XpcObject,
+    ) -> XpcObject;
+
+    fn xpc_dictionary_create(
+        keys: *const *const c_char,
+        values: *const XpcObject,
+        count: usize,
+    ) -> XpcObject;
+    fn xpc_dictionary_create_reply(original: XpcObject) -> XpcObject;
+    fn xpc_dictionary_set_string(xdict: XpcObject, key: *const c_char, string: *const c_char);
+    fn xpc_dictionary_get_string(xdict: XpcObject, key: *const c_char) -> *const c_char;
+    fn xpc_get_type(object: XpcObject) -> XpcType;
+    fn xpc_release(object: XpcObject);
+
+    fn dispatch_main() -> !;
+}
+
+fn xpc_type_connection() -> XpcType {
+    ptr::addr_of!(_xpc_type_connection)
+}
+
+fn xpc_type_dictionary() -> XpcType {
+    ptr::addr_of!(_xpc_type_dictionary)
+}
+
+fn xpc_type_error() -> XpcType {
+    ptr::addr_of!(_xpc_type_error)
+}
+
+pub fn send_request(req: &DaemonRequest) -> Result<DaemonResponse, SysProxyError> {
+    let payload_json = serde_json::to_string(req)?;
+    let c_payload = CString::new(payload_json)
+        .map_err(|_| SysProxyError::Xpc("请求 JSON 包含非法空字节".to_string()))?;
+    let c_service = CString::new(DAEMON_LABEL)
+        .map_err(|_| SysProxyError::Xpc("无效的 Mach 服务名".to_string()))?;
+
+    unsafe {
+        let conn = xpc_connection_create_mach_service(
+            c_service.as_ptr(),
+            ptr::null_mut(),
+            XPC_CONNECTION_MACH_SERVICE_PRIVILEGED,
+        );
+        if conn.is_null() {
+            return Err(SysProxyError::Xpc("创建 XPC 连接失败".to_string()));
+        }
+
+        let noop = RcBlock::new(|_event: XpcObject| {});
+        xpc_connection_set_event_handler(conn, &noop);
+        xpc_connection_resume(conn);
+
+        let msg = xpc_dictionary_create(ptr::null(), ptr::null(), 0);
+        xpc_dictionary_set_string(msg, PAYLOAD_KEY.as_ptr().cast(), c_payload.as_ptr());
+
+        let reply = xpc_connection_send_message_with_reply_sync(conn, msg);
+        xpc_release(msg);
+
+        let result = parse_reply(reply);
+
+        if !reply.is_null() {
+            xpc_release(reply);
+        }
+        xpc_connection_cancel(conn);
+        xpc_release(conn);
+        result
+    }
+}
+
+unsafe fn parse_reply(reply: XpcObject) -> Result<DaemonResponse, SysProxyError> {
+    if reply.is_null() {
+        return Err(SysProxyError::Xpc("未收到后台服务响应".to_string()));
+    }
+    let kind = unsafe { xpc_get_type(reply) };
+    if kind == xpc_type_error() {
+        return Err(SysProxyError::Xpc(
+            "后台服务未运行、尚未批准或签名校验未通过".to_string(),
+        ));
+    }
+    if kind != xpc_type_dictionary() {
+        return Err(SysProxyError::Xpc("后台服务返回了未知响应类型".to_string()));
+    }
+    let raw = unsafe { xpc_dictionary_get_string(reply, PAYLOAD_KEY.as_ptr().cast()) };
+    if raw.is_null() {
+        return Err(SysProxyError::Xpc("后台服务响应缺少 payload".to_string()));
+    }
+    let text = unsafe { CStr::from_ptr(raw) }
+        .to_str()
+        .map_err(|e| SysProxyError::Xpc(format!("响应非 UTF-8：{e}")))?;
+    let resp: DaemonResponse = serde_json::from_str(text)?;
+    Ok(resp)
+}
+
+pub fn run_daemon_server() -> ! {
+    let c_service = CString::new(DAEMON_LABEL).expect("valid daemon label");
+    let requirement_str = format!(
+        "identifier \"{APP_BUNDLE_ID}\" and anchor apple generic and certificate leaf[subject.OU] = \"{TEAM_ID}\""
+    );
+    let c_requirement = CString::new(requirement_str).expect("valid signing requirement");
+
+    unsafe {
+        let listener = xpc_connection_create_mach_service(
+            c_service.as_ptr(),
+            ptr::null_mut(),
+            XPC_CONNECTION_MACH_SERVICE_LISTENER,
+        );
+        assert!(!listener.is_null(), "failed to create XPC Mach listener");
+
+        let listener_handler = RcBlock::new(move |event: XpcObject| {
+            if event.is_null() {
+                return;
+            }
+            if xpc_get_type(event) != xpc_type_connection() {
+                warn!("xpc listener received non-connection event");
+                return;
+            }
+
+            let peer = event;
+            let rc = xpc_connection_set_peer_code_signing_requirement(peer, c_requirement.as_ptr());
+            if rc != 0 {
+                let entry = LoggerEntry::new().with_entry("code", rc);
+                error!(entry = entry, "failed to set peer code signing requirement");
+                xpc_connection_cancel(peer);
+                return;
+            }
+
+            let peer_handler = RcBlock::new(move |msg: XpcObject| {
+                if msg.is_null() || xpc_get_type(msg) != xpc_type_dictionary() {
+                    return;
+                }
+                let response = handle_message(msg);
+                let reply = xpc_dictionary_create_reply(msg);
+                if reply.is_null() {
+                    return;
+                }
+                if let Ok(json) = serde_json::to_string(&response)
+                    && let Ok(c_json) = CString::new(json)
+                {
+                    xpc_dictionary_set_string(reply, PAYLOAD_KEY.as_ptr().cast(), c_json.as_ptr());
+                }
+                xpc_connection_send_message(peer, reply);
+                xpc_release(reply);
+            });
+
+            xpc_connection_set_event_handler(peer, &peer_handler);
+            xpc_connection_resume(peer);
+        });
+
+        xpc_connection_set_event_handler(listener, &listener_handler);
+        xpc_connection_resume(listener);
+
+        let entry = LoggerEntry::new()
+            .with_entry("service", DAEMON_LABEL)
+            .with_entry("version", DAEMON_VERSION);
+        info!(entry = entry, "proxytap-daemon listening on mach service");
+
+        // Leak block handles intentionally because dispatch_main() never returns.
+        std::mem::forget(listener_handler);
+        dispatch_main();
+    }
+}
+
+unsafe fn handle_message(msg: XpcObject) -> DaemonResponse {
+    let raw = unsafe { xpc_dictionary_get_string(msg, PAYLOAD_KEY.as_ptr().cast()) };
+    if raw.is_null() {
+        return DaemonResponse::err("缺少 payload 字段");
+    }
+    let Ok(text) = unsafe { CStr::from_ptr(raw) }.to_str() else {
+        return DaemonResponse::err("payload 不是有效的 UTF-8");
+    };
+    let req: DaemonRequest = match serde_json::from_str(text) {
+        Ok(r) => r,
+        Err(err) => return DaemonResponse::err(format!("解析请求失败：{err}")),
+    };
+
+    match req {
+        DaemonRequest::Version => DaemonResponse::ok_with_version(DAEMON_VERSION),
+        other => match build_patch(&other).and_then(|patch| apply_patch_to_system(&patch)) {
+            Ok(_) => DaemonResponse::ok(),
+            Err(err) => {
+                let entry = LoggerEntry::new().with_error(&err);
+                error!(entry = entry, "daemon failed to apply system proxy");
+                DaemonResponse::err(err.to_string())
+            }
+        },
+    }
+}

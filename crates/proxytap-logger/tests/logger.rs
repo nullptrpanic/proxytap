@@ -49,40 +49,40 @@ impl Serialize for BrokenValue {
 #[test]
 fn logger_macros_are_available_from_logger_module() {
     let writer = SharedWriter::new();
-    proxytap::logger::init(writer.clone(), proxytap::logger::LevelFilter::Debug).unwrap();
+    proxytap_logger::init(writer.clone(), proxytap_logger::LevelFilter::Debug).unwrap();
 
-    proxytap::logger::info!("node started");
-    proxytap::logger::debug!("run {}", 1);
-    proxytap::logger::warn!("flow {} slow", 2);
+    proxytap_logger::info!("node started");
+    proxytap_logger::debug!("run {}", 1);
+    proxytap_logger::warn!("flow {} slow", 2);
 
     let second_writer = SharedWriter::new();
     assert!(
-        proxytap::logger::init(second_writer.clone(), proxytap::logger::LevelFilter::Error).is_ok()
+        proxytap_logger::init(second_writer.clone(), proxytap_logger::LevelFilter::Error).is_ok()
     );
 
-    proxytap::logger::debug!("still debug");
+    proxytap_logger::debug!("still debug");
 
     let arguments = format_args!("external record");
-    let record = proxytap::logger::log::Record::builder()
+    let record = proxytap_logger::log::Record::builder()
         .args(arguments)
-        .level(proxytap::logger::log::Level::Warn)
+        .level(proxytap_logger::log::Level::Warn)
         .file(Some("external.rs"))
         .line(Some(7))
         .build();
-    proxytap::logger::log::logger().log(&record);
+    proxytap_logger::log::logger().log(&record);
 
     let arguments = format_args!("workspace record");
-    let record = proxytap::logger::log::Record::builder()
+    let record = proxytap_logger::log::Record::builder()
         .args(arguments)
-        .level(proxytap::logger::log::Level::Info)
+        .level(proxytap_logger::log::Level::Info)
         .file(Some("crates/proxytap-core/src/lib.rs"))
         .build();
-    proxytap::logger::log::logger().log(&record);
+    proxytap_logger::log::logger().log(&record);
 
-    let entry = proxytap::logger::LoggerEntry::new().with_entry("bad", BrokenValue);
-    proxytap::logger::info!(entry = entry, "bad entry");
+    let entry = proxytap_logger::LoggerEntry::new().with_entry("bad", BrokenValue);
+    proxytap_logger::info!(entry = entry, "bad entry");
 
-    let entry = proxytap::logger::LoggerEntry::default()
+    let entry = proxytap_logger::LoggerEntry::default()
         .with_entry("first", 1_u32)
         .with_entry("second", "two");
     assert!(!entry.is_error());
@@ -90,12 +90,12 @@ fn logger_macros_are_available_from_logger_module() {
         serde_json::to_value(entry.clone()).unwrap(),
         serde_json::json!({"first": 1, "second": "two"})
     );
-    proxytap::logger::output!(entry = entry, "structured output");
+    proxytap_logger::output!(entry = entry, "structured output");
 
-    let error_entry = proxytap::logger::LoggerEntry::new().with_error("broken");
+    let error_entry = proxytap_logger::LoggerEntry::new().with_error("broken");
     assert!(error_entry.is_error());
-    proxytap::logger::output!(entry = error_entry, "failed output");
-    proxytap::logger::log::logger().flush();
+    proxytap_logger::output!(entry = error_entry, "failed output");
+    proxytap_logger::log::logger().flush();
 
     let content = writer.content();
     assert!(content.contains("\"level\":\"INFO\""));

@@ -1,0 +1,173 @@
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+use thiserror::Error;
+use tokio::runtime::{Builder, Runtime};
+
+use crate::pac::{PacError, PacServer, fetch_gfwlist as fetch_gfwlist_async};
+use crate::shadowsocks::{EndpointConfig, ShadowsocksError, ShadowsocksHttpServer};
+
+#[derive(Debug, Clone)]
+pub struct EngineStartSpec {
+    pub http_listen_addr: String,
+    pub http_port: u16,
+    pub pac_port: u16,
+    pub endpoint: EndpointConfig,
+    pub pac_script: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EngineStatus {
+    pub running: bool,
+    pub http_addr: Option<SocketAddr>,
+    pub pac_addr: Option<SocketAddr>,
+}
+
+/// Reserved traffic observation event for future transparent interception & MITM phases.
+#[derive(Debug, Clone)]
+pub struct TrafficEvent {
+    pub target: String,
+    pub process_name: Option<String>,
+    pub action: String,
+}
+
+/// Extension hook for future Traffic Panel (Proxifier/Charles-style inspection & rewriting).
+pub trait TrafficObserver: Send + Sync {
+    fn on_event(&self, event: TrafficEvent);
+}
+
+#[derive(Debug, Error)]
+pub enum CoreError {
+    #[error("创建异步运行时失败：{0}")]
+    Runtime(#[from] std::io::Error),
+    #[error("{0}")]
+    Shadowsocks(#[from] ShadowsocksError),
+    #[error("{0}")]
+    Pac(#[from] PacError),
+    #[error("引擎内部状态锁异常")]
+    LockPoisoned,
+}
+
+pub trait ProxyEngine: Send + Sync {
+    fn start(&self, spec: &EngineStartSpec) -> Result<EngineStatus, CoreError>;
+    fn stop(&self);
+    fn status(&self) -> EngineStatus;
+    fn update_pac_script(&self, pac_script: String);
+    fn fetch_gfwlist(&self, url: &str, http_proxy: Option<&str>) -> Result<String, CoreError>;
+    fn shutdown(&self);
+}
+
+struct RunningServices {
+    http: ShadowsocksHttpServer,
+    pac: PacServer,
+}
+
+pub struct LocalProxyEngine {
+    runtime: Runtime,
+    running: Mutex<Option<RunningServices>>,
+    observers: Mutex<Vec<Arc<dyn TrafficObserver>>>,
+}
+
+impl LocalProxyEngine {
+    pub fn new() -> Result<Self, CoreError> {
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("proxytap-core")
+            .enable_all()
+            .build()?;
+        Ok(Self {
+            runtime,
+            running: Mutex::new(None),
+            observers: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn add_observer(&self, observer: Arc<dyn TrafficObserver>) {
+        if let Ok(mut guard) = self.observers.lock() {
+            guard.push(observer);
+        }
+    }
+
+    fn stop_inner(&self, existing: Option<RunningServices>) {
+        if let Some(services) = existing {
+            self.runtime.block_on(async {
+                services.pac.shutdown().await;
+                services.http.shutdown().await;
+            });
+        }
+    }
+}
+
+impl ProxyEngine for LocalProxyEngine {
+    fn start(&self, spec: &EngineStartSpec) -> Result<EngineStatus, CoreError> {
+        let prev = {
+            let mut guard = self.running.lock().map_err(|_| CoreError::LockPoisoned)?;
+            guard.take()
+        };
+        self.stop_inner(prev);
+
+        let started = self.runtime.block_on(async {
+            let http = ShadowsocksHttpServer::start(
+                &spec.http_listen_addr,
+                spec.http_port,
+                &spec.endpoint,
+            )
+            .await?;
+
+            match PacServer::start(spec.pac_port, spec.pac_script.clone()).await {
+                Ok(pac) => Ok(RunningServices { http, pac }),
+                Err(pac_err) => {
+                    // Roll back HTTP listener cleanly so no socket leaks on partial failure.
+                    http.shutdown().await;
+                    Err(CoreError::Pac(pac_err))
+                }
+            }
+        })?;
+
+        let status = EngineStatus {
+            running: true,
+            http_addr: Some(started.http.local_addr()),
+            pac_addr: Some(started.pac.local_addr()),
+        };
+        let mut guard = self.running.lock().map_err(|_| CoreError::LockPoisoned)?;
+        *guard = Some(started);
+        Ok(status)
+    }
+
+    fn stop(&self) {
+        let existing = self.running.lock().ok().and_then(|mut g| g.take());
+        self.stop_inner(existing);
+    }
+
+    fn status(&self) -> EngineStatus {
+        let Ok(guard) = self.running.lock() else {
+            return EngineStatus::default();
+        };
+        match guard.as_ref() {
+            Some(s) => EngineStatus {
+                running: true,
+                http_addr: Some(s.http.local_addr()),
+                pac_addr: Some(s.pac.local_addr()),
+            },
+            None => EngineStatus::default(),
+        }
+    }
+
+    fn update_pac_script(&self, pac_script: String) {
+        if let Ok(guard) = self.running.lock()
+            && let Some(services) = guard.as_ref()
+        {
+            services.pac.update_pac(pac_script);
+        }
+    }
+
+    fn fetch_gfwlist(&self, url: &str, http_proxy: Option<&str>) -> Result<String, CoreError> {
+        self.runtime
+            .block_on(fetch_gfwlist_async(url, http_proxy))
+            .map_err(CoreError::Pac)
+    }
+
+    fn shutdown(&self) {
+        self.stop();
+    }
+}
