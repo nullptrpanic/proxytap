@@ -327,3 +327,206 @@ fn restart_failures_in_select_save_servers_and_save_prefs_roll_back_and_clear_pr
         assert_eq!(sys.calls().last().map(String::as_str), Some("clear"));
     }
 }
+
+#[derive(Default)]
+struct FakeTransparent {
+    status: Mutex<Option<proxytap_transparent::TransparentStatus>>,
+    events: Mutex<Vec<String>>,
+    snapshots: Mutex<Vec<proxytap_transparent::TransparentRuntimeSnapshot>>,
+}
+
+impl FakeTransparent {
+    fn events(&self) -> Vec<String> {
+        self.events.lock().unwrap().clone()
+    }
+
+    fn snapshots(&self) -> Vec<proxytap_transparent::TransparentRuntimeSnapshot> {
+        self.snapshots.lock().unwrap().clone()
+    }
+}
+
+impl proxytap_transparent::TransparentProxyBackend for FakeTransparent {
+    fn status(&self) -> proxytap_transparent::TransparentStatus {
+        self.status
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or(proxytap_transparent::TransparentStatus::Stopped)
+    }
+
+    fn install_extension(
+        &self,
+    ) -> Result<proxytap_transparent::TransparentStatus, proxytap_transparent::TransparentError>
+    {
+        self.events.lock().unwrap().push("install".to_string());
+        Ok(proxytap_transparent::TransparentStatus::Stopped)
+    }
+
+    fn start(
+        &self,
+        snapshot: &proxytap_transparent::TransparentRuntimeSnapshot,
+    ) -> Result<proxytap_transparent::TransparentStatus, proxytap_transparent::TransparentError>
+    {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("start:{}", snapshot.local_http_port));
+        self.snapshots.lock().unwrap().push(snapshot.clone());
+        *self.status.lock().unwrap() = Some(proxytap_transparent::TransparentStatus::Running);
+        Ok(proxytap_transparent::TransparentStatus::Running)
+    }
+
+    fn sync_config(
+        &self,
+        snapshot: &proxytap_transparent::TransparentRuntimeSnapshot,
+    ) -> Result<(), proxytap_transparent::TransparentError> {
+        self.events.lock().unwrap().push(format!(
+            "sync:{:?}:{}",
+            snapshot.mode, snapshot.local_http_port
+        ));
+        self.snapshots.lock().unwrap().push(snapshot.clone());
+        Ok(())
+    }
+
+    fn stop(&self) -> Result<(), proxytap_transparent::TransparentError> {
+        self.events.lock().unwrap().push("stop".to_string());
+        *self.status.lock().unwrap() = Some(proxytap_transparent::TransparentStatus::Stopped);
+        Ok(())
+    }
+
+    fn open_extension_settings(&self) {
+        self.events
+            .lock()
+            .unwrap()
+            .push("open_ext_settings".to_string());
+    }
+}
+
+#[test]
+fn transparent_proxy_adapts_http_port_coexists_with_sysproxy_and_stops_on_disable_and_quit() {
+    use proxytap_tray::config::{HttpConfig, PacConfig};
+
+    let dir = tempdir().unwrap();
+    let store = ConfigStore::new(dir.path().to_path_buf());
+    store.save(&sample_config(false, ProxyMode::Pac)).unwrap();
+
+    let engine = Arc::new(FakeEngine::default());
+    let sys = Arc::new(FakeSysProxy::with_status(DaemonStatus::Enabled));
+    let transparent = Arc::new(FakeTransparent::default());
+    let ctrl = TrayAppController::with_transparent(
+        store,
+        engine.clone(),
+        sys.clone(),
+        transparent.clone(),
+        None,
+    )
+    .unwrap();
+
+    // 1. Enable master proxy -> system proxy PAC applied, transparent proxy stays off.
+    ctrl.set_enabled(true).unwrap();
+    assert!(sys.calls().iter().any(|c| c.starts_with("apply_pac:")));
+    assert!(transparent.events().is_empty());
+
+    // 2. Enable transparent proxy -> starts with local port 1087, does NOT clear system proxy.
+    let status = ctrl.set_transparent_enabled(true).unwrap();
+    assert_eq!(status, proxytap_transparent::TransparentStatus::Running);
+    assert_eq!(transparent.events(), vec!["start:1087".to_string()]);
+    assert!(
+        !sys.calls().iter().any(|c| c == "clear"),
+        "coexistence: enabling transparent proxy must not clear system proxy"
+    );
+
+    // 3. Change HTTP port in Preferences -> live sync pushes new local_http_port (2087).
+    ctrl.save_preferences(
+        HttpConfig {
+            listen_addr: "127.0.0.1".to_string(),
+            port: 2087,
+        },
+        PacConfig::default(),
+        None,
+        10,
+        false,
+    )
+    .unwrap();
+    let last_snap = transparent.snapshots().last().cloned().unwrap();
+    assert_eq!(last_snap.local_http_port, 2087);
+    assert_eq!(last_snap.local_http_host, "127.0.0.1");
+
+    // 4. Switch to Manual mode -> clears system proxy, syncs Manual mode to transparent proxy.
+    ctrl.set_mode(ProxyMode::Manual).unwrap();
+    let manual_snap = transparent.snapshots().last().cloned().unwrap();
+    assert_eq!(
+        manual_snap.mode,
+        proxytap_transparent::TransparentMode::Manual
+    );
+
+    // 5. Disable master proxy -> stops BOTH transparent proxy and local engine!
+    ctrl.set_enabled(false).unwrap();
+    assert_eq!(
+        transparent.events().last().map(String::as_str),
+        Some("stop")
+    );
+    assert!(!engine.status().running);
+
+    // 6. Re-enable master proxy -> transparent proxy automatically restarts with port 2087!
+    ctrl.set_enabled(true).unwrap();
+    assert_eq!(
+        transparent.events().last().map(String::as_str),
+        Some("start:2087")
+    );
+
+    // 7. Quit app -> stops transparent proxy cleanly.
+    ctrl.shutdown();
+    assert_eq!(
+        transparent.events().last().map(String::as_str),
+        Some("stop")
+    );
+}
+
+#[test]
+fn shutdown_when_already_disabled_does_not_wake_sysproxy_daemon() {
+    let dir = tempdir().unwrap();
+    let store = ConfigStore::new(dir.path().to_path_buf());
+    store
+        .save(&sample_config(false, ProxyMode::Global))
+        .unwrap();
+
+    let engine = Arc::new(FakeEngine::default());
+    let sys = Arc::new(FakeSysProxy::with_status(DaemonStatus::Enabled));
+    let transparent = Arc::new(FakeTransparent::default());
+    let ctrl = TrayAppController::with_transparent(
+        store,
+        engine.clone(),
+        sys.clone(),
+        transparent.clone(),
+        None,
+    )
+    .unwrap();
+
+    ctrl.reconcile_on_launch().unwrap();
+    ctrl.shutdown();
+
+    assert!(
+        sys.calls().is_empty(),
+        "shutdown while already off should not wake proxytap-daemon: {:?}",
+        sys.calls()
+    );
+    assert_eq!(transparent.events(), vec!["stop".to_string()]);
+}
+
+#[test]
+fn legacy_v1_config_without_transparent_field_loads_cleanly() {
+    let legacy_json = r#"{
+        "enabled": false,
+        "mode": "pac",
+        "selected_server": null,
+        "servers": [],
+        "http": { "listen_addr": "127.0.0.1", "port": 1087 },
+        "pac": { "port": 1089, "gfwlist_url": "https://example.com/gfw.txt", "rule_count": 0 }
+    }"#;
+    let cfg: Config = serde_json::from_str(legacy_json).expect("legacy v1 config must parse");
+    assert!(!cfg.transparent.enabled);
+    assert!(!cfg.transparent.mitm_enabled);
+    assert!(cfg.transparent.proxies.is_empty());
+    assert!(cfg.transparent.rules.is_empty());
+}

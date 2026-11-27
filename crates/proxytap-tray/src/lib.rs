@@ -7,4 +7,8 @@ pub use config::{
     parse_ss_url,
 };
 pub use controller::{ControllerError, RealSysProxyBackend, SysProxyBackend, TrayAppController};
+pub use proxytap_transparent::{
+    NoopTransparentProxyBackend, RealTransparentProxyBackend, ResolvedProxyEndpoint,
+    TransparentConfig, TransparentError, TransparentProxyBackend, TransparentStatus,
+};
 pub use tray::{TrayController, TrayEvent, TrayServerItem, TraySnapshot};

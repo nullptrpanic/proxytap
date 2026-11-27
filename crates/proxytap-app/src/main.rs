@@ -17,6 +17,7 @@ use proxytap_core::LocalProxyEngine;
 use proxytap_logger::{
     LoggerEntry, error, info, init_single_file, resolve_level_from_env, resolve_log_dir, warn,
 };
+use proxytap_transparent::RealTransparentProxyBackend;
 use proxytap_tray::config::ProxyMode;
 use proxytap_tray::{
     ConfigStore, RealSysProxyBackend, TrayAppController, TrayController, TrayEvent,
@@ -58,8 +59,10 @@ fn main() {
 
     let engine = Arc::new(LocalProxyEngine::new().expect("create proxy engine"));
     let sysproxy = Arc::new(RealSysProxyBackend::new());
+    let transparent = Arc::new(RealTransparentProxyBackend::new());
     let controller: SharedController = Arc::new(
-        TrayAppController::new(store, engine, sysproxy, log_handle).expect("init controller"),
+        TrayAppController::with_transparent(store, engine, sysproxy, transparent, log_handle)
+            .expect("init controller"),
     );
 
     let app_controller = Arc::clone(&controller);

@@ -1,15 +1,22 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::Local;
 use proxytap_core::pac::{
-    CompiledRulesDetailed, compile_rules, compile_rules_detailed, decode_gfwlist, generate_pac,
+    CompiledRules, CompiledRulesDetailed, compile_rules, compile_rules_detailed, decode_gfwlist,
+    generate_pac,
 };
 use proxytap_core::{CoreError, EngineStartSpec, EngineStatus, ProxyEngine};
 use proxytap_daemon::{DaemonStatus, SysProxyClient, SysProxyError};
 use proxytap_logger::{
     FileLogHandle, LOG_FILE_NAME, LoggerEntry, error, info, resolve_log_dir, warn,
+};
+use proxytap_transparent::{
+    NoopTransparentProxyBackend, ResolvedProxyEndpoint, TransparentError, TransparentMode,
+    TransparentProxyBackend, TransparentRuntimeSnapshot, TransparentStatus,
 };
 use thiserror::Error;
 
@@ -33,6 +40,8 @@ pub enum ControllerError {
     Core(#[from] CoreError),
     #[error("{0}")]
     SysProxy(#[from] SysProxyError),
+    #[error("{0}")]
+    Transparent(#[from] TransparentError),
     #[error("读取或清理日志失败：{0}")]
     LogIo(#[from] std::io::Error),
     #[error("控制器状态锁异常")]
@@ -95,12 +104,19 @@ impl SysProxyBackend for RealSysProxyBackend {
 struct ControllerState {
     config: Config,
     helper_needs_approval: bool,
+    sysproxy_applied: bool,
+    pac_synced_revision: Option<u64>,
 }
 
-pub struct TrayAppController<E: ProxyEngine, B: SysProxyBackend> {
+pub struct TrayAppController<
+    E: ProxyEngine,
+    B: SysProxyBackend,
+    T: TransparentProxyBackend = NoopTransparentProxyBackend,
+> {
     store: ConfigStore,
     engine: Arc<E>,
     sysproxy: Arc<B>,
+    transparent: Arc<T>,
     log_handle: Option<FileLogHandle>,
     /// Serializes mutating lifecycle operations across background threads while keeping
     /// read-only queries (`config`, `tray_snapshot`, etc.) unblocked.
@@ -108,11 +124,29 @@ pub struct TrayAppController<E: ProxyEngine, B: SysProxyBackend> {
     state: Mutex<ControllerState>,
 }
 
-impl<E: ProxyEngine, B: SysProxyBackend> TrayAppController<E, B> {
+impl<E: ProxyEngine, B: SysProxyBackend> TrayAppController<E, B, NoopTransparentProxyBackend> {
     pub fn new(
         store: ConfigStore,
         engine: Arc<E>,
         sysproxy: Arc<B>,
+        log_handle: Option<FileLogHandle>,
+    ) -> Result<Self, ControllerError> {
+        Self::with_transparent(
+            store,
+            engine,
+            sysproxy,
+            Arc::new(NoopTransparentProxyBackend),
+            log_handle,
+        )
+    }
+}
+
+impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppController<E, B, T> {
+    pub fn with_transparent(
+        store: ConfigStore,
+        engine: Arc<E>,
+        sysproxy: Arc<B>,
+        transparent: Arc<T>,
         log_handle: Option<FileLogHandle>,
     ) -> Result<Self, ControllerError> {
         let mut config = store.load()?;
@@ -126,11 +160,14 @@ impl<E: ProxyEngine, B: SysProxyBackend> TrayAppController<E, B> {
             store,
             engine,
             sysproxy,
+            transparent,
             log_handle,
             op_lock: Mutex::new(()),
             state: Mutex::new(ControllerState {
                 config,
                 helper_needs_approval: false,
+                sysproxy_applied: false,
+                pac_synced_revision: None,
             }),
         })
     }
@@ -205,7 +242,13 @@ impl<E: ProxyEngine, B: SysProxyBackend> TrayAppController<E, B> {
                     .map_err(|_| ControllerError::LockPoisoned)?;
                 guard.config.enabled = false;
                 guard.helper_needs_approval = false;
+                guard.sysproxy_applied = false;
+                guard.pac_synced_revision = None;
                 self.store.save(&guard.config)?;
+            }
+            if let Err(err) = self.transparent.stop() {
+                let entry = LoggerEntry::new().with_error(&err);
+                warn!(entry = entry, "stop transparent proxy on disable failed");
             }
             if let Err(err) = self.sysproxy.clear_if_approved() {
                 let entry = LoggerEntry::new().with_error(&err);
@@ -219,17 +262,20 @@ impl<E: ProxyEngine, B: SysProxyBackend> TrayAppController<E, B> {
         let cfg = self.config();
         self.start_engine_or_rollback(&cfg)?;
 
-        let mode = {
+        let (mode, next_cfg) = {
             let mut guard = self
                 .state
                 .lock()
                 .map_err(|_| ControllerError::LockPoisoned)?;
             guard.config.enabled = true;
             self.store.save(&guard.config)?;
-            guard.config.mode
+            (guard.config.mode, guard.config.clone())
         };
 
-        self.apply_system_proxy_for_mode(mode, &self.config());
+        self.apply_system_proxy_for_mode(mode, &next_cfg);
+        if next_cfg.transparent.enabled {
+            self.start_transparent_best_effort(&next_cfg);
+        }
         info!("proxytap enabled");
         Ok(())
     }
@@ -264,8 +310,14 @@ impl<E: ProxyEngine, B: SysProxyBackend> TrayAppController<E, B> {
         if cfg.enabled {
             if mode == ProxyMode::Manual {
                 let _ = self.sysproxy.clear_if_approved();
+                if let Ok(mut guard) = self.state.lock() {
+                    guard.sysproxy_applied = false;
+                }
             } else {
                 self.apply_system_proxy_for_mode(mode, &cfg);
+            }
+            if cfg.transparent.enabled {
+                self.sync_transparent_best_effort(&cfg, mode == ProxyMode::Pac);
             }
         }
         Ok(())
@@ -291,6 +343,9 @@ impl<E: ProxyEngine, B: SysProxyBackend> TrayAppController<E, B> {
 
         if cfg.enabled {
             self.start_engine_or_rollback(&cfg)?;
+            if cfg.transparent.enabled {
+                self.sync_transparent_best_effort(&cfg, false);
+            }
         }
         Ok(())
     }
@@ -341,6 +396,9 @@ impl<E: ProxyEngine, B: SysProxyBackend> TrayAppController<E, B> {
         if prev_enabled {
             if cfg.selected().is_some() {
                 self.start_engine_or_rollback(&cfg)?;
+                if cfg.transparent.enabled {
+                    self.sync_transparent_best_effort(&cfg, false);
+                }
             } else {
                 self.set_enabled_locked(false)?;
             }
@@ -399,6 +457,9 @@ impl<E: ProxyEngine, B: SysProxyBackend> TrayAppController<E, B> {
             if next_cfg.mode != ProxyMode::Manual {
                 self.apply_system_proxy_for_mode(next_cfg.mode, &next_cfg);
             }
+            if next_cfg.transparent.enabled {
+                self.sync_transparent_best_effort(&next_cfg, false);
+            }
         }
         Ok(())
     }
@@ -441,6 +502,9 @@ impl<E: ProxyEngine, B: SysProxyBackend> TrayAppController<E, B> {
             let _ = self
                 .sysproxy
                 .apply_pac(&pac_url_with_timestamp(cfg.pac.port));
+        }
+        if cfg.enabled && cfg.transparent.enabled {
+            self.sync_transparent_best_effort(&cfg, true);
         }
         Ok(rule_count)
     }
@@ -490,6 +554,9 @@ impl<E: ProxyEngine, B: SysProxyBackend> TrayAppController<E, B> {
                 .sysproxy
                 .apply_pac(&pac_url_with_timestamp(updated_cfg.pac.port));
         }
+        if updated_cfg.enabled && updated_cfg.transparent.enabled {
+            self.sync_transparent_best_effort(&updated_cfg, true);
+        }
 
         Ok((timestamp, rule_count))
     }
@@ -536,6 +603,96 @@ impl<E: ProxyEngine, B: SysProxyBackend> TrayAppController<E, B> {
         self.sysproxy.open_login_items_settings();
     }
 
+    pub fn transparent_status(&self) -> TransparentStatus {
+        self.transparent.status()
+    }
+
+    pub fn open_network_extension_settings(&self) {
+        self.transparent.open_extension_settings();
+    }
+
+    pub fn effective_default_transparent_proxy(&self) -> ResolvedProxyEndpoint {
+        let cfg = self.config();
+        cfg.transparent.resolve_proxy_endpoint(
+            None,
+            cfg.effective_http_connect_host(),
+            cfg.http.port,
+        )
+    }
+
+    pub fn set_transparent_enabled(
+        &self,
+        enabled: bool,
+    ) -> Result<TransparentStatus, ControllerError> {
+        let _op = self
+            .op_lock
+            .lock()
+            .map_err(|_| ControllerError::LockPoisoned)?;
+
+        if !enabled {
+            {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .map_err(|_| ControllerError::LockPoisoned)?;
+                guard.config.transparent.enabled = false;
+                guard.pac_synced_revision = None;
+                self.store.save(&guard.config)?;
+            }
+            if let Err(err) = self.transparent.stop() {
+                let entry = LoggerEntry::new().with_error(&err);
+                warn!(entry = entry, "stop transparent proxy failed");
+            }
+            info!("transparent proxy disabled");
+            return Ok(TransparentStatus::Stopped);
+        }
+
+        let cfg = self.config();
+        if !cfg.enabled {
+            // Proxy master switch is off: verify/install extension now without starting tunnel,
+            // and arm transparent proxy to auto-start as soon as the user enables ProxyTap.
+            let status = self.transparent.install_extension()?;
+            {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .map_err(|_| ControllerError::LockPoisoned)?;
+                guard.config.transparent.enabled = true;
+                self.store.save(&guard.config)?;
+            }
+            info!("transparent proxy armed (waiting for proxy master switch)");
+            return Ok(status);
+        }
+
+        let (snapshot, pac_rev) = self.build_transparent_snapshot(&cfg, true);
+        let status = self.transparent.start(&snapshot)?;
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| ControllerError::LockPoisoned)?;
+            guard.config.transparent.enabled = true;
+            guard.pac_synced_revision = Some(pac_rev);
+            self.store.save(&guard.config)?;
+        }
+        info!("transparent proxy enabled");
+        Ok(status)
+    }
+
+    pub fn set_mitm_enabled(&self, enabled: bool) -> Result<(), ControllerError> {
+        let _op = self
+            .op_lock
+            .lock()
+            .map_err(|_| ControllerError::LockPoisoned)?;
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| ControllerError::LockPoisoned)?;
+        guard.config.transparent.mitm_enabled = enabled;
+        self.store.save(&guard.config)?;
+        Ok(())
+    }
+
     pub fn shell_export_command(&self) -> String {
         self.config().shell_export_command()
     }
@@ -569,7 +726,26 @@ impl<E: ProxyEngine, B: SysProxyBackend> TrayAppController<E, B> {
     }
 
     pub fn shutdown(&self) {
-        let _ = self.sysproxy.clear_if_approved();
+        let should_clear_sysproxy = self
+            .state
+            .lock()
+            .map(|guard| {
+                guard.sysproxy_applied
+                    || (guard.config.enabled && guard.config.mode != ProxyMode::Manual)
+            })
+            .unwrap_or(true);
+
+        if let Err(err) = self.transparent.stop() {
+            let entry = LoggerEntry::new().with_error(&err);
+            warn!(entry = entry, "stop transparent proxy on shutdown failed");
+        }
+        if should_clear_sysproxy {
+            let _ = self.sysproxy.clear_if_approved();
+        }
+        if let Ok(mut guard) = self.state.lock() {
+            guard.sysproxy_applied = false;
+            guard.pac_synced_revision = None;
+        }
         self.engine.shutdown();
     }
 
@@ -583,8 +759,11 @@ impl<E: ProxyEngine, B: SysProxyBackend> TrayAppController<E, B> {
                     .map_err(|_| ControllerError::LockPoisoned)?;
                 guard.config.enabled = false;
                 guard.helper_needs_approval = false;
+                guard.sysproxy_applied = false;
+                guard.pac_synced_revision = None;
                 let _ = self.store.save(&guard.config);
             }
+            let _ = self.transparent.stop();
             let _ = self.sysproxy.clear_if_approved();
             let entry = LoggerEntry::new().with_error(&err);
             error!(
@@ -652,6 +831,7 @@ impl<E: ProxyEngine, B: SysProxyBackend> TrayAppController<E, B> {
         let apply_res = self.apply_to_enabled_daemon(mode, cfg);
         if let Ok(mut guard) = self.state.lock() {
             guard.helper_needs_approval = apply_res.is_err();
+            guard.sysproxy_applied = apply_res.is_ok();
         }
     }
 
@@ -671,6 +851,90 @@ impl<E: ProxyEngine, B: SysProxyBackend> TrayAppController<E, B> {
         }
         res
     }
+
+    fn start_transparent_best_effort(&self, cfg: &Config) {
+        let (snapshot, pac_rev) = self.build_transparent_snapshot(cfg, true);
+        match self.transparent.start(&snapshot) {
+            Ok(_) => {
+                if let Ok(mut guard) = self.state.lock() {
+                    guard.pac_synced_revision = Some(pac_rev);
+                }
+            }
+            Err(err) => {
+                let entry = LoggerEntry::new().with_error(&err);
+                warn!(
+                    entry = entry,
+                    "failed to start transparent proxy; v1 local proxy remains active"
+                );
+            }
+        }
+    }
+
+    fn sync_transparent_best_effort(&self, cfg: &Config, force_pac: bool) {
+        let (snapshot, pac_rev) = self.build_transparent_snapshot(cfg, force_pac);
+        if let Err(err) = self.transparent.sync_config(&snapshot) {
+            let entry = LoggerEntry::new().with_error(&err);
+            warn!(entry = entry, "failed to sync transparent proxy config");
+        } else if snapshot.pac_proxy_domains.is_some()
+            && let Ok(mut guard) = self.state.lock()
+        {
+            guard.pac_synced_revision = Some(pac_rev);
+        }
+    }
+
+    fn build_transparent_snapshot(
+        &self,
+        cfg: &Config,
+        force_pac: bool,
+    ) -> (TransparentRuntimeSnapshot, u64) {
+        let gfwlist_text = decode_gfwlist(&self.store.read_gfwlist_b64()).unwrap_or_default();
+        let user_rules = self.store.read_user_rules();
+        let compiled = compile_rules(&gfwlist_text, &user_rules);
+        let pac_rev = hash_compiled_pac(&compiled);
+
+        let last_rev = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|guard| guard.pac_synced_revision);
+        let include_pac = force_pac || last_rev != Some(pac_rev);
+
+        let (ss_server_host, ss_server_port) = cfg
+            .selected()
+            .map(|srv| (Some(srv.host.clone()), srv.port))
+            .unwrap_or((None, 0));
+
+        let snapshot = TransparentRuntimeSnapshot {
+            cmd: "update_config".to_string(),
+            proxy_active: cfg.enabled,
+            mode: TransparentMode::from(cfg.mode),
+            local_http_host: cfg.effective_http_connect_host().to_string(),
+            local_http_port: cfg.http.port,
+            default_proxy_id: cfg.transparent.default_proxy_id.clone(),
+            proxies: cfg.transparent.proxies.clone(),
+            host_pid: std::process::id(),
+            ss_server_host,
+            ss_server_port,
+            rules: cfg.transparent.rules.clone(),
+            pac_proxy_domains: include_pac.then(|| compiled.proxy_domains.into_iter().collect()),
+            pac_direct_domains: include_pac.then(|| compiled.direct_domains.into_iter().collect()),
+        };
+
+        (snapshot, pac_rev)
+    }
+}
+
+fn hash_compiled_pac(compiled: &CompiledRules) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    compiled.proxy_domains.len().hash(&mut hasher);
+    for d in &compiled.proxy_domains {
+        d.hash(&mut hasher);
+    }
+    compiled.direct_domains.len().hash(&mut hasher);
+    for d in &compiled.direct_domains {
+        d.hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 pub fn pac_url_with_timestamp(pac_port: u16) -> String {

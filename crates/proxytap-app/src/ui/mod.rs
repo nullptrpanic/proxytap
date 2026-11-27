@@ -12,9 +12,11 @@ use std::sync::Arc;
 
 use gpui_kit::{App, Pixels, Size, px, size};
 use proxytap_core::LocalProxyEngine;
+use proxytap_transparent::RealTransparentProxyBackend;
 use proxytap_tray::{RealSysProxyBackend, TrayAppController};
 
-pub type SharedController = Arc<TrayAppController<LocalProxyEngine, RealSysProxyBackend>>;
+pub type SharedController =
+    Arc<TrayAppController<LocalProxyEngine, RealSysProxyBackend, RealTransparentProxyBackend>>;
 pub type NoticeCallback = Rc<dyn Fn(Option<String>, bool, &mut App)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

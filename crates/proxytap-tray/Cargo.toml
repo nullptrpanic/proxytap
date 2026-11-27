@@ -15,6 +15,7 @@ percent-encoding = { workspace = true }
 proxytap-core = { workspace = true }
 proxytap-daemon = { workspace = true }
 proxytap-logger = { workspace = true }
+proxytap-transparent = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

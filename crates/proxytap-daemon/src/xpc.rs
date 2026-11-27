@@ -1,5 +1,6 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
@@ -23,6 +24,8 @@ const XPC_CONNECTION_MACH_SERVICE_PRIVILEGED: u64 = 1 << 1;
 const PAYLOAD_KEY: &[u8] = b"payload\0";
 const XPC_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 
+static REQUEST_GENERATION: AtomicU64 = AtomicU64::new(0);
+
 #[link(name = "System", kind = "dylib")]
 unsafe extern "C" {
     static _xpc_type_connection: c_void;
@@ -45,6 +48,7 @@ unsafe extern "C" {
     fn xpc_connection_resume(connection: XpcConnection);
     fn xpc_connection_cancel(connection: XpcConnection);
     fn xpc_connection_send_message(connection: XpcConnection, message: XpcObject);
+    fn xpc_connection_send_barrier(connection: XpcConnection, barrier: &Block<dyn Fn()>);
     fn xpc_connection_send_message_with_reply(
         connection: XpcConnection,
         message: XpcObject,
@@ -209,7 +213,8 @@ pub fn run_daemon_server() -> ! {
                 if kind != xpc_type_dictionary() {
                     return;
                 }
-                let response = handle_message(msg);
+                let req_gen = REQUEST_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+                let (response, exit_after_reply) = handle_message(msg);
                 let reply = xpc_dictionary_create_reply(msg);
                 if reply.is_null() {
                     return;
@@ -221,6 +226,19 @@ pub fn run_daemon_server() -> ! {
                 }
                 xpc_connection_send_message(peer, reply);
                 xpc_release(reply);
+
+                if exit_after_reply {
+                    let exit_barrier = RcBlock::new(move || {
+                        if should_exit_for_generation(
+                            req_gen,
+                            REQUEST_GENERATION.load(Ordering::SeqCst),
+                        ) {
+                            info!("proxytap-daemon exiting cleanly after clearing system proxy");
+                            std::process::exit(0);
+                        }
+                    });
+                    xpc_connection_send_barrier(peer, &exit_barrier);
+                }
             });
 
             xpc_connection_set_event_handler(peer, &peer_handler);
@@ -241,28 +259,67 @@ pub fn run_daemon_server() -> ! {
     }
 }
 
-unsafe fn handle_message(msg: XpcObject) -> DaemonResponse {
+fn should_exit_after_request(req: &DaemonRequest, ok: bool) -> bool {
+    ok && matches!(req, DaemonRequest::Clear)
+}
+
+fn should_exit_for_generation(expected_gen: u64, current_gen: u64) -> bool {
+    expected_gen == current_gen
+}
+
+unsafe fn handle_message(msg: XpcObject) -> (DaemonResponse, bool) {
     let raw = unsafe { xpc_dictionary_get_string(msg, PAYLOAD_KEY.as_ptr().cast()) };
     if raw.is_null() {
-        return DaemonResponse::err("缺少 payload 字段");
+        return (DaemonResponse::err("缺少 payload 字段"), false);
     }
     let Ok(text) = unsafe { CStr::from_ptr(raw) }.to_str() else {
-        return DaemonResponse::err("payload 不是有效的 UTF-8");
+        return (DaemonResponse::err("payload 不是有效的 UTF-8"), false);
     };
     let req: DaemonRequest = match serde_json::from_str(text) {
         Ok(r) => r,
-        Err(err) => return DaemonResponse::err(format!("解析请求失败：{err}")),
+        Err(err) => return (DaemonResponse::err(format!("解析请求失败：{err}")), false),
     };
 
-    match req {
-        DaemonRequest::Version => DaemonResponse::ok_with_version(DAEMON_VERSION),
-        other => match build_patch(&other).and_then(|patch| apply_patch_to_system(&patch)) {
-            Ok(_) => DaemonResponse::ok(),
+    match &req {
+        DaemonRequest::Version => (DaemonResponse::ok_with_version(DAEMON_VERSION), false),
+        other => match build_patch(other).and_then(|patch| apply_patch_to_system(&patch)) {
+            Ok(_) => {
+                let exit = should_exit_after_request(&req, true);
+                (DaemonResponse::ok(), exit)
+            }
             Err(err) => {
                 let entry = LoggerEntry::new().with_error(&err);
                 error!(entry = entry, "daemon failed to apply system proxy");
-                DaemonResponse::err(err.to_string())
+                (DaemonResponse::err(err.to_string()), false)
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DaemonMode;
+
+    #[test]
+    fn only_successful_clear_requests_daemon_exit() {
+        assert!(should_exit_after_request(&DaemonRequest::Clear, true));
+        assert!(!should_exit_after_request(&DaemonRequest::Clear, false));
+        assert!(!should_exit_after_request(&DaemonRequest::Version, true));
+        assert!(!should_exit_after_request(
+            &DaemonRequest::Apply {
+                mode: DaemonMode::Global,
+                pac_url: None,
+                http_host: "127.0.0.1".to_string(),
+                http_port: 1087,
+            },
+            true
+        ));
+    }
+
+    #[test]
+    fn concurrent_request_cancels_pending_daemon_exit() {
+        assert!(should_exit_for_generation(5, 5));
+        assert!(!should_exit_for_generation(5, 6));
     }
 }

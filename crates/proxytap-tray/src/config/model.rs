@@ -1,5 +1,6 @@
 use proxytap_core::pac::effective_connect_host;
 use proxytap_core::{EndpointConfig, ShadowsocksCipher};
+use proxytap_transparent::{TransparentConfig, TransparentMode};
 use serde::{Deserialize, Serialize};
 
 pub type CipherMethod = ShadowsocksCipher;
@@ -15,6 +16,16 @@ pub enum ProxyMode {
     Pac,
     Global,
     Manual,
+}
+
+impl From<ProxyMode> for TransparentMode {
+    fn from(mode: ProxyMode) -> Self {
+        match mode {
+            ProxyMode::Pac => TransparentMode::Pac,
+            ProxyMode::Global => TransparentMode::Global,
+            ProxyMode::Manual => TransparentMode::Manual,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +126,8 @@ pub struct Config {
     pub log_max_size_mb: u64,
     #[serde(default)]
     pub launch_at_login: bool,
+    #[serde(default)]
+    pub transparent: TransparentConfig,
 }
 
 impl Default for Config {
@@ -129,6 +142,7 @@ impl Default for Config {
             log_dir: None,
             log_max_size_mb: default_log_max_size_mb(),
             launch_at_login: false,
+            transparent: TransparentConfig::default(),
         }
     }
 }

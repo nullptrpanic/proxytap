@@ -4,6 +4,7 @@ members = [
     "crates/proxytap-logger",
     "crates/proxytap-core",
     "crates/proxytap-daemon",
+    "crates/proxytap-transparent",
     "crates/proxytap-tray",
     "crates/proxytap-app",
 ]
@@ -16,6 +17,7 @@ version = "0.1.0"
 async-channel = "2.5.0"
 base64 = "0.23.1"
 block2 = "0.6.2"
+cc = "1.11.3"
 chrono = "0.4.45"
 erased-serde = "0.4.11"
 gpui-kit = { version = "0.11.0", default-features = false, features = ["component", "assets"] }
@@ -44,4 +46,5 @@ uuid = { version = "1.29.3", features = ["v4"] }
 proxytap-logger = { path = "crates/proxytap-logger" }
 proxytap-core = { path = "crates/proxytap-core" }
 proxytap-daemon = { path = "crates/proxytap-daemon" }
+proxytap-transparent = { path = "crates/proxytap-transparent" }
 proxytap-tray = { path = "crates/proxytap-tray" }

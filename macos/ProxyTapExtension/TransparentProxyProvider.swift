@@ -1,0 +1,248 @@
+import Darwin
+import Foundation
+import Network
+import NetworkExtension
+import OSLog
+
+final class TransparentProxyProvider: NETransparentProxyProvider {
+    private static let logger = Logger(subsystem: "com.nullptrpanic.proxytap.extension", category: "provider")
+
+    private let controlQueue = DispatchQueue(label: "com.nullptrpanic.proxytap.extension.control")
+    private let ruleEngine = RuleEngine()
+    private let identityResolver = ProcessIdentityResolver()
+    private let relayRegistry = RelayRegistry()
+
+    private var lastExclusionFingerprint: String?
+    private var watchedHostPid: pid_t = 0
+    private var hostPidWatchdog: DispatchSourceProcess?
+
+    override func startProxy(
+        options: [String: Any]? = nil,
+        completionHandler: @escaping (Error?) -> Void
+    ) {
+        controlQueue.async { [weak self] in
+            guard let self = self else {
+                completionHandler(nil)
+                return
+            }
+
+            let initialJson = (options?["config_json"] as? String)
+                ?? ((self.protocolConfiguration as? NETunnelProviderProtocol)?
+                    .providerConfiguration?["config_json"] as? String)
+
+            if let json = initialJson, let snapshot = self.decodeSnapshot(from: json) {
+                self.ruleEngine.update(snapshot: snapshot)
+                self.armHostPidWatchdog(pid_t(snapshot.hostPid))
+            }
+
+            let snap = self.ruleEngine.currentSnapshot()
+            let settings = NetworkSettingsBuilder.buildSettings(for: snap)
+            self.lastExclusionFingerprint = NetworkSettingsBuilder.exclusionFingerprint(for: snap)
+
+            Self.logger.info(
+                "starting transparent proxy (mode=\(snap.mode.rawValue, privacy: .public), local=\(snap.localHttpHost, privacy: .public):\(snap.localHttpPort), hostPid=\(snap.hostPid))"
+            )
+
+            self.setTunnelNetworkSettings(settings) { error in
+                if let error = error {
+                    Self.logger.error("setTunnelNetworkSettings failed: \(error.localizedDescription, privacy: .public)")
+                }
+                completionHandler(error)
+            }
+        }
+    }
+
+    override func stopProxy(
+        with reason: NEProviderStopReason,
+        completionHandler: @escaping () -> Void
+    ) {
+        controlQueue.async { [weak self] in
+            guard let self = self else {
+                completionHandler()
+                return
+            }
+            Self.logger.info("stopping transparent proxy (reason=\(reason.rawValue))")
+            self.cancelHostPidWatchdog()
+            self.relayRegistry.cancelAll()
+            completionHandler()
+        }
+    }
+
+    override func handleAppMessage(
+        _ messageData: Data,
+        completionHandler: ((Data?) -> Void)?
+    ) {
+        controlQueue.async { [weak self] in
+            guard let self = self else {
+                completionHandler?(nil)
+                return
+            }
+            guard let json = String(data: messageData, encoding: .utf8),
+                  let snapshot = self.decodeSnapshot(from: json) else {
+                completionHandler?(Data("{\"ok\":false,\"error\":\"invalid_json\"}".utf8))
+                return
+            }
+
+            self.ruleEngine.update(snapshot: snapshot)
+            self.armHostPidWatchdog(pid_t(snapshot.hostPid))
+
+            let newFingerprint = NetworkSettingsBuilder.exclusionFingerprint(for: snapshot)
+            if newFingerprint != self.lastExclusionFingerprint {
+                self.lastExclusionFingerprint = newFingerprint
+                let settings = NetworkSettingsBuilder.buildSettings(for: snapshot)
+                self.setTunnelNetworkSettings(settings) { err in
+                    if let err = err {
+                        Self.logger.warning("dynamic setTunnelNetworkSettings failed: \(err.localizedDescription, privacy: .public)")
+                    }
+                    completionHandler?(Data("{\"ok\":true}".utf8))
+                }
+            } else {
+                completionHandler?(Data("{\"ok\":true}".utf8))
+            }
+        }
+    }
+
+    override func handleNewFlow(_ flow: NEAppProxyFlow) -> Bool {
+        // TCP only; leave UDP untouched by the system networking stack.
+        guard let tcpFlow = flow as? NEAppProxyTCPFlow else {
+            return false
+        }
+
+        // Layer 2 anti-loop: unconditionally bypass ProxyTap itself before doing any work.
+        let signingId = flow.metaData.sourceAppSigningIdentifier
+        let auditTokenData = flow.metaData.sourceAppAuditToken
+        let (pid, identities) = identityResolver.resolveIdentities(
+            signingIdentifier: signingId,
+            auditTokenData: auditTokenData
+        )
+
+        guard let (remoteIP, remotePort) = extractRemoteEndpoint(from: tcpFlow), remotePort > 0 else {
+            return false
+        }
+
+        let input = FlowInput(
+            pid: pid,
+            appIdentities: identities,
+            hostname: tcpFlow.remoteHostname,
+            remoteIP: remoteIP,
+            remotePort: remotePort
+        )
+
+        switch ruleEngine.evaluatePrePeek(input) {
+        case .direct:
+            return false
+        case .block:
+            if #available(macOS 15.0, *) {
+                tcpFlow.open(withLocalFlowEndpoint: nil) { _ in
+                    let err = NSError(domain: NEAppProxyErrorDomain, code: NEAppProxyFlowError.refused.rawValue)
+                    tcpFlow.closeReadWithError(err)
+                    tcpFlow.closeWriteWithError(err)
+                }
+            } else {
+                tcpFlow.open(withLocalEndpoint: nil) { _ in
+                    let err = NSError(domain: NEAppProxyErrorDomain, code: NEAppProxyFlowError.refused.rawValue)
+                    tcpFlow.closeReadWithError(err)
+                    tcpFlow.closeWriteWithError(err)
+                }
+            }
+            return true
+        case .proxyFastPath(let target, let targetHost):
+            let session = RelaySession(
+                flow: tcpFlow,
+                remoteIP: remoteIP,
+                remotePort: remotePort,
+                mode: .fastPathProxy(target: target, targetHost: targetHost),
+                registry: relayRegistry
+            )
+            session.start()
+            return true
+        case .needsPeek:
+            let session = RelaySession(
+                flow: tcpFlow,
+                remoteIP: remoteIP,
+                remotePort: remotePort,
+                mode: .peekAndRoute(baseInput: input, ruleEngine: ruleEngine),
+                registry: relayRegistry
+            )
+            session.start()
+            return true
+        }
+    }
+
+    private func extractRemoteEndpoint(from flow: NEAppProxyTCPFlow) -> (String, UInt16)? {
+        if #available(macOS 15.0, *) {
+            switch flow.remoteFlowEndpoint {
+            case .hostPort(let host, let port):
+                let hostStr: String
+                switch host {
+                case .ipv4(let v4):
+                    hostStr = v4.debugDescription
+                case .ipv6(let v6):
+                    hostStr = IPAddressUtil.normalize(v6.debugDescription)
+                case .name(let name, _):
+                    hostStr = name
+                @unknown default:
+                    hostStr = host.debugDescription
+                }
+                return (hostStr, port.rawValue)
+            default:
+                return nil
+            }
+        } else {
+            guard let hostEp = flow.remoteEndpoint as? NWHostEndpoint,
+                  let port = UInt16(hostEp.port) else {
+                return nil
+            }
+            return (hostEp.hostname, port)
+        }
+    }
+
+    private func decodeSnapshot(from json: String) -> RuntimeSnapshot? {
+        guard let data = json.data(using: .utf8) else { return nil }
+        do {
+            return try JSONDecoder().decode(RuntimeSnapshot.self, from: data)
+        } catch {
+            Self.logger.error("failed to decode RuntimeSnapshot: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+    }
+
+    /// Watches the host `ProxyTap.app` PID so if it crashes or is killed (`SIGKILL`) without
+    /// calling `stopVPNTunnel()`, this transparent proxy self-cancels cleanly and never orphans.
+    private func armHostPidWatchdog(_ pid: pid_t) {
+        guard pid > 1 else { return }
+        if watchedHostPid == pid && hostPidWatchdog != nil {
+            return
+        }
+        cancelHostPidWatchdog()
+
+        // If the process is already gone, tear down immediately.
+        if kill(pid, 0) != 0 && errno == ESRCH {
+            Self.logger.warning("host pid \(pid) already exited; canceling transparent proxy")
+            cancelProxyWithError(nil)
+            return
+        }
+
+        let source = DispatchSource.makeProcessSource(
+            identifier: pid,
+            eventMask: .exit,
+            queue: controlQueue
+        )
+        source.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            Self.logger.info("host pid \(pid) exited; tearing down transparent proxy tunnel")
+            self.cancelHostPidWatchdog()
+            self.relayRegistry.cancelAll()
+            self.cancelProxyWithError(nil)
+        }
+        watchedHostPid = pid
+        hostPidWatchdog = source
+        source.resume()
+    }
+
+    private func cancelHostPidWatchdog() {
+        hostPidWatchdog?.cancel()
+        hostPidWatchdog = nil
+        watchedHostPid = 0
+    }
+}

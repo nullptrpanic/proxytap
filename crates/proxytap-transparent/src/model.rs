@@ -1,0 +1,266 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TransparentMode {
+    #[default]
+    Pac,
+    Global,
+    Manual,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TransparentAction {
+    #[default]
+    Proxy,
+    Direct,
+    Block,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransparentProxyServer {
+    pub id: String,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+}
+
+impl TransparentProxyServer {
+    pub fn display_endpoint(&self) -> String {
+        if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransparentRule {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub apps: Vec<String>,
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub ports: Vec<String>,
+    #[serde(default)]
+    pub action: TransparentAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransparentConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub mitm_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_proxy_id: Option<String>,
+    #[serde(default)]
+    pub proxies: Vec<TransparentProxyServer>,
+    #[serde(default)]
+    pub rules: Vec<TransparentRule>,
+}
+
+impl TransparentConfig {
+    /// Resolves the effective target proxy for `proxy_id` (or `default_proxy_id` when omitted).
+    /// Always falls back cleanly to the auto-adapting local ProxyTap HTTP server if `None`,
+    /// `"local"`, or if a referenced custom proxy ID no longer exists.
+    pub fn resolve_proxy_endpoint(
+        &self,
+        proxy_id: Option<&str>,
+        local_http_host: &str,
+        local_http_port: u16,
+    ) -> ResolvedProxyEndpoint {
+        let effective_id = proxy_id.or(self.default_proxy_id.as_deref());
+        if let Some(id) = effective_id
+            && !id.is_empty()
+            && id != "local"
+            && let Some(custom) = self
+                .proxies
+                .iter()
+                .find(|p| p.id == id && !p.host.trim().is_empty() && p.port > 0)
+        {
+            return ResolvedProxyEndpoint {
+                id: Some(custom.id.clone()),
+                name: custom.name.clone(),
+                host: custom.host.trim().to_string(),
+                port: custom.port,
+                username: custom.username.clone().filter(|u| !u.is_empty()),
+                password: custom.password.clone().filter(|p| !p.is_empty()),
+                is_local_builtin: false,
+            };
+        }
+
+        ResolvedProxyEndpoint {
+            id: None,
+            name: "本地 ProxyTap HTTP 代理".to_string(),
+            host: local_http_host.trim().to_string(),
+            port: local_http_port,
+            username: None,
+            password: None,
+            is_local_builtin: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedProxyEndpoint {
+    pub id: Option<String>,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub is_local_builtin: bool,
+}
+
+impl ResolvedProxyEndpoint {
+    pub fn display_address(&self) -> String {
+        if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransparentStatus {
+    NotInApplications,
+    NotInstalled,
+    NeedsApproval,
+    Stopped,
+    Starting,
+    Running,
+    Error(String),
+}
+
+impl TransparentStatus {
+    pub fn badge_label(&self) -> &'static str {
+        match self {
+            TransparentStatus::NotInApplications => "需移至 /Applications",
+            TransparentStatus::NotInstalled => "未安装扩展",
+            TransparentStatus::NeedsApproval => "等待系统批准",
+            TransparentStatus::Stopped => "已停止",
+            TransparentStatus::Starting => "启动中",
+            TransparentStatus::Running => "运行中",
+            TransparentStatus::Error(_) => "状态异常",
+        }
+    }
+}
+
+/// Wire JSON snapshot sent to `NETransparentProxyProvider` via `startVPNTunnel` options,
+/// `providerConfiguration`, and `sendProviderMessage`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransparentRuntimeSnapshot {
+    pub cmd: String,
+    pub proxy_active: bool,
+    pub mode: TransparentMode,
+    pub local_http_host: String,
+    pub local_http_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_proxy_id: Option<String>,
+    #[serde(default)]
+    pub proxies: Vec<TransparentProxyServer>,
+    pub host_pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ss_server_host: Option<String>,
+    #[serde(default)]
+    pub ss_server_port: u16,
+    #[serde(default)]
+    pub rules: Vec<TransparentRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pac_proxy_domains: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pac_direct_domains: Option<Vec<String>>,
+}
+
+impl TransparentRuntimeSnapshot {
+    pub fn resolve_proxy(&self, proxy_id: Option<&str>) -> ResolvedProxyEndpoint {
+        let cfg = TransparentConfig {
+            enabled: self.proxy_active,
+            mitm_enabled: false,
+            default_proxy_id: self.default_proxy_id.clone(),
+            proxies: self.proxies.clone(),
+            rules: Vec::new(),
+        };
+        cfg.resolve_proxy_endpoint(proxy_id, &self.local_http_host, self.local_http_port)
+    }
+
+    pub fn to_json_string(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_is_disabled_and_empty() {
+        let cfg: TransparentConfig = serde_json::from_str("{}").expect("deserialize empty object");
+        assert!(!cfg.enabled);
+        assert!(!cfg.mitm_enabled);
+        assert!(cfg.default_proxy_id.is_none());
+        assert!(cfg.proxies.is_empty());
+        assert!(cfg.rules.is_empty());
+    }
+
+    #[test]
+    fn resolve_proxy_tracks_dynamic_local_host_and_port() {
+        let cfg = TransparentConfig::default();
+        let ep1 = cfg.resolve_proxy_endpoint(None, "127.0.0.1", 1087);
+        assert!(ep1.is_local_builtin);
+        assert_eq!(ep1.host, "127.0.0.1");
+        assert_eq!(ep1.port, 1087);
+
+        let ep2 = cfg.resolve_proxy_endpoint(None, "127.0.0.1", 2087);
+        assert!(ep2.is_local_builtin);
+        assert_eq!(ep2.port, 2087);
+    }
+
+    #[test]
+    fn resolve_proxy_supports_custom_and_dangling_id_fallback() {
+        let cfg = TransparentConfig {
+            enabled: true,
+            mitm_enabled: false,
+            default_proxy_id: Some("corp".to_string()),
+            proxies: vec![TransparentProxyServer {
+                id: "corp".to_string(),
+                name: "公司代理".to_string(),
+                host: "10.0.0.5".to_string(),
+                port: 8080,
+                username: Some("alice".to_string()),
+                password: Some("secret".to_string()),
+            }],
+            rules: Vec::new(),
+        };
+
+        let custom = cfg.resolve_proxy_endpoint(None, "127.0.0.1", 1087);
+        assert!(!custom.is_local_builtin);
+        assert_eq!(custom.host, "10.0.0.5");
+        assert_eq!(custom.port, 8080);
+        assert_eq!(custom.username.as_deref(), Some("alice"));
+
+        // Explicit dangling ID falls back cleanly to local ProxyTap HTTP proxy.
+        let fallback = cfg.resolve_proxy_endpoint(Some("deleted-id"), "127.0.0.1", 1999);
+        assert!(fallback.is_local_builtin);
+        assert_eq!(fallback.host, "127.0.0.1");
+        assert_eq!(fallback.port, 1999);
+    }
+}

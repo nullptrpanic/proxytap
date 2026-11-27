@@ -54,9 +54,13 @@ export MACOSX_DEPLOYMENT_TARGET="$MIN_MACOS"
 TEAM_ID="3U9S9CK5PJ"
 APP_BUNDLE_ID="com.nullptrpanic.proxytap"
 DAEMON_BUNDLE_ID="com.nullptrpanic.proxytap.daemon"
+EXT_BUNDLE_ID="com.nullptrpanic.proxytap.extension"
 APIKEY_DIR="$ROOT_DIR/.apikey"
 APP_PROFILE="$APIKEY_DIR/profiles/ProxyTap_Developer_ID.provisionprofile"
 APP_ENTITLEMENTS="$ROOT_DIR/macos/ProxyTap.entitlements"
+EXT_PROFILE="$APIKEY_DIR/profiles/ProxyTap_Extension_Developer_ID.provisionprofile"
+EXT_ENTITLEMENTS="$ROOT_DIR/macos/ProxyTapExtension.entitlements"
+EXT_SRC_DIR="$ROOT_DIR/macos/ProxyTapExtension"
 
 resolve_identity() {
   if [[ -n "${SIGN_IDENTITY:-}" ]]; then
@@ -106,25 +110,55 @@ build_target() {
     -p proxytap-daemon --bin proxytap-daemon
 }
 
+EXT_SOURCES=(
+  "$EXT_SRC_DIR/main.swift"
+  "$EXT_SRC_DIR/ProtocolSniffer.swift"
+  "$EXT_SRC_DIR/RuleEngine.swift"
+  "$EXT_SRC_DIR/TcpRelay.swift"
+  "$EXT_SRC_DIR/TransparentProxyProvider.swift"
+)
+
+build_swift_extension() {
+  local swift_arch="$1"
+  local out_bin="$2"
+  local opt_flag="-Onone"
+  if [[ "$PROFILE" == "release" ]]; then
+    opt_flag="-O"
+  fi
+  swiftc "$opt_flag" \
+    -module-name ProxyTapExtension \
+    -target "${swift_arch}-apple-macosx${MIN_MACOS}" \
+    -framework NetworkExtension \
+    -framework Network \
+    -framework Foundation \
+    "${EXT_SOURCES[@]}" \
+    -o "$out_bin"
+}
+
 BUNDLE_DIR="$ROOT_DIR/target/bundle/ProxyTap.app"
+EXT_BUNDLE_DIR="$BUNDLE_DIR/Contents/Library/SystemExtensions/${EXT_BUNDLE_ID}.systemextension"
 rm -rf "$BUNDLE_DIR"
 mkdir -p "$BUNDLE_DIR/Contents/MacOS"
 mkdir -p "$BUNDLE_DIR/Contents/Library/LaunchDaemons"
+mkdir -p "$EXT_BUNDLE_DIR/Contents/MacOS"
 
 cp "$ROOT_DIR/macos/Info.plist" "$BUNDLE_DIR/Contents/Info.plist"
 cp "$ROOT_DIR/macos/com.nullptrpanic.proxytap.daemon.plist" \
    "$BUNDLE_DIR/Contents/Library/LaunchDaemons/com.nullptrpanic.proxytap.daemon.plist"
+cp "$EXT_SRC_DIR/Info.plist" "$EXT_BUNDLE_DIR/Contents/Info.plist"
 
 case "$ARCH" in
   arm64)
     build_target "aarch64-apple-darwin"
     cp "$ROOT_DIR/target/aarch64-apple-darwin/$PROFILE/proxytap-app" "$BUNDLE_DIR/Contents/MacOS/proxytap-app"
     cp "$ROOT_DIR/target/aarch64-apple-darwin/$PROFILE/proxytap-daemon" "$BUNDLE_DIR/Contents/MacOS/proxytap-daemon"
+    build_swift_extension "arm64" "$EXT_BUNDLE_DIR/Contents/MacOS/$EXT_BUNDLE_ID"
     ;;
   intel)
     build_target "x86_64-apple-darwin"
     cp "$ROOT_DIR/target/x86_64-apple-darwin/$PROFILE/proxytap-app" "$BUNDLE_DIR/Contents/MacOS/proxytap-app"
     cp "$ROOT_DIR/target/x86_64-apple-darwin/$PROFILE/proxytap-daemon" "$BUNDLE_DIR/Contents/MacOS/proxytap-daemon"
+    build_swift_extension "x86_64" "$EXT_BUNDLE_DIR/Contents/MacOS/$EXT_BUNDLE_ID"
     ;;
   universal)
     build_target "aarch64-apple-darwin"
@@ -137,23 +171,46 @@ case "$ARCH" in
       "$ROOT_DIR/target/aarch64-apple-darwin/$PROFILE/proxytap-daemon" \
       "$ROOT_DIR/target/x86_64-apple-darwin/$PROFILE/proxytap-daemon" \
       -output "$BUNDLE_DIR/Contents/MacOS/proxytap-daemon"
+    mkdir -p "$ROOT_DIR/target/bundle/tmp-ext"
+    build_swift_extension "arm64" "$ROOT_DIR/target/bundle/tmp-ext/ext-arm64"
+    build_swift_extension "x86_64" "$ROOT_DIR/target/bundle/tmp-ext/ext-x86_64"
+    lipo -create \
+      "$ROOT_DIR/target/bundle/tmp-ext/ext-arm64" \
+      "$ROOT_DIR/target/bundle/tmp-ext/ext-x86_64" \
+      -output "$EXT_BUNDLE_DIR/Contents/MacOS/$EXT_BUNDLE_ID"
+    rm -rf "$ROOT_DIR/target/bundle/tmp-ext"
     ;;
 esac
 
-chmod 755 "$BUNDLE_DIR/Contents/MacOS/proxytap-app" "$BUNDLE_DIR/Contents/MacOS/proxytap-daemon"
+chmod 755 \
+  "$BUNDLE_DIR/Contents/MacOS/proxytap-app" \
+  "$BUNDLE_DIR/Contents/MacOS/proxytap-daemon" \
+  "$EXT_BUNDLE_DIR/Contents/MacOS/$EXT_BUNDLE_ID"
 
 TIMESTAMP_FLAG="--timestamp=none"
 APP_SIGN_EXTRA=()
+EXT_SIGN_EXTRA=()
 if [[ "$IS_DEVELOPER_ID" -eq 1 ]]; then
   TIMESTAMP_FLAG="--timestamp"
   if [[ -f "$APP_PROFILE" && -f "$APP_ENTITLEMENTS" ]]; then
     cp "$APP_PROFILE" "$BUNDLE_DIR/Contents/embedded.provisionprofile"
     APP_SIGN_EXTRA+=(--entitlements "$APP_ENTITLEMENTS")
-    echo "Embedded Developer ID provisioning profile with Network Extension entitlements."
+    echo "Embedded Developer ID provisioning profile for ProxyTap.app."
+  fi
+  if [[ -f "$EXT_PROFILE" && -f "$EXT_ENTITLEMENTS" ]]; then
+    cp "$EXT_PROFILE" "$EXT_BUNDLE_DIR/Contents/embedded.provisionprofile"
+    EXT_SIGN_EXTRA+=(--entitlements "$EXT_ENTITLEMENTS")
+    echo "Embedded Developer ID provisioning profile for $EXT_BUNDLE_ID.systemextension."
   fi
 fi
 
-# Sign embedded LaunchDaemon first, then the outer app bundle.
+# Sign inside-out: System Extension first, then LaunchDaemon, then outer app bundle.
+codesign --force --options runtime "$TIMESTAMP_FLAG" \
+  --identifier "$EXT_BUNDLE_ID" \
+  ${EXT_SIGN_EXTRA[@]+"${EXT_SIGN_EXTRA[@]}"} \
+  --sign "$IDENTITY" \
+  "$EXT_BUNDLE_DIR"
+
 codesign --force --options runtime "$TIMESTAMP_FLAG" \
   --identifier "$DAEMON_BUNDLE_ID" \
   --sign "$IDENTITY" \
@@ -165,6 +222,7 @@ codesign --force --options runtime "$TIMESTAMP_FLAG" \
   --sign "$IDENTITY" \
   "$BUNDLE_DIR"
 
+codesign --verify --strict --verbose=2 "$EXT_BUNDLE_DIR"
 codesign --verify --deep --strict --verbose=2 "$BUNDLE_DIR"
 echo "Built and signed ($ARCH): $BUNDLE_DIR"
 

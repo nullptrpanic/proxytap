@@ -11,5 +11,7 @@
         <key>com.nullptrpanic.proxytap.daemon</key>
         <true/>
     </dict>
+    <key>ThrottleInterval</key>
+    <integer>0</integer>
 </dict>
 </plist>

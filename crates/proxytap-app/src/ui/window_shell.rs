@@ -113,7 +113,9 @@ impl WindowShell {
             WindowTarget::Logs => WindowContent::Logs(
                 cx.new(|cx| LogsView::new(controller.clone(), notice_cb, window, cx)),
             ),
-            WindowTarget::Traffic => WindowContent::Traffic(cx.new(|_| TrafficView::new())),
+            WindowTarget::Traffic => WindowContent::Traffic(
+                cx.new(|cx| TrafficView::new(controller.clone(), notice_cb, window, cx)),
+            ),
             WindowTarget::About => WindowContent::About,
         };
 
@@ -156,7 +158,10 @@ impl WindowShell {
             (WindowContent::Logs(view), _) => {
                 view.update(cx, |v, cx| v.refresh_if_changed(window, cx));
             }
-            (WindowContent::Traffic(_), _) | (WindowContent::About, _) => {}
+            (WindowContent::Traffic(view), _) => {
+                view.update(cx, |v, cx| v.refresh_status(window, cx));
+            }
+            (WindowContent::About, _) => {}
         }
         cx.notify();
     }
