@@ -2,28 +2,35 @@ mod platform;
 mod ui;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::env;
 use std::io;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 use gpui_kit::{
-    ActivationPolicy, AnyWindowHandle, App, AppContext, Bounds, Entity, WindowBounds,
-    WindowOptions, px, size,
+    ActivationPolicy, AnyWindowHandle, App, AppContext, Bounds, TitlebarOptions, WeakEntity,
+    WindowBounds, WindowOptions,
 };
 use proxytap_core::LocalProxyEngine;
 use proxytap_logger::{
-    LoggerEntry, error, info, init_single_file, resolve_level_from_env, resolve_log_dir,
+    LoggerEntry, error, info, init_single_file, resolve_level_from_env, resolve_log_dir, warn,
 };
+use proxytap_tray::config::ProxyMode;
 use proxytap_tray::{
     ConfigStore, RealSysProxyBackend, TrayAppController, TrayController, TrayEvent,
 };
 
-use crate::platform::{read_clipboard, write_clipboard};
-use crate::ui::main_window::MainWindow;
-use crate::ui::{Page, SharedController};
+use crate::platform::{read_clipboard, show_hud_toast, write_clipboard};
+use crate::ui::pac_rules_view::PacTab;
+use crate::ui::prefs_view::PrefsTab;
+use crate::ui::theme::sync_macos_theme;
+use crate::ui::window_shell::{WindowShell, WindowTarget};
+use crate::ui::{Banner, SharedController, WindowId};
 
-type WindowSlot = Rc<RefCell<Option<(AnyWindowHandle, Entity<MainWindow>)>>>;
+// Store WeakEntity so closing a window drops WindowShell and all child views/timers immediately.
+type WindowMap = Rc<RefCell<HashMap<WindowId, (AnyWindowHandle, WeakEntity<WindowShell>)>>>;
 
 fn main() {
     let store = ConfigStore::new(ConfigStore::default_app_support_dir());
@@ -55,128 +62,245 @@ fn main() {
         TrayAppController::new(store, engine, sysproxy, log_handle).expect("init controller"),
     );
 
-    if let Err(err) = controller.reconcile_on_launch() {
-        let entry = LoggerEntry::new().with_error(err);
-        error!(entry = entry, "launch reconciliation failed");
-    }
-
     let app_controller = Arc::clone(&controller);
-    gpui_kit::application().run(move |cx: &mut App| {
-        gpui_kit::init(cx);
-        cx.set_activation_policy(ActivationPolicy::Accessory);
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx: &mut App| {
+            gpui_kit::init(cx);
+            sync_macos_theme(None, cx);
+            cx.set_activation_policy(ActivationPolicy::Accessory);
 
-        let (tx, rx) = async_channel::unbounded::<TrayEvent>();
-        let will_open_ctrl = Arc::clone(&app_controller);
-        let tray = Rc::new(RefCell::new(TrayController::new(
-            &app_controller.tray_snapshot(),
-            tx,
-            Box::new(move || {
-                will_open_ctrl.refresh_helper_status();
-                will_open_ctrl.tray_snapshot()
-            }),
-        )));
+            let (tx, rx) = async_channel::unbounded::<TrayEvent>();
+            let will_open_ctrl = Arc::clone(&app_controller);
+            // Keep menuWillOpen strictly in-memory so opening the menu can never block AppKit.
+            let tray = Rc::new(RefCell::new(TrayController::new(
+                &app_controller.tray_snapshot(),
+                tx,
+                Box::new(move || will_open_ctrl.tray_snapshot()),
+            )));
 
-        let window_slot: WindowSlot = Rc::new(RefCell::new(None));
+            let windows: WindowMap = Rc::new(RefCell::new(HashMap::new()));
 
-        let quit_ctrl = Arc::clone(&app_controller);
-        cx.on_app_quit(move |_cx| {
-            quit_ctrl.shutdown();
-            async {}
-        })
-        .detach();
-
-        let loop_ctrl = Arc::clone(&app_controller);
-        let loop_tray = Rc::clone(&tray);
-        let loop_slot = Rc::clone(&window_slot);
-
-        cx.spawn(async move |cx| {
-            while let Ok(event) = rx.recv().await {
-                let ctrl = Arc::clone(&loop_ctrl);
-                let tray_ref = Rc::clone(&loop_tray);
-                let slot_ref = Rc::clone(&loop_slot);
-
-                cx.update(|cx| {
-                    handle_tray_event(event, &ctrl, &tray_ref, &slot_ref, cx);
+            // Reconcile proxy state off the main thread on launch so startup is always instant.
+            let launch_ctrl = Arc::clone(&app_controller);
+            let launch_tray = Rc::clone(&tray);
+            cx.spawn(async move |cx| {
+                let task_ctrl = Arc::clone(&launch_ctrl);
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { task_ctrl.reconcile_on_launch() })
+                    .await;
+                if let Err(err) = res {
+                    let entry = LoggerEntry::new().with_error(err);
+                    error!(entry = entry, "launch reconciliation failed");
+                }
+                cx.update(|_cx| {
+                    launch_tray
+                        .borrow_mut()
+                        .update(&launch_ctrl.tray_snapshot());
                 });
-            }
-        })
-        .detach();
+            })
+            .detach();
 
-        info!("proxytap app started");
-    });
+            // Run shutdown with a strict deadline so quitting can never hang the app.
+            let quit_ctrl = Arc::clone(&app_controller);
+            cx.on_app_quit(move |_cx| {
+                let ctrl = Arc::clone(&quit_ctrl);
+                async move {
+                    let (done_tx, done_rx) = mpsc::channel();
+                    std::thread::spawn(move || {
+                        ctrl.shutdown();
+                        let _ = done_tx.send(());
+                    });
+                    if done_rx.recv_timeout(Duration::from_secs(2)).is_err() {
+                        warn!("shutdown exceeded 2s deadline; proceeding with app exit");
+                    }
+                }
+            })
+            .detach();
+
+            let loop_ctrl = Arc::clone(&app_controller);
+            let loop_tray = Rc::clone(&tray);
+            let loop_windows = Rc::clone(&windows);
+
+            cx.spawn(async move |cx| {
+                while let Ok(event) = rx.recv().await {
+                    let ctrl = Arc::clone(&loop_ctrl);
+                    let tray_ref = Rc::clone(&loop_tray);
+                    let win_ref = Rc::clone(&loop_windows);
+
+                    cx.update(|cx| {
+                        handle_tray_event(event, &ctrl, &tray_ref, &win_ref, cx);
+                    });
+                }
+            })
+            .detach();
+
+            info!("proxytap app started");
+        });
 }
 
 fn handle_tray_event(
     event: TrayEvent,
     controller: &SharedController,
     tray: &Rc<RefCell<TrayController>>,
-    window_slot: &WindowSlot,
+    windows: &WindowMap,
     cx: &mut App,
 ) {
-    let sync_tray = |cx_ctrl: &SharedController, tray_rc: &Rc<RefCell<TrayController>>| {
-        tray_rc.borrow_mut().update(&cx_ctrl.tray_snapshot());
-    };
-
     match event {
+        TrayEvent::MenuOpened => {
+            let bg_ctrl = Arc::clone(controller);
+            let bg_ctrl_task = Arc::clone(controller);
+            let bg_tray = Rc::clone(tray);
+            cx.spawn(async move |cx| {
+                let before = bg_ctrl_task.tray_snapshot();
+                cx.background_executor()
+                    .spawn(async move { bg_ctrl_task.refresh_helper_status() })
+                    .await;
+                let after = bg_ctrl.tray_snapshot();
+                if before != after {
+                    cx.update(|_cx| {
+                        bg_tray.borrow_mut().update(&after);
+                    });
+                }
+            })
+            .detach();
+        }
         TrayEvent::OpenApprovalSettings => {
             controller.open_approval_settings();
         }
         TrayEvent::ToggleEnabled => {
-            if let Err(err) = controller.toggle_enabled() {
-                sync_tray(controller, tray);
-                open_or_focus_window(
-                    Page::Servers,
-                    Some((err.to_string(), true)),
-                    controller,
-                    tray,
-                    window_slot,
-                    cx,
-                );
-            } else {
-                sync_tray(controller, tray);
-            }
+            let bg_ctrl = Arc::clone(controller);
+            let bg_ctrl_task = Arc::clone(controller);
+            let bg_tray = Rc::clone(tray);
+            let bg_windows = Rc::clone(windows);
+            cx.spawn(async move |cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { bg_ctrl_task.toggle_enabled() })
+                    .await;
+                cx.update(|cx| {
+                    let snapshot = bg_ctrl.tray_snapshot();
+                    bg_tray.borrow_mut().update(&snapshot);
+                    match res {
+                        Ok(()) => {
+                            let label = if snapshot.enabled {
+                                "ProxyTap 已开启"
+                            } else {
+                                "ProxyTap 已关闭"
+                            };
+                            show_hud_toast(label, cx);
+                        }
+                        Err(err) => {
+                            open_or_focus_window(
+                                WindowTarget::Servers,
+                                Some(Banner {
+                                    text: err.to_string(),
+                                    is_error: true,
+                                }),
+                                &bg_ctrl,
+                                &bg_tray,
+                                &bg_windows,
+                                cx,
+                            );
+                        }
+                    }
+                });
+            })
+            .detach();
         }
         TrayEvent::SetMode(mode) => {
-            if let Err(err) = controller.set_mode(mode) {
-                open_or_focus_window(
-                    Page::Preferences,
-                    Some((err.to_string(), true)),
-                    controller,
-                    tray,
-                    window_slot,
-                    cx,
-                );
-            }
-            sync_tray(controller, tray);
+            let bg_ctrl = Arc::clone(controller);
+            let bg_ctrl_task = Arc::clone(controller);
+            let bg_tray = Rc::clone(tray);
+            let bg_windows = Rc::clone(windows);
+            cx.spawn(async move |cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { bg_ctrl_task.set_mode(mode) })
+                    .await;
+                cx.update(|cx| {
+                    bg_tray.borrow_mut().update(&bg_ctrl.tray_snapshot());
+                    match res {
+                        Ok(()) => {
+                            let msg = match mode {
+                                ProxyMode::Pac => "已切换到 PAC 自动模式",
+                                ProxyMode::Global => "已切换到全局模式",
+                                ProxyMode::Manual => "已切换到手动模式",
+                            };
+                            show_hud_toast(msg, cx);
+                        }
+                        Err(err) => {
+                            open_or_focus_window(
+                                WindowTarget::Preferences(PrefsTab::General),
+                                Some(Banner {
+                                    text: err.to_string(),
+                                    is_error: true,
+                                }),
+                                &bg_ctrl,
+                                &bg_tray,
+                                &bg_windows,
+                                cx,
+                            );
+                        }
+                    }
+                });
+            })
+            .detach();
         }
         TrayEvent::SelectServer(id) => {
-            if let Err(err) = controller.select_server(&id) {
-                open_or_focus_window(
-                    Page::Servers,
-                    Some((err.to_string(), true)),
-                    controller,
-                    tray,
-                    window_slot,
-                    cx,
-                );
-            }
-            sync_tray(controller, tray);
+            let bg_ctrl = Arc::clone(controller);
+            let bg_ctrl_task = Arc::clone(controller);
+            let bg_tray = Rc::clone(tray);
+            let bg_windows = Rc::clone(windows);
+            cx.spawn(async move |cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { bg_ctrl_task.select_server(&id) })
+                    .await;
+                cx.update(|cx| {
+                    bg_tray.borrow_mut().update(&bg_ctrl.tray_snapshot());
+                    if let Err(err) = res {
+                        open_or_focus_window(
+                            WindowTarget::Servers,
+                            Some(Banner {
+                                text: err.to_string(),
+                                is_error: true,
+                            }),
+                            &bg_ctrl,
+                            &bg_tray,
+                            &bg_windows,
+                            cx,
+                        );
+                    }
+                });
+            })
+            .detach();
         }
         TrayEvent::ImportFromClipboard => {
-            let notice = match read_clipboard() {
+            let banner = match read_clipboard() {
                 Some(raw) => match controller.import_ss_url(&raw) {
-                    Ok(srv) => (format!("已导入服务器：{}", srv.display_label()), false),
-                    Err(err) => (err.to_string(), true),
+                    Ok(srv) => Banner {
+                        text: format!("已导入服务器：{}", srv.display_label()),
+                        is_error: false,
+                    },
+                    Err(err) => Banner {
+                        text: err.to_string(),
+                        is_error: true,
+                    },
                 },
-                None => ("剪贴板中没有文本内容".to_string(), true),
+                None => Banner {
+                    text: "剪贴板中没有文本内容".to_string(),
+                    is_error: true,
+                },
             };
-            sync_tray(controller, tray);
+            tray.borrow_mut().update(&controller.tray_snapshot());
             open_or_focus_window(
-                Page::Servers,
-                Some(notice),
+                WindowTarget::Servers,
+                Some(banner),
                 controller,
                 tray,
-                window_slot,
+                windows,
                 cx,
             );
         }
@@ -184,25 +308,40 @@ fn handle_tray_event(
             let bg_ctrl = Arc::clone(controller);
             let bg_ctrl_task = Arc::clone(controller);
             let bg_tray = Rc::clone(tray);
-            let bg_slot = Rc::clone(window_slot);
+            let bg_windows = Rc::clone(windows);
             cx.spawn(async move |cx| {
                 let res = cx
                     .background_executor()
                     .spawn(async move { bg_ctrl_task.update_gfwlist() })
                     .await;
                 cx.update(|cx| {
-                    let notice = match res {
-                        Ok((ts, count)) => {
-                            (format!("GFWList 已更新（{ts} · {count} 条规则）"), false)
-                        }
-                        Err(err) => (err.to_string(), true),
+                    let banner = match res {
+                        Ok((ts, count)) => Banner {
+                            text: format!("GFWList 已更新（{ts} · {count} 条规则）"),
+                            is_error: false,
+                        },
+                        Err(err) => Banner {
+                            text: err.to_string(),
+                            is_error: true,
+                        },
                     };
+                    // Refresh open PAC window in place if still alive.
+                    if let Some((handle, weak_entity)) =
+                        bg_windows.borrow().get(&WindowId::Pac).cloned()
+                        && let Some(entity) = weak_entity.upgrade()
+                    {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            entity.update(cx, |view, cx| {
+                                view.focus_target(WindowTarget::Pac(PacTab::Overview), window, cx);
+                            });
+                        });
+                    }
                     open_or_focus_window(
-                        Page::Preferences,
-                        Some(notice),
+                        WindowTarget::Preferences(PrefsTab::Pac),
+                        Some(banner),
                         &bg_ctrl,
                         &bg_tray,
-                        &bg_slot,
+                        &bg_windows,
                         cx,
                     );
                 });
@@ -211,24 +350,49 @@ fn handle_tray_event(
         }
         TrayEvent::CopyShellCommand => {
             write_clipboard(&controller.shell_export_command());
+            show_hud_toast("已复制终端代理命令", cx);
         }
         TrayEvent::OpenTrafficPanel => {
-            open_or_focus_window(Page::Traffic, None, controller, tray, window_slot, cx);
+            open_or_focus_window(WindowTarget::Traffic, None, controller, tray, windows, cx);
         }
         TrayEvent::OpenServers => {
-            open_or_focus_window(Page::Servers, None, controller, tray, window_slot, cx);
+            open_or_focus_window(WindowTarget::Servers, None, controller, tray, windows, cx);
+        }
+        TrayEvent::OpenPacOverview => {
+            open_or_focus_window(
+                WindowTarget::Pac(PacTab::Overview),
+                None,
+                controller,
+                tray,
+                windows,
+                cx,
+            );
         }
         TrayEvent::OpenPacRules => {
-            open_or_focus_window(Page::PacRules, None, controller, tray, window_slot, cx);
+            open_or_focus_window(
+                WindowTarget::Pac(PacTab::UserRules),
+                None,
+                controller,
+                tray,
+                windows,
+                cx,
+            );
         }
         TrayEvent::OpenPreferences => {
-            open_or_focus_window(Page::Preferences, None, controller, tray, window_slot, cx);
+            open_or_focus_window(
+                WindowTarget::Preferences(PrefsTab::General),
+                None,
+                controller,
+                tray,
+                windows,
+                cx,
+            );
         }
         TrayEvent::OpenLogs => {
-            open_or_focus_window(Page::Logs, None, controller, tray, window_slot, cx);
+            open_or_focus_window(WindowTarget::Logs, None, controller, tray, windows, cx);
         }
         TrayEvent::OpenAbout => {
-            open_or_focus_window(Page::About, None, controller, tray, window_slot, cx);
+            open_or_focus_window(WindowTarget::About, None, controller, tray, windows, cx);
         }
         TrayEvent::Quit => {
             cx.quit();
@@ -237,36 +401,39 @@ fn handle_tray_event(
 }
 
 fn open_or_focus_window(
-    page: Page,
-    banner: Option<(String, bool)>,
+    target: WindowTarget,
+    banner: Option<Banner>,
     controller: &SharedController,
     tray: &Rc<RefCell<TrayController>>,
-    window_slot: &WindowSlot,
+    windows: &WindowMap,
     cx: &mut App,
 ) {
-    // Check if an existing window handle is still alive.
-    let existing = window_slot.borrow().clone();
-    if let Some((handle, entity)) = existing {
-        let updated = handle.update(cx, |_, window, cx| {
-            entity.update(cx, |view, cx| {
-                view.navigate_to(page, window, cx);
-                if let Some((text, is_error)) = banner.clone() {
-                    view.show_banner(text, is_error, cx);
-                }
+    let win_id = target.window_id();
+    let existing = windows.borrow().get(&win_id).cloned();
+    if let Some((handle, weak_entity)) = existing {
+        if let Some(entity) = weak_entity.upgrade() {
+            let updated = handle.update(cx, |_, window, cx| {
+                entity.update(cx, |view, cx| {
+                    view.focus_target(target, window, cx);
+                    view.set_banner(banner.clone(), cx);
+                });
+                window.activate_window();
             });
-            window.activate_window();
-        });
-        if updated.is_ok() {
-            cx.activate(true);
-            return;
+            if updated.is_ok() {
+                cx.activate(true);
+                return;
+            }
         }
-        // Window was previously closed by user; drop stale handle and recreate.
-        *window_slot.borrow_mut() = None;
+        windows.borrow_mut().remove(&win_id);
     }
 
-    let bounds = Bounds::centered(None, size(px(860.), px(540.)), cx);
+    let bounds = Bounds::centered(None, win_id.default_size(), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some(win_id.title().into()),
+            ..TitlebarOptions::default()
+        }),
         ..WindowOptions::default()
     };
 
@@ -278,19 +445,21 @@ fn open_or_focus_window(
 
     let ctrl_clone = Arc::clone(controller);
     match gpui_kit::open_window(options, cx, |window, cx| {
-        let entity = cx.new(|cx| MainWindow::new(ctrl_clone, page, on_tray_sync, window, cx));
-        if let Some((text, is_error)) = banner {
-            entity.update(cx, |view, cx| view.show_banner(text, is_error, cx));
+        let entity = cx.new(|cx| WindowShell::new(ctrl_clone, target, on_tray_sync, window, cx));
+        if let Some(b) = banner {
+            entity.update(cx, |view, cx| view.set_banner(Some(b), cx));
         }
         entity
     }) {
         Ok((handle, entity)) => {
-            *window_slot.borrow_mut() = Some((handle, entity));
+            windows
+                .borrow_mut()
+                .insert(win_id, (handle, entity.downgrade()));
             cx.activate(true);
         }
         Err(err) => {
             let entry = LoggerEntry::new().with_error(err);
-            error!(entry = entry, "failed to open main window");
+            error!(entry = entry, "failed to open window");
         }
     }
 }

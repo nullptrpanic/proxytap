@@ -64,6 +64,9 @@ struct RunningServices {
 
 pub struct LocalProxyEngine {
     runtime: Runtime,
+    /// Serializes `start()` and `stop()` so concurrent background requests never race
+    /// on port bindings or leak an overwritten server instance.
+    lifecycle_lock: Mutex<()>,
     running: Mutex<Option<RunningServices>>,
     observers: Mutex<Vec<Arc<dyn TrafficObserver>>>,
 }
@@ -77,6 +80,7 @@ impl LocalProxyEngine {
             .build()?;
         Ok(Self {
             runtime,
+            lifecycle_lock: Mutex::new(()),
             running: Mutex::new(None),
             observers: Mutex::new(Vec::new()),
         })
@@ -100,6 +104,10 @@ impl LocalProxyEngine {
 
 impl ProxyEngine for LocalProxyEngine {
     fn start(&self, spec: &EngineStartSpec) -> Result<EngineStatus, CoreError> {
+        let _lifecycle = self
+            .lifecycle_lock
+            .lock()
+            .map_err(|_| CoreError::LockPoisoned)?;
         let prev = {
             let mut guard = self.running.lock().map_err(|_| CoreError::LockPoisoned)?;
             guard.take()
@@ -135,6 +143,7 @@ impl ProxyEngine for LocalProxyEngine {
     }
 
     fn stop(&self) {
+        let _lifecycle = self.lifecycle_lock.lock();
         let existing = self.running.lock().ok().and_then(|mut g| g.take());
         self.stop_inner(existing);
     }

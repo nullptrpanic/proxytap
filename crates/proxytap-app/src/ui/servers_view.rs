@@ -1,11 +1,16 @@
+use std::sync::Arc;
+
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{ActiveTheme, Disableable};
+use gpui_kit::component::select::{Select, SelectEvent, SelectState};
+use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, IndexPath};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use proxytap_tray::config::{CipherMethod, ServerConfig};
 use uuid::Uuid;
 
+use super::theme::card_surface_bg;
+use super::window_shell::close_window_deferred;
 use super::{NoticeCallback, SharedController};
 
 #[derive(Debug, Clone)]
@@ -74,6 +79,18 @@ pub fn parse_port_field(raw: &str) -> Result<u16, &'static str> {
     Ok(port)
 }
 
+fn cipher_items() -> Vec<&'static str> {
+    CipherMethod::ALL.iter().map(|c| c.as_str()).collect()
+}
+
+fn cipher_index(method: CipherMethod) -> IndexPath {
+    let row = CipherMethod::ALL
+        .iter()
+        .position(|c| *c == method)
+        .unwrap_or(1);
+    IndexPath::default().row(row)
+}
+
 pub struct ServersView {
     controller: SharedController,
     on_saved: NoticeCallback,
@@ -81,9 +98,12 @@ pub struct ServersView {
     selected_idx: Option<usize>,
     host_input: Entity<InputState>,
     port_input: Entity<InputState>,
+    cipher_select: Entity<SelectState<Vec<&'static str>>>,
     password_input: Entity<InputState>,
     remark_input: Entity<InputState>,
     selected_cipher: CipherMethod,
+    saving: bool,
+    _cipher_sub: Subscription,
 }
 
 impl ServersView {
@@ -96,12 +116,38 @@ impl ServersView {
         let host_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("例如 jp1.example.com"));
         let port_input = cx.new(|cx| InputState::new(window, cx).placeholder("8388"));
+        let cipher_select = cx.new(|cx| {
+            SelectState::new(
+                cipher_items(),
+                Some(cipher_index(CipherMethod::Aes256Gcm2022)),
+                window,
+                cx,
+            )
+        });
         let password_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("服务器密码")
                 .masked(true)
         });
         let remark_input = cx.new(|cx| InputState::new(window, cx).placeholder("例如 东京 01"));
+
+        let cipher_sub = cx.subscribe_in(
+            &cipher_select,
+            window,
+            |this, _, event: &SelectEvent<Vec<&'static str>>, _window, cx| {
+                if let SelectEvent::Confirm(Some(raw)) = event
+                    && let Ok(method) = raw.parse::<CipherMethod>()
+                {
+                    this.selected_cipher = method;
+                    if let Some(idx) = this.selected_idx
+                        && let Some(draft) = this.drafts.get_mut(idx)
+                    {
+                        draft.method = method;
+                    }
+                    cx.notify();
+                }
+            },
+        );
 
         let mut view = Self {
             controller,
@@ -110,9 +156,12 @@ impl ServersView {
             selected_idx: None,
             host_input,
             port_input,
+            cipher_select,
             password_input,
             remark_input,
             selected_cipher: CipherMethod::Aes256Gcm2022,
+            saving: false,
+            _cipher_sub: cipher_sub,
         };
         view.reload_from_controller(window, cx);
         view
@@ -130,6 +179,7 @@ impl ServersView {
             .as_deref()
             .and_then(|id| self.drafts.iter().position(|s| s.id == id))
             .or_else(|| (!self.drafts.is_empty()).then_some(0));
+        self.saving = false;
         self.load_selected_into_inputs(window, cx);
         cx.notify();
     }
@@ -152,6 +202,9 @@ impl ServersView {
         match current {
             Some(draft) => {
                 self.selected_cipher = draft.method;
+                self.cipher_select.update(cx, |s, cx| {
+                    s.set_selected_index(Some(cipher_index(draft.method)), window, cx);
+                });
                 self.host_input
                     .update(cx, |s, cx| s.set_value(draft.host, window, cx));
                 self.port_input
@@ -163,6 +216,13 @@ impl ServersView {
             }
             None => {
                 self.selected_cipher = CipherMethod::Aes256Gcm2022;
+                self.cipher_select.update(cx, |s, cx| {
+                    s.set_selected_index(
+                        Some(cipher_index(CipherMethod::Aes256Gcm2022)),
+                        window,
+                        cx,
+                    );
+                });
                 self.host_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
                 self.port_input
@@ -218,6 +278,9 @@ impl ServersView {
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
         self.flush_inputs_into_selected(cx);
         let mut validated = Vec::with_capacity(self.drafts.len());
         for draft in self.drafts.clone() {
@@ -234,35 +297,61 @@ impl ServersView {
             .selected_idx
             .and_then(|i| validated.get(i))
             .map(|s| s.id.clone());
-        match self.controller.save_servers(validated, selected_id) {
-            Ok(()) => {
-                self.reload_from_controller(window, cx);
-                (self.on_saved)(Some("服务器配置已保存".to_string()), false, cx);
+        self.saving = true;
+        cx.notify();
+
+        let ctrl = Arc::clone(&self.controller);
+        let on_saved = self.on_saved.clone();
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { ctrl.save_servers(validated, selected_id) })
+                .await;
+            if weak
+                .update_in(cx, |this, window, cx| {
+                    this.saving = false;
+                    match res {
+                        Ok(()) => {
+                            (this.on_saved)(None, false, cx);
+                            close_window_deferred(window, cx);
+                        }
+                        Err(err) => {
+                            (this.on_saved)(Some(err.to_string()), true, cx);
+                            cx.notify();
+                        }
+                    }
+                })
+                .is_err()
+            {
+                let _ = cx.update(|_window, cx| {
+                    (on_saved)(None, false, cx);
+                });
             }
-            Err(err) => {
-                (self.on_saved)(Some(err.to_string()), true, cx);
-            }
-        }
+        })
+        .detach();
     }
 }
 
 impl Render for ServersView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let is_dark = theme.is_dark();
         let has_selected = self.selected_idx.is_some();
 
         div()
             .flex()
             .flex_col()
             .size_full()
+            .bg(theme.background)
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .min_h(px(0.))
                     .child(
+                        // Left server list column (ShadowsocksX-NG style)
                         div()
-                            .w(px(210.))
+                            .w(px(230.))
                             .h_full()
                             .border_r_1()
                             .border_color(theme.border)
@@ -274,10 +363,9 @@ impl Render for ServersView {
                                     .id("srv-list-scroll")
                                     .flex_1()
                                     .overflow_y_scroll()
-                                    .p_2()
+                                    .py_1p5()
                                     .flex()
                                     .flex_col()
-                                    .gap_1()
                                     .children(self.drafts.iter().enumerate().map(
                                         |(idx, draft)| {
                                             let is_sel = self.selected_idx == Some(idx);
@@ -289,9 +377,8 @@ impl Render for ServersView {
                                             };
                                             div()
                                                 .id(("srv-item", idx))
-                                                .px_2p5()
-                                                .py_1p5()
-                                                .rounded(px(6.))
+                                                .px_3p5()
+                                                .py_2()
                                                 .cursor_pointer()
                                                 .bg(if is_sel {
                                                     theme.primary
@@ -308,12 +395,21 @@ impl Render for ServersView {
                                                         this.select_index(idx, window, cx);
                                                     },
                                                 ))
-                                                .child(div().text_sm().child(label))
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(if is_sel {
+                                                            FontWeight::MEDIUM
+                                                        } else {
+                                                            FontWeight::NORMAL
+                                                        })
+                                                        .child(label),
+                                                )
                                                 .child(
                                                     div()
                                                         .text_xs()
                                                         .text_color(if is_sel {
-                                                            theme.primary_foreground
+                                                            theme.primary_foreground.opacity(0.85)
                                                         } else {
                                                             theme.muted_foreground
                                                         })
@@ -323,113 +419,126 @@ impl Render for ServersView {
                                     )),
                             )
                             .child(
+                                // Bottom +/- bar matching ShadowsocksX-NG
                                 div()
                                     .border_t_1()
                                     .border_color(theme.border)
-                                    .p_2()
+                                    .h(px(36.))
                                     .flex()
-                                    .gap_2()
-                                    .child(Button::new("srv-add").label("＋").on_click(
-                                        cx.listener(|this, _, window, cx| {
-                                            this.add_server(window, cx);
-                                        }),
-                                    ))
+                                    .items_center()
                                     .child(
-                                        Button::new("srv-del")
-                                            .label("－")
-                                            .disabled(!has_selected)
+                                        div()
+                                            .id("srv-add")
+                                            .w(px(38.))
+                                            .h_full()
+                                            .border_r_1()
+                                            .border_color(theme.border)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .text_color(theme.foreground)
+                                            .hover(|s| s.bg(theme.accent))
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                this.remove_selected(window, cx);
-                                            })),
+                                                this.add_server(window, cx);
+                                            }))
+                                            .child(Icon::new(IconName::Plus).size(px(15.))),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("srv-del")
+                                            .w(px(38.))
+                                            .h_full()
+                                            .border_r_1()
+                                            .border_color(theme.border)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(has_selected, |el| {
+                                                el.cursor_pointer()
+                                                    .text_color(theme.foreground)
+                                                    .hover(|s| s.bg(theme.accent))
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.remove_selected(window, cx);
+                                                    }))
+                                            })
+                                            .when(!has_selected, |el| {
+                                                el.text_color(theme.muted_foreground.opacity(0.45))
+                                            })
+                                            .child(Icon::new(IconName::Minus).size(px(15.))),
                                     ),
                             ),
                     )
                     .child(
+                        // Right ShadowsocksX-NG style grouped box
                         div()
                             .flex_1()
                             .p_5()
                             .flex()
                             .flex_col()
-                            .gap_3p5()
+                            .justify_center()
                             .when(!has_selected, |el| {
-                                el.items_center().justify_center().child(
+                                el.items_center().child(
                                     div().text_sm().text_color(theme.muted_foreground).child(
-                                        "点击左下角「＋」添加服务器，或从托盘剪贴板导入 ss:// 链接",
+                                        "点击左下角「＋」添加服务器，或从托盘菜单导入 ss:// 链接",
                                     ),
                                 )
                             })
                             .when(has_selected, |el| {
-                                el.child(form_row(
-                                    "地址",
-                                    &theme,
+                                el.child(
                                     div()
+                                        .w_full()
+                                        .p_5()
+                                        .rounded(px(8.))
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .bg(card_surface_bg(is_dark))
                                         .flex()
-                                        .flex_1()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(div().flex_1().child(Input::new(&self.host_input)))
-                                        .child(
+                                        .flex_col()
+                                        .gap_4()
+                                        .child(form_row(
+                                            "地址",
+                                            &theme,
                                             div()
-                                                .text_sm()
-                                                .text_color(theme.muted_foreground)
-                                                .child(":"),
-                                        )
-                                        .child(
-                                            div().w(px(88.)).child(Input::new(&self.port_input)),
-                                        ),
-                                ))
-                                .child(form_row(
-                                    "加密方法",
-                                    &theme,
-                                    div().flex().flex_1().flex_wrap().gap_1p5().children(
-                                        CipherMethod::ALL.iter().enumerate().map(|(i, cipher)| {
-                                            let active = self.selected_cipher == *cipher;
-                                            let c = *cipher;
-                                            div()
-                                                .id(("cipher-opt", i))
-                                                .px_2p5()
-                                                .py_1()
-                                                .rounded(px(5.))
-                                                .border_1()
-                                                .border_color(if active {
-                                                    theme.primary
-                                                } else {
-                                                    theme.border
-                                                })
-                                                .bg(if active {
-                                                    theme.primary
-                                                } else {
-                                                    theme.background
-                                                })
-                                                .text_color(if active {
-                                                    theme.primary_foreground
-                                                } else {
-                                                    theme.foreground
-                                                })
-                                                .text_xs()
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(
-                                                    move |this, _, _window, cx| {
-                                                        this.selected_cipher = c;
-                                                        cx.notify();
-                                                    },
-                                                ))
-                                                .child(cipher.as_str())
-                                        }),
-                                    ),
-                                ))
-                                .child(form_row(
-                                    "密码",
-                                    &theme,
-                                    div()
-                                        .flex_1()
-                                        .child(Input::new(&self.password_input).mask_toggle()),
-                                ))
-                                .child(form_row(
-                                    "备注",
-                                    &theme,
-                                    div().flex_1().child(Input::new(&self.remark_input)),
-                                ))
+                                                .flex()
+                                                .flex_1()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .child(Input::new(&self.host_input)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(":"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(90.))
+                                                        .child(Input::new(&self.port_input)),
+                                                ),
+                                        ))
+                                        .child(form_row(
+                                            "加密方法",
+                                            &theme,
+                                            div().flex_1().child(Select::new(&self.cipher_select)),
+                                        ))
+                                        .child(form_row(
+                                            "密码",
+                                            &theme,
+                                            div().flex_1().child(
+                                                Input::new(&self.password_input).mask_toggle(),
+                                            ),
+                                        ))
+                                        .child(form_row(
+                                            "备注",
+                                            &theme,
+                                            div().flex_1().child(Input::new(&self.remark_input)),
+                                        )),
+                                )
                             }),
                     ),
             )
@@ -437,22 +546,30 @@ impl Render for ServersView {
                 div()
                     .border_t_1()
                     .border_color(theme.border)
-                    .px_4()
+                    .px_5()
                     .py_3()
                     .flex()
                     .justify_end()
-                    .gap_2()
+                    .gap_2p5()
                     .child(
                         Button::new("srv-cancel")
+                            .min_w(px(88.))
                             .label("取消")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.reload_from_controller(window, cx);
+                            .disabled(self.saving)
+                            .on_click(cx.listener(|_this, _, window, cx| {
+                                close_window_deferred(window, cx);
                             })),
                     )
                     .child(
                         Button::new("srv-save")
+                            .min_w(px(88.))
                             .primary()
-                            .label("确定")
+                            .label(if self.saving {
+                                "保存中…"
+                            } else {
+                                "确定"
+                            })
+                            .disabled(self.saving)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.save(window, cx);
                             })),
@@ -469,14 +586,14 @@ fn form_row(
     div()
         .flex()
         .items_center()
-        .gap_3()
+        .gap_3p5()
         .child(
             div()
                 .w(px(76.))
                 .flex()
                 .justify_end()
                 .text_sm()
-                .text_color(theme.muted_foreground)
+                .text_color(theme.foreground)
                 .child(label),
         )
         .child(content)

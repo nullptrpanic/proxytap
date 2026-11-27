@@ -1,10 +1,38 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use proxytap_logger::{LoggerEntry, debug};
 
 use super::PacError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PacRuleAction {
+    Proxy,
+    Direct,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PacRuleSource {
+    User,
+    GfwList,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PacRuleEntry {
+    pub domain: String,
+    pub action: PacRuleAction,
+    pub source: PacRuleSource,
+}
+
+impl PacRuleEntry {
+    pub fn expression(&self) -> String {
+        match self.action {
+            PacRuleAction::Proxy => format!("||{}", self.domain),
+            PacRuleAction::Direct => format!("@@||{}", self.domain),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CompiledRules {
@@ -17,6 +45,14 @@ impl CompiledRules {
     pub fn rule_count(&self) -> usize {
         self.proxy_domains.len() + self.direct_domains.len()
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompiledRulesDetailed {
+    pub compiled: CompiledRules,
+    pub entries: Vec<PacRuleEntry>,
+    pub user_count: usize,
+    pub gfwlist_count: usize,
 }
 
 pub fn decode_gfwlist(raw: &str) -> Result<String, PacError> {
@@ -34,40 +70,79 @@ pub fn decode_gfwlist(raw: &str) -> Result<String, PacError> {
 }
 
 pub fn compile_rules(gfwlist_text: &str, user_rules_text: &str) -> CompiledRules {
+    compile_rules_detailed(gfwlist_text, user_rules_text).compiled
+}
+
+pub fn compile_rules_detailed(gfwlist_text: &str, user_rules_text: &str) -> CompiledRulesDetailed {
     let (gfw_proxy, gfw_direct, gfw_skipped) = parse_autoproxy_list(gfwlist_text);
     let (user_proxy, user_direct, user_skipped) = parse_autoproxy_list(user_rules_text);
 
-    let mut proxy_domains = gfw_proxy;
-    let mut direct_domains = gfw_direct;
+    let mut merged: BTreeMap<String, (PacRuleAction, PacRuleSource)> = BTreeMap::new();
 
+    for domain in gfw_proxy {
+        merged.insert(domain, (PacRuleAction::Proxy, PacRuleSource::GfwList));
+    }
     // Within GFWList, @@ direct exceptions beat proxy entries for the same exact domain.
-    for domain in &direct_domains {
-        proxy_domains.remove(domain);
+    for domain in gfw_direct {
+        merged.insert(domain, (PacRuleAction::Direct, PacRuleSource::GfwList));
     }
-
-    // User proxy rules override GFWList direct exceptions.
+    // User proxy rules override GFWList direct exceptions and proxy entries.
     for domain in user_proxy {
-        direct_domains.remove(&domain);
-        proxy_domains.insert(domain);
+        merged.insert(domain, (PacRuleAction::Proxy, PacRuleSource::User));
     }
-
     // User direct exceptions override both GFWList and user proxy rules for the same domain.
     for domain in user_direct {
-        proxy_domains.remove(&domain);
-        direct_domains.insert(domain);
+        merged.insert(domain, (PacRuleAction::Direct, PacRuleSource::User));
     }
 
+    let mut proxy_domains = BTreeSet::new();
+    let mut direct_domains = BTreeSet::new();
+    let mut user_entries = Vec::new();
+    let mut gfw_entries = Vec::new();
+
+    for (domain, (action, source)) in merged {
+        match action {
+            PacRuleAction::Proxy => {
+                proxy_domains.insert(domain.clone());
+            }
+            PacRuleAction::Direct => {
+                direct_domains.insert(domain.clone());
+            }
+        }
+        let entry = PacRuleEntry {
+            domain,
+            action,
+            source,
+        };
+        match source {
+            PacRuleSource::User => user_entries.push(entry),
+            PacRuleSource::GfwList => gfw_entries.push(entry),
+        }
+    }
+
+    let user_count = user_entries.len();
+    let gfwlist_count = gfw_entries.len();
+    let mut entries = Vec::with_capacity(user_count + gfwlist_count);
+    entries.extend(user_entries);
+    entries.extend(gfw_entries);
+
     let skipped_count = gfw_skipped + user_skipped;
-    let entry = LoggerEntry::new()
+    let log_entry = LoggerEntry::new()
         .with_entry("proxy_domains", proxy_domains.len())
         .with_entry("direct_domains", direct_domains.len())
+        .with_entry("user_rules", user_count)
         .with_entry("skipped", skipped_count);
-    debug!(entry = entry, "compiled autoproxy rules");
+    debug!(entry = log_entry, "compiled autoproxy rules");
 
-    CompiledRules {
-        proxy_domains,
-        direct_domains,
-        skipped_count,
+    CompiledRulesDetailed {
+        compiled: CompiledRules {
+            proxy_domains,
+            direct_domains,
+            skipped_count,
+        },
+        entries,
+        user_count,
+        gfwlist_count,
     }
 }
 

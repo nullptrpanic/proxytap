@@ -3,7 +3,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::Local;
-use proxytap_core::pac::{compile_rules, decode_gfwlist, generate_pac};
+use proxytap_core::pac::{
+    CompiledRulesDetailed, compile_rules, compile_rules_detailed, decode_gfwlist, generate_pac,
+};
 use proxytap_core::{CoreError, EngineStartSpec, EngineStatus, ProxyEngine};
 use proxytap_daemon::{DaemonStatus, SysProxyClient, SysProxyError};
 use proxytap_logger::{
@@ -100,6 +102,9 @@ pub struct TrayAppController<E: ProxyEngine, B: SysProxyBackend> {
     engine: Arc<E>,
     sysproxy: Arc<B>,
     log_handle: Option<FileLogHandle>,
+    /// Serializes mutating lifecycle operations across background threads while keeping
+    /// read-only queries (`config`, `tray_snapshot`, etc.) unblocked.
+    op_lock: Mutex<()>,
     state: Mutex<ControllerState>,
 }
 
@@ -122,6 +127,7 @@ impl<E: ProxyEngine, B: SysProxyBackend> TrayAppController<E, B> {
             engine,
             sysproxy,
             log_handle,
+            op_lock: Mutex::new(()),
             state: Mutex::new(ControllerState {
                 config,
                 helper_needs_approval: false,
@@ -164,18 +170,33 @@ impl<E: ProxyEngine, B: SysProxyBackend> TrayAppController<E, B> {
                 && guard.helper_needs_approval,
             servers,
             selected_server_label,
+            http_listen_addr: cfg.http.listen_addr.clone(),
+            http_port: cfg.http.port,
+            pac_port: cfg.pac.port,
         }
     }
 
     pub fn reconcile_on_launch(&self) -> Result<(), ControllerError> {
+        let _op = self
+            .op_lock
+            .lock()
+            .map_err(|_| ControllerError::LockPoisoned)?;
         let cfg = self.config();
         if !cfg.enabled {
             return Ok(());
         }
-        self.set_enabled(true)
+        self.set_enabled_locked(true)
     }
 
     pub fn set_enabled(&self, enabled: bool) -> Result<(), ControllerError> {
+        let _op = self
+            .op_lock
+            .lock()
+            .map_err(|_| ControllerError::LockPoisoned)?;
+        self.set_enabled_locked(enabled)
+    }
+
+    fn set_enabled_locked(&self, enabled: bool) -> Result<(), ControllerError> {
         if !enabled {
             {
                 let mut guard = self
@@ -214,11 +235,19 @@ impl<E: ProxyEngine, B: SysProxyBackend> TrayAppController<E, B> {
     }
 
     pub fn toggle_enabled(&self) -> Result<(), ControllerError> {
+        let _op = self
+            .op_lock
+            .lock()
+            .map_err(|_| ControllerError::LockPoisoned)?;
         let next = !self.config().enabled;
-        self.set_enabled(next)
+        self.set_enabled_locked(next)
     }
 
     pub fn set_mode(&self, mode: ProxyMode) -> Result<(), ControllerError> {
+        let _op = self
+            .op_lock
+            .lock()
+            .map_err(|_| ControllerError::LockPoisoned)?;
         let cfg = {
             let mut guard = self
                 .state
@@ -243,6 +272,10 @@ impl<E: ProxyEngine, B: SysProxyBackend> TrayAppController<E, B> {
     }
 
     pub fn select_server(&self, server_id: &str) -> Result<(), ControllerError> {
+        let _op = self
+            .op_lock
+            .lock()
+            .map_err(|_| ControllerError::LockPoisoned)?;
         let cfg = {
             let mut guard = self
                 .state
@@ -264,6 +297,10 @@ impl<E: ProxyEngine, B: SysProxyBackend> TrayAppController<E, B> {
 
     pub fn import_ss_url(&self, raw: &str) -> Result<ServerConfig, ControllerError> {
         let server = parse_ss_url(raw)?;
+        let _op = self
+            .op_lock
+            .lock()
+            .map_err(|_| ControllerError::LockPoisoned)?;
         let mut guard = self
             .state
             .lock()
@@ -282,6 +319,10 @@ impl<E: ProxyEngine, B: SysProxyBackend> TrayAppController<E, B> {
         servers: Vec<ServerConfig>,
         selected_server: Option<String>,
     ) -> Result<(), ControllerError> {
+        let _op = self
+            .op_lock
+            .lock()
+            .map_err(|_| ControllerError::LockPoisoned)?;
         let (prev_enabled, cfg) = {
             let mut guard = self
                 .state
@@ -301,7 +342,7 @@ impl<E: ProxyEngine, B: SysProxyBackend> TrayAppController<E, B> {
             if cfg.selected().is_some() {
                 self.start_engine_or_rollback(&cfg)?;
             } else {
-                self.set_enabled(false)?;
+                self.set_enabled_locked(false)?;
             }
         }
         Ok(())
@@ -315,6 +356,10 @@ impl<E: ProxyEngine, B: SysProxyBackend> TrayAppController<E, B> {
         log_max_size_mb: u64,
         launch_at_login: bool,
     ) -> Result<(), ControllerError> {
+        let _op = self
+            .op_lock
+            .lock()
+            .map_err(|_| ControllerError::LockPoisoned)?;
         let normalized_log_dir = log_dir
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -362,7 +407,21 @@ impl<E: ProxyEngine, B: SysProxyBackend> TrayAppController<E, B> {
         self.store.read_user_rules()
     }
 
+    pub fn pac_overview(&self) -> (CompiledRulesDetailed, String, String) {
+        let cfg = self.config();
+        let gfwlist_text = decode_gfwlist(&self.store.read_gfwlist_b64()).unwrap_or_default();
+        let user_rules = self.store.read_user_rules();
+        let detailed = compile_rules_detailed(&gfwlist_text, &user_rules);
+        let pac_js = generate_pac(&detailed.compiled, &cfg.http.listen_addr, cfg.http.port);
+        let pac_url = format!("http://127.0.0.1:{}/proxy.pac", cfg.pac.port);
+        (detailed, pac_js, pac_url)
+    }
+
     pub fn set_user_rules(&self, text: &str) -> Result<usize, ControllerError> {
+        let _op = self
+            .op_lock
+            .lock()
+            .map_err(|_| ControllerError::LockPoisoned)?;
         self.store.write_user_rules(text)?;
         let (pac_js, rule_count, cfg) = {
             let mut guard = self
@@ -398,9 +457,15 @@ impl<E: ProxyEngine, B: SysProxyBackend> TrayAppController<E, B> {
             None
         };
 
+        // Keep the potentially slow network fetch outside `op_lock` so toggles/saves aren't blocked.
         let raw_b64 = self
             .engine
             .fetch_gfwlist(&cfg.pac.gfwlist_url, proxy_url.as_deref())?;
+
+        let _op = self
+            .op_lock
+            .lock()
+            .map_err(|_| ControllerError::LockPoisoned)?;
         self.store.write_gfwlist_b64(&raw_b64)?;
 
         let timestamp = Local::now().format("%Y-%m-%d %H:%M").to_string();
@@ -430,6 +495,9 @@ impl<E: ProxyEngine, B: SysProxyBackend> TrayAppController<E, B> {
     }
 
     pub fn refresh_helper_status(&self) {
+        let Ok(_op) = self.op_lock.lock() else {
+            return;
+        };
         let (enabled, mode, was_pending, cfg) = {
             let Ok(guard) = self.state.lock() else {
                 return;

@@ -1,4 +1,6 @@
 use std::ffi::c_void;
+use std::thread;
+use std::time::Duration;
 
 use objc2_core_foundation::{
     CFArray, CFDictionary, CFMutableDictionary, CFNumber, CFRetained, CFString, CFType,
@@ -11,14 +13,27 @@ use proxytap_logger::{LoggerEntry, info};
 use crate::SysProxyError;
 use crate::mutation::{ProxyPatch, ProxyValue};
 
+const SC_LOCK_MAX_ATTEMPTS: usize = 5;
+const SC_LOCK_RETRY_DELAY: Duration = Duration::from_millis(100);
+
 pub fn apply_patch_to_system(patch: &ProxyPatch) -> Result<usize, SysProxyError> {
     let app_name = CFString::from_str("ProxyTapDaemon");
     let prefs = SCPreferences::new(None, &app_name, None)
         .ok_or_else(|| SysProxyError::SystemConfiguration("无法打开 SCPreferences".to_string()))?;
 
-    if !prefs.lock(true) {
+    let mut locked = false;
+    for attempt in 0..SC_LOCK_MAX_ATTEMPTS {
+        if prefs.lock(false) {
+            locked = true;
+            break;
+        }
+        if attempt + 1 < SC_LOCK_MAX_ATTEMPTS {
+            thread::sleep(SC_LOCK_RETRY_DELAY);
+        }
+    }
+    if !locked {
         return Err(SysProxyError::SystemConfiguration(
-            "获取 SCPreferences 锁失败（可能缺少 root 权限）".to_string(),
+            "获取 SCPreferences 锁超时（可能正被系统设置占用或缺少 root 权限）".to_string(),
         ));
     }
 

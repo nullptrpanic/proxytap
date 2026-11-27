@@ -7,17 +7,19 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSColor, NSControlStateValueOff, NSControlStateValueOn, NSFont, NSFontAttributeName,
-    NSForegroundColorAttributeName, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem,
-    NSVariableStatusItemLength,
+    NSForegroundColorAttributeName, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSMenuItemBadge,
+    NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
 };
 use objc2_foundation::{
-    NSAttributedString, NSAttributedStringKey, NSDictionary, NSMutableAttributedString, NSObject,
-    NSObjectProtocol, NSString,
+    NSAttributedString, NSAttributedStringKey, NSDictionary, NSObject, NSObjectProtocol, NSString,
 };
 
 use crate::config::ProxyMode;
-use crate::tray::icon::{paper_plane_icon, traffic_panel_symbol};
-use crate::tray::model::{TrayEvent, TraySnapshot, format_server_menu_title, format_status_title};
+use crate::tray::icon::{paper_plane_icon, power_symbol, traffic_panel_symbol};
+use crate::tray::model::{
+    TrayEvent, TraySnapshot, format_mode_tooltip, format_server_menu_title, format_status_title,
+    format_toggle_button,
+};
 
 pub type WillOpenSnapshotFn = Box<dyn Fn() -> TraySnapshot>;
 
@@ -26,6 +28,8 @@ struct DelegateIvars {
     sender: Sender<TrayEvent>,
     on_will_open: WillOpenSnapshotFn,
     status_item: Retained<NSStatusItem>,
+    icon_enabled: Retained<NSImage>,
+    icon_disabled: Retained<NSImage>,
     actions: RefCell<Vec<TrayEvent>>,
 }
 
@@ -40,9 +44,11 @@ define_class!(
     unsafe impl NSMenuDelegate for TrayMenuDelegate {
         #[unsafe(method(menuWillOpen:))]
         fn menu_will_open(&self, menu: &NSMenu) {
-            // Rebuild synchronously on the main thread before macOS displays the menu.
+            // Rebuild synchronously from in-memory snapshot (zero I/O or IPC on main thread),
+            // then trigger an asynchronous helper status check.
             let snapshot = (self.ivars().on_will_open)();
             self.rebuild_ui(menu, &snapshot);
+            let _ = self.ivars().sender.try_send(TrayEvent::MenuOpened);
         }
     }
 
@@ -73,6 +79,8 @@ impl TrayMenuDelegate {
             sender,
             on_will_open,
             status_item,
+            icon_enabled: paper_plane_icon(true),
+            icon_disabled: paper_plane_icon(false),
             actions: RefCell::new(Vec::new()),
         });
         unsafe { msg_send![super(this), init] }
@@ -92,8 +100,12 @@ impl TrayMenuDelegate {
     fn rebuild_ui(&self, menu: &NSMenu, snapshot: &TraySnapshot) {
         let mtm = self.ivars().mtm;
         if let Some(button) = self.ivars().status_item.button(mtm) {
-            let icon = paper_plane_icon(snapshot.enabled);
-            button.setImage(Some(&icon));
+            let icon = if snapshot.enabled {
+                &self.ivars().icon_enabled
+            } else {
+                &self.ivars().icon_disabled
+            };
+            button.setImage(Some(icon));
             let title = format_status_title(snapshot);
             let padded = if title.is_empty() {
                 String::new()
@@ -119,37 +131,33 @@ impl TrayMenuDelegate {
             menu.addItem(&NSMenuItem::separatorItem(mtm));
         }
 
-        let status_label = if snapshot.enabled {
-            "ProxyTap: 已开启"
+        // Single merged status + toggle button with native state badge (macOS 14+, fallback on 13).
+        let (toggle_title, state_badge) = format_toggle_button(snapshot);
+        let toggle = self.action_item(toggle_title, TrayEvent::ToggleEnabled, false);
+        apply_badge_or_suffix(&toggle, toggle_title, state_badge, false);
+        if let Some(sym) = power_symbol(snapshot.enabled) {
+            toggle.setImage(Some(&sym));
+        }
+        let toggle_tip = if snapshot.enabled {
+            "ProxyTap 正在运行，点击关闭并恢复系统代理"
         } else {
-            "ProxyTap: 已关闭"
+            "当前已关闭，点击开启 ProxyTap 本地代理服务"
         };
-        menu.addItem(&self.disabled_item(status_label));
-
-        let toggle_label = if snapshot.enabled {
-            "关闭 ProxyTap"
-        } else {
-            "开启 ProxyTap"
-        };
-        menu.addItem(&self.action_item(toggle_label, TrayEvent::ToggleEnabled, false));
+        toggle.setToolTip(Some(&NSString::from_str(toggle_tip)));
+        menu.addItem(&toggle);
 
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 
-        menu.addItem(&self.action_item(
-            "PAC 自动模式",
-            TrayEvent::SetMode(ProxyMode::Pac),
-            snapshot.mode == ProxyMode::Pac,
-        ));
-        menu.addItem(&self.action_item(
-            "全局模式",
-            TrayEvent::SetMode(ProxyMode::Global),
-            snapshot.mode == ProxyMode::Global,
-        ));
-        menu.addItem(&self.action_item(
-            "手动模式",
-            TrayEvent::SetMode(ProxyMode::Manual),
-            snapshot.mode == ProxyMode::Manual,
-        ));
+        for (mode, label) in [
+            (ProxyMode::Pac, "PAC 自动模式"),
+            (ProxyMode::Global, "全局模式"),
+            (ProxyMode::Manual, "手动模式"),
+        ] {
+            let item = self.action_item(label, TrayEvent::SetMode(mode), snapshot.mode == mode);
+            let tip = format_mode_tooltip(mode, snapshot);
+            item.setToolTip(Some(&NSString::from_str(&tip)));
+            menu.addItem(&item);
+        }
 
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 
@@ -177,15 +185,21 @@ impl TrayMenuDelegate {
 
         let pac_menu = NSMenu::new(mtm);
         pac_menu.setAutoenablesItems(false);
-        pac_menu.addItem(&self.action_item("从 GFWList 更新 PAC", TrayEvent::UpdateGfwlist, false));
+        let pac_overview =
+            self.action_item("查看完整 PAC 规则…", TrayEvent::OpenPacOverview, false);
+        pac_overview.setToolTip(Some(&NSString::from_str(
+            "查看 GFWList 与用户规则合并后的整体生效规则及生成的 proxy.pac",
+        )));
+        pac_menu.addItem(&pac_overview);
         pac_menu.addItem(&self.action_item("编辑 PAC 用户规则…", TrayEvent::OpenPacRules, false));
+        pac_menu.addItem(&NSMenuItem::separatorItem(mtm));
+        pac_menu.addItem(&self.action_item("从 GFWList 更新 PAC", TrayEvent::UpdateGfwlist, false));
         menu.addItem(&self.submenu_item("PAC", &pac_menu));
 
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 
         let traffic = self.action_item("流量面板…", TrayEvent::OpenTrafficPanel, false);
-        let traffic_attr = build_traffic_panel_title();
-        traffic.setAttributedTitle(Some(&traffic_attr));
+        apply_badge_or_suffix(&traffic, "流量面板…", "即将推出", true);
         if let Some(symbol) = traffic_panel_symbol() {
             traffic.setImage(Some(&symbol));
         }
@@ -296,39 +310,38 @@ impl TrayController {
     }
 }
 
-fn build_traffic_panel_title() -> Retained<NSAttributedString> {
-    let result = NSMutableAttributedString::new();
+fn apply_badge_or_suffix(item: &NSMenuItem, title: &str, badge_text: &str, bold_title: bool) {
+    let supports_badge = item.respondsToSelector(sel!(setBadge:));
+    if supports_badge {
+        if bold_title {
+            let attr = build_bold_title(title);
+            item.setAttributedTitle(Some(&attr));
+        }
+        let ns_text = NSString::from_str(badge_text);
+        let badge = NSMenuItemBadge::initWithString(NSMenuItemBadge::alloc(), &ns_text);
+        item.setBadge(Some(&badge));
+    } else {
+        let fallback = format!("{title}   {badge_text}");
+        if bold_title {
+            let attr = build_bold_title(&fallback);
+            item.setAttributedTitle(Some(&attr));
+        } else {
+            item.setTitle(&NSString::from_str(&fallback));
+        }
+    }
+}
 
+fn build_bold_title(text: &str) -> Retained<NSAttributedString> {
     let bold_font = NSFont::boldSystemFontOfSize(13.0);
-    let main_attrs: Retained<NSDictionary<NSAttributedStringKey, objc2::runtime::AnyObject>> =
+    let attrs: Retained<NSDictionary<NSAttributedStringKey, objc2::runtime::AnyObject>> =
         unsafe { NSDictionary::from_slices(&[NSFontAttributeName], &[bold_font.as_ref()]) };
-    let main_part = unsafe {
+    unsafe {
         NSAttributedString::initWithString_attributes(
             NSAttributedString::alloc(),
-            &NSString::from_str("流量面板…"),
-            Some(&main_attrs),
+            &NSString::from_str(text),
+            Some(&attrs),
         )
-    };
-    result.appendAttributedString(&main_part);
-
-    let badge_font = NSFont::systemFontOfSize(11.0);
-    let muted_color = NSColor::secondaryLabelColor();
-    let badge_attrs: Retained<NSDictionary<NSAttributedStringKey, objc2::runtime::AnyObject>> = unsafe {
-        NSDictionary::from_slices(
-            &[NSFontAttributeName, NSForegroundColorAttributeName],
-            &[badge_font.as_ref(), muted_color.as_ref()],
-        )
-    };
-    let badge_part = unsafe {
-        NSAttributedString::initWithString_attributes(
-            NSAttributedString::alloc(),
-            &NSString::from_str("   即将推出"),
-            Some(&badge_attrs),
-        )
-    };
-    result.appendAttributedString(&badge_part);
-
-    result.into_super()
+    }
 }
 
 fn build_warning_title(text: &str) -> Retained<NSAttributedString> {

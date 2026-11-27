@@ -12,7 +12,8 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 
 use proxytap_core::pac::{
-    BUNDLED_GFWLIST_B64, PacServer, compile_rules, decode_gfwlist, fetch_gfwlist, generate_pac,
+    BUNDLED_GFWLIST_B64, PacRuleAction, PacRuleSource, PacServer, compile_rules,
+    compile_rules_detailed, decode_gfwlist, fetch_gfwlist, generate_pac,
 };
 
 #[test]
@@ -57,6 +58,34 @@ plainkeyword
     assert!(compiled.proxy_domains.contains("port-site.org"));
     assert!(compiled.proxy_domains.contains("dot-domain.net"));
     assert_eq!(compiled.skipped_count, 2);
+
+    let detailed = compile_rules_detailed(gfwlist, user_rules);
+    assert_eq!(detailed.compiled, compiled);
+    assert_eq!(detailed.user_count, 3);
+    assert_eq!(detailed.gfwlist_count, 2);
+    // User rules appear first in merged overview
+    assert!(
+        detailed.entries[..3]
+            .iter()
+            .all(|e| e.source == PacRuleSource::User)
+    );
+    let allowed = detailed
+        .entries
+        .iter()
+        .find(|e| e.domain == "allowed.cn")
+        .unwrap();
+    assert_eq!(allowed.action, PacRuleAction::Proxy);
+    assert_eq!(allowed.source, PacRuleSource::User);
+    assert_eq!(allowed.expression(), "||allowed.cn");
+
+    let sub_blocked = detailed
+        .entries
+        .iter()
+        .find(|e| e.domain == "sub.blocked.com")
+        .unwrap();
+    assert_eq!(sub_blocked.action, PacRuleAction::Direct);
+    assert_eq!(sub_blocked.source, PacRuleSource::User);
+    assert_eq!(sub_blocked.expression(), "@@||sub.blocked.com");
 }
 
 #[test]

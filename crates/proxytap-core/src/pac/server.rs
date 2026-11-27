@@ -41,15 +41,22 @@ impl PacServer {
                         match accept {
                             Ok((stream, _peer)) => {
                                 let script_clone = Arc::clone(&script_ref);
+                                let conn_cancel = child_cancel.clone();
                                 tokio::spawn(async move {
                                     let io = TokioIo::new(stream);
                                     let svc = service_fn(move |req: Request<Incoming>| {
                                         let script_clone = Arc::clone(&script_clone);
                                         async move { handle_request(req, &script_clone) }
                                     });
-                                    if let Err(err) = http1::Builder::new().serve_connection(io, svc).await {
-                                        let entry = LoggerEntry::new().with_error(err);
-                                        debug!(entry = entry, "pac connection error");
+                                    let conn = http1::Builder::new().serve_connection(io, svc);
+                                    tokio::select! {
+                                        _ = conn_cancel.cancelled() => {}
+                                        res = conn => {
+                                            if let Err(err) = res {
+                                                let entry = LoggerEntry::new().with_error(err);
+                                                debug!(entry = entry, "pac connection error");
+                                            }
+                                        }
                                     }
                                 });
                             }

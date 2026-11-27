@@ -1,6 +1,6 @@
 use objc2::AnyThread;
 use objc2::rc::Retained;
-use objc2_app_kit::{NSBezierPath, NSColor, NSImage, NSImageSymbolConfiguration};
+use objc2_app_kit::{NSBezierPath, NSColor, NSImage};
 use objc2_foundation::{NSPoint, NSSize, NSString};
 
 /// Draws a crisp 16×16 template paper-plane icon for the macOS status bar.
@@ -34,14 +34,23 @@ pub fn paper_plane_icon(enabled: bool) -> Retained<NSImage> {
     image
 }
 
-/// Accent-tinted SF Symbol for the prominent "流量面板…" menu item.
+/// Loads a system SF Symbol as a template image so macOS menus render it crisply
+/// in both Light and Dark appearances and when highlighted.
+pub fn sf_symbol_template(name: &str) -> Option<Retained<NSImage>> {
+    let ns_name = NSString::from_str(name);
+    let img = NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns_name, None)?;
+    img.setTemplate(true);
+    Some(img)
+}
+
+pub fn power_symbol(enabled: bool) -> Option<Retained<NSImage>> {
+    sf_symbol_template(if enabled {
+        "power.circle.fill"
+    } else {
+        "power.circle"
+    })
+}
+
 pub fn traffic_panel_symbol() -> Option<Retained<NSImage>> {
-    let name = NSString::from_str("waveform.path.ecg.rectangle");
-    let img = NSImage::imageWithSystemSymbolName_accessibilityDescription(&name, None)?;
-    let color_cfg = NSImageSymbolConfiguration::configurationWithHierarchicalColor(
-        &NSColor::controlAccentColor(),
-    );
-    let styled = img.imageWithSymbolConfiguration(&color_cfg).unwrap_or(img);
-    styled.setTemplate(false);
-    Some(styled)
+    sf_symbol_template("waveform.path.ecg.rectangle")
 }

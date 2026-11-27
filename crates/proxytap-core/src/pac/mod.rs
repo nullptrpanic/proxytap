@@ -8,7 +8,10 @@ use thiserror::Error;
 pub const BUNDLED_GFWLIST_B64: &str = include_str!("../../assets/gfwlist.txt");
 
 pub use generator::{effective_connect_host, generate_pac};
-pub use rules::{CompiledRules, compile_rules, decode_gfwlist};
+pub use rules::{
+    CompiledRules, CompiledRulesDetailed, PacRuleAction, PacRuleEntry, PacRuleSource,
+    compile_rules, compile_rules_detailed, decode_gfwlist,
+};
 pub use server::PacServer;
 pub use updater::fetch_gfwlist;
 

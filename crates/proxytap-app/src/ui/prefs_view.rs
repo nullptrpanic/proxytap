@@ -1,17 +1,21 @@
-use gpui_kit::component::ActiveTheme;
+use std::sync::Arc;
+
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use proxytap_tray::config::{HttpConfig, PacConfig};
 
 use crate::platform::format_byte_size;
 
+use super::theme::{active_tab_bg, hover_tab_bg};
+use super::window_shell::close_window_deferred;
 use super::{NoticeCallback, SharedController};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PrefsTab {
+pub enum PrefsTab {
     General,
     Http,
     Pac,
@@ -28,13 +32,18 @@ pub struct PrefsView {
     http_port_input: Entity<InputState>,
     pac_port_input: Entity<InputState>,
     gfwlist_url_input: Entity<InputState>,
+    log_size_bytes: u64,
+    pac_last_updated: Option<String>,
+    pac_rule_count: usize,
     cleared_hint: bool,
+    saving: bool,
 }
 
 impl PrefsView {
     pub fn new(
         controller: SharedController,
         on_saved: NoticeCallback,
+        initial_tab: PrefsTab,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -49,7 +58,7 @@ impl PrefsView {
         let mut view = Self {
             controller,
             on_saved,
-            tab: PrefsTab::General,
+            tab: initial_tab,
             launch_at_login: false,
             log_dir_input,
             log_max_mb_input,
@@ -57,16 +66,37 @@ impl PrefsView {
             http_port_input,
             pac_port_input,
             gfwlist_url_input,
+            log_size_bytes: 0,
+            pac_last_updated: None,
+            pac_rule_count: 0,
             cleared_hint: false,
+            saving: false,
         };
         view.reload_from_controller(window, cx);
         view
     }
 
+    pub fn select_tab(&mut self, tab: PrefsTab, cx: &mut Context<Self>) {
+        self.tab = tab;
+        self.refresh_cached_metadata();
+        cx.notify();
+    }
+
+    fn refresh_cached_metadata(&mut self) {
+        let cfg = self.controller.config();
+        self.log_size_bytes = self.controller.log_size_bytes();
+        self.pac_last_updated = cfg.pac.last_updated;
+        self.pac_rule_count = cfg.pac.rule_count;
+    }
+
     pub fn reload_from_controller(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let cfg = self.controller.config();
         self.launch_at_login = cfg.launch_at_login;
+        self.log_size_bytes = self.controller.log_size_bytes();
+        self.pac_last_updated = cfg.pac.last_updated;
+        self.pac_rule_count = cfg.pac.rule_count;
         self.cleared_hint = false;
+        self.saving = false;
         self.log_dir_input.update(cx, |s, cx| {
             s.set_value(cfg.log_dir.unwrap_or_default(), window, cx)
         });
@@ -87,6 +117,9 @@ impl PrefsView {
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
         let http_host = self.http_host_input.read(cx).value().trim().to_string();
         if http_host.is_empty() {
             (self.on_saved)(Some("HTTP 监听地址不能为空".to_string()), true, cx);
@@ -137,88 +170,141 @@ impl PrefsView {
             last_updated: existing.pac.last_updated,
             rule_count: existing.pac.rule_count,
         };
+        let launch_at_login = self.launch_at_login;
 
-        match self
-            .controller
-            .save_preferences(http, pac, log_dir, log_max_mb, self.launch_at_login)
-        {
-            Ok(()) => {
-                self.reload_from_controller(window, cx);
-                (self.on_saved)(Some("偏好设置已保存".to_string()), false, cx);
+        self.saving = true;
+        cx.notify();
+
+        let ctrl = Arc::clone(&self.controller);
+        let on_saved = self.on_saved.clone();
+        cx.spawn_in(window, async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    ctrl.save_preferences(http, pac, log_dir, log_max_mb, launch_at_login)
+                })
+                .await;
+            if weak
+                .update_in(cx, |this, window, cx| {
+                    this.saving = false;
+                    match res {
+                        Ok(()) => {
+                            (this.on_saved)(None, false, cx);
+                            close_window_deferred(window, cx);
+                        }
+                        Err(err) => {
+                            (this.on_saved)(Some(err.to_string()), true, cx);
+                            cx.notify();
+                        }
+                    }
+                })
+                .is_err()
+            {
+                let _ = cx.update(|_window, cx| {
+                    (on_saved)(None, false, cx);
+                });
             }
-            Err(err) => {
-                (self.on_saved)(Some(err.to_string()), true, cx);
-            }
-        }
+        })
+        .detach();
     }
 }
 
 impl Render for PrefsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let cfg = self.controller.config();
-        let log_bytes = self.controller.log_size_bytes();
+        let is_dark = theme.is_dark();
         let size_text = if self.cleared_hint {
-            format!("已清理 · 当前占用 {}", format_byte_size(log_bytes))
+            format!(
+                "已清理 · 当前占用 {}",
+                format_byte_size(self.log_size_bytes)
+            )
         } else {
-            format!("当前占用 {}", format_byte_size(log_bytes))
+            format!("当前占用 {}", format_byte_size(self.log_size_bytes))
         };
-        let last_updated_text = match cfg.pac.last_updated.as_deref() {
-            Some(ts) => format!("{ts} · {} 条规则", cfg.pac.rule_count),
-            None => format!("内置规则 · {} 条规则", cfg.pac.rule_count),
+        let last_updated_text = match self.pac_last_updated.as_deref() {
+            Some(ts) => format!("{ts} · {} 条规则", self.pac_rule_count),
+            None => format!("内置规则 · {} 条规则", self.pac_rule_count),
         };
 
         let tabs = [
-            (PrefsTab::General, "通用"),
-            (PrefsTab::Http, "HTTP 代理"),
-            (PrefsTab::Pac, "PAC"),
+            (PrefsTab::General, IconName::Settings, "通用"),
+            (PrefsTab::Http, IconName::Globe, "HTTP 代理"),
+            (PrefsTab::Pac, IconName::FileText, "PAC"),
         ];
 
         div()
             .flex()
             .flex_col()
             .size_full()
+            .bg(theme.background)
             .child(
-                // Top tab bar
+                // macOS Preferences icon + label tab strip
                 div()
                     .flex()
                     .justify_center()
-                    .gap_2()
+                    .gap_2p5()
                     .py_2p5()
+                    .px_4()
                     .border_b_1()
                     .border_color(theme.border)
                     .bg(theme.sidebar)
-                    .children(tabs.iter().enumerate().map(|(i, (tab, title))| {
+                    .children(tabs.iter().enumerate().map(|(i, (tab, icon, title))| {
                         let active = self.tab == *tab;
                         let target = *tab;
+                        let icon = icon.clone();
                         div()
                             .id(("pref-tab", i))
-                            .px_4()
-                            .py_1p5()
-                            .rounded(px(6.))
-                            .text_sm()
-                            .cursor_pointer()
-                            .bg(if active {
-                                theme.accent
+                            .w(px(108.))
+                            .py_2()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(if active {
+                                theme.border
                             } else {
                                 gpui_kit::transparent_black()
                             })
-                            .text_color(if active {
-                                theme.accent_foreground
+                            .bg(if active {
+                                active_tab_bg(is_dark)
+                            } else {
+                                gpui_kit::transparent_black()
+                            })
+                            .when(!active, |el| el.hover(|s| s.bg(hover_tab_bg(is_dark))))
+                            .cursor_pointer()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap_1()
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.select_tab(target, cx);
+                            }))
+                            .child(Icon::new(icon).size(px(20.)).text_color(if active {
+                                theme.primary
                             } else {
                                 theme.muted_foreground
-                            })
-                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                this.tab = target;
-                                cx.notify();
                             }))
-                            .child(*title)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if active {
+                                        theme.foreground
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .child(*title),
+                            )
                     })),
             )
             .child(
                 div()
                     .flex_1()
-                    .p_6()
+                    .px_6()
+                    .py_5()
                     .flex()
                     .flex_col()
                     .gap_4()
@@ -243,43 +329,72 @@ impl Render for PrefsView {
                                 .items_center()
                                 .gap_2()
                                 .child(div().flex_1().child(Input::new(&self.log_dir_input)))
-                                .child(Button::new("choose-log-dir").label("选择…").on_click(
-                                    cx.listener(|_this, _, window, cx| {
-                                        let receiver = cx.prompt_for_paths(PathPromptOptions {
-                                            files: false,
-                                            directories: true,
-                                            multiple: false,
-                                            prompt: Some("选择日志目录".into()),
-                                        });
-                                        cx.spawn_in(window, async move |weak, cx| {
-                                            if let Ok(Ok(Some(paths))) = receiver.await
-                                                && let Some(dir) = paths.into_iter().next()
-                                            {
-                                                let dir_str = dir.display().to_string();
-                                                let _ = weak.update_in(cx, |this, window, cx| {
-                                                    this.log_dir_input.update(cx, |s, cx| {
-                                                        s.set_value(dir_str, window, cx)
-                                                    });
-                                                    cx.notify();
-                                                });
-                                            }
-                                        })
-                                        .detach();
-                                    }),
-                                ))
-                                .child(Button::new("clear-log-btn").label("清理").on_click(
-                                    cx.listener(|this, _, _window, cx| {
-                                        match this.controller.clear_logs() {
-                                            Ok(()) => {
-                                                this.cleared_hint = true;
-                                                cx.notify();
-                                            }
-                                            Err(err) => {
-                                                (this.on_saved)(Some(err.to_string()), true, cx);
-                                            }
-                                        }
-                                    }),
-                                )),
+                                .child(
+                                    Button::new("choose-log-dir")
+                                        .min_w(px(72.))
+                                        .label("选择…")
+                                        .on_click(cx.listener(|_this, _, window, cx| {
+                                            let receiver = cx.prompt_for_paths(PathPromptOptions {
+                                                files: false,
+                                                directories: true,
+                                                multiple: false,
+                                                prompt: Some("选择日志目录".into()),
+                                            });
+                                            cx.spawn_in(window, async move |weak, cx| {
+                                                if let Ok(Ok(Some(paths))) = receiver.await
+                                                    && let Some(dir) = paths.into_iter().next()
+                                                {
+                                                    let dir_str = dir.display().to_string();
+                                                    let _ =
+                                                        weak.update_in(cx, |this, window, cx| {
+                                                            this.log_dir_input.update(
+                                                                cx,
+                                                                |s, cx| {
+                                                                    s.set_value(dir_str, window, cx)
+                                                                },
+                                                            );
+                                                            cx.notify();
+                                                        });
+                                                }
+                                            })
+                                            .detach();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("clear-log-btn")
+                                        .min_w(px(64.))
+                                        .label("清理")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            let ctrl = Arc::clone(&this.controller);
+                                            cx.spawn_in(window, async move |weak, cx| {
+                                                let res = cx
+                                                    .background_executor()
+                                                    .spawn(async move { ctrl.clear_logs() })
+                                                    .await;
+                                                let _ =
+                                                    weak.update_in(
+                                                        cx,
+                                                        |this, _window, cx| match res {
+                                                            Ok(()) => {
+                                                                this.cleared_hint = true;
+                                                                this.log_size_bytes = this
+                                                                    .controller
+                                                                    .log_size_bytes();
+                                                                cx.notify();
+                                                            }
+                                                            Err(err) => {
+                                                                (this.on_saved)(
+                                                                    Some(err.to_string()),
+                                                                    true,
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        },
+                                                    );
+                                            })
+                                            .detach();
+                                        })),
+                                ),
                         ))
                         .child(aligned_row(
                             "自动清理",
@@ -303,7 +418,7 @@ impl Render for PrefsView {
                                         )
                                         .child(
                                             div()
-                                                .w(px(68.))
+                                                .w(px(72.))
                                                 .child(Input::new(&self.log_max_mb_input)),
                                         )
                                         .child(
@@ -346,7 +461,7 @@ impl Render for PrefsView {
                         el.child(aligned_row(
                             "PAC 服务端口",
                             &theme,
-                            div().w(px(100.)).child(Input::new(&self.pac_port_input)),
+                            div().w(px(96.)).child(Input::new(&self.pac_port_input)),
                         ))
                         .child(aligned_row(
                             "GFWList 地址",
@@ -367,23 +482,34 @@ impl Render for PrefsView {
                 div()
                     .border_t_1()
                     .border_color(theme.border)
-                    .px_4()
+                    .px_5()
                     .py_3()
                     .flex()
                     .justify_end()
-                    .gap_2()
+                    .gap_2p5()
                     .child(
                         Button::new("prefs-reset")
+                            .min_w(px(88.))
                             .label("取消")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.reload_from_controller(window, cx);
+                            .disabled(self.saving)
+                            .on_click(cx.listener(|_this, _, window, cx| {
+                                close_window_deferred(window, cx);
                             })),
                     )
-                    .child(Button::new("prefs-save").primary().label("保存").on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.save(window, cx);
-                        }),
-                    )),
+                    .child(
+                        Button::new("prefs-save")
+                            .min_w(px(88.))
+                            .primary()
+                            .label(if self.saving {
+                                "保存中…"
+                            } else {
+                                "确定"
+                            })
+                            .disabled(self.saving)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.save(window, cx);
+                            })),
+                    ),
             )
     }
 }
@@ -396,14 +522,14 @@ fn aligned_row(
     div()
         .flex()
         .items_center()
-        .gap_3()
+        .gap_3p5()
         .child(
             div()
-                .w(px(100.))
+                .w(px(102.))
                 .flex()
                 .justify_end()
                 .text_sm()
-                .text_color(theme.muted_foreground)
+                .text_color(theme.foreground)
                 .child(label),
         )
         .child(content)

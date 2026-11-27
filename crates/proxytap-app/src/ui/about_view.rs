@@ -23,11 +23,12 @@ pub fn render_about_view(controller: &SharedController, cx: &App) -> AnyElement 
     div()
         .flex()
         .flex_col()
-        .flex_1()
+        .size_full()
+        .bg(theme.background)
         .items_center()
         .justify_center()
         .gap_3()
-        .p_8()
+        .p_6()
         .child(
             div()
                 .text_xl()
@@ -43,25 +44,25 @@ pub fn render_about_view(controller: &SharedController, cx: &App) -> AnyElement 
         )
         .child(
             div()
-                .max_w(px(400.))
+                .max_w(px(360.))
                 .text_center()
                 .text_sm()
                 .text_color(theme.muted_foreground)
-                .child(
-                    "轻量、自包含的 macOS 原生 Shadowsocks 代理工具（纯 Rust 核心，零外部依赖）。",
-                ),
+                .child("轻量、自包含的 macOS 原生代理工具（纯 Rust 核心，零外部依赖）。"),
         )
         .child(
             div()
-                .mt_3()
-                .p_3()
+                .mt_2()
+                .w_full()
+                .max_w(px(360.))
+                .p_3p5()
                 .rounded(px(8.))
                 .border_1()
                 .border_color(theme.border)
                 .bg(theme.sidebar)
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap_1p5()
                 .text_xs()
                 .text_color(theme.muted_foreground)
                 .child(http_line)

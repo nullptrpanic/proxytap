@@ -1,5 +1,7 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
+use std::sync::{Mutex, mpsc};
+use std::time::Duration;
 
 use block2::{Block, RcBlock};
 use proxytap_logger::{LoggerEntry, error, info, warn};
@@ -19,6 +21,7 @@ type DispatchQueue = *mut c_void;
 const XPC_CONNECTION_MACH_SERVICE_LISTENER: u64 = 1 << 0;
 const XPC_CONNECTION_MACH_SERVICE_PRIVILEGED: u64 = 1 << 1;
 const PAYLOAD_KEY: &[u8] = b"payload\0";
+const XPC_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[link(name = "System", kind = "dylib")]
 unsafe extern "C" {
@@ -42,10 +45,12 @@ unsafe extern "C" {
     fn xpc_connection_resume(connection: XpcConnection);
     fn xpc_connection_cancel(connection: XpcConnection);
     fn xpc_connection_send_message(connection: XpcConnection, message: XpcObject);
-    fn xpc_connection_send_message_with_reply_sync(
+    fn xpc_connection_send_message_with_reply(
         connection: XpcConnection,
         message: XpcObject,
-    ) -> XpcObject;
+        replyq: DispatchQueue,
+        handler: &Block<dyn Fn(XpcObject)>,
+    );
 
     fn xpc_dictionary_create(
         keys: *const *const c_char,
@@ -95,16 +100,39 @@ pub fn send_request(req: &DaemonRequest) -> Result<DaemonResponse, SysProxyError
         xpc_connection_resume(conn);
 
         let msg = xpc_dictionary_create(ptr::null(), ptr::null(), 0);
+        if msg.is_null() {
+            xpc_connection_cancel(conn);
+            xpc_release(conn);
+            return Err(SysProxyError::Xpc("创建 XPC 消息失败".to_string()));
+        }
         xpc_dictionary_set_string(msg, PAYLOAD_KEY.as_ptr().cast(), c_payload.as_ptr());
 
-        let reply = xpc_connection_send_message_with_reply_sync(conn, msg);
+        let (tx, rx) = mpsc::channel::<Result<DaemonResponse, SysProxyError>>();
+        let tx_slot = Mutex::new(Some(tx));
+        let reply_handler = RcBlock::new(move |reply: XpcObject| {
+            let parsed = parse_reply(reply);
+            if let Ok(mut guard) = tx_slot.lock()
+                && let Some(sender) = guard.take()
+            {
+                let _ = sender.send(parsed);
+            }
+        });
+
+        // Passing NULL for replyq lets libXPC deliver the reply on an internal concurrent queue,
+        // avoiding any deadlock with the caller's thread and allowing a strict timeout.
+        xpc_connection_send_message_with_reply(conn, msg, ptr::null_mut(), &reply_handler);
         xpc_release(msg);
 
-        let result = parse_reply(reply);
+        let result = match rx.recv_timeout(XPC_REPLY_TIMEOUT) {
+            Ok(resp) => resp,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(SysProxyError::Xpc(
+                "后台系统代理服务响应超时，请检查系统设置中的登录项与后台权限".to_string(),
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(SysProxyError::Xpc("后台系统代理服务连接已中断".to_string()))
+            }
+        };
 
-        if !reply.is_null() {
-            xpc_release(reply);
-        }
         xpc_connection_cancel(conn);
         xpc_release(conn);
         result
@@ -169,7 +197,16 @@ pub fn run_daemon_server() -> ! {
             }
 
             let peer_handler = RcBlock::new(move |msg: XpcObject| {
-                if msg.is_null() || xpc_get_type(msg) != xpc_type_dictionary() {
+                if msg.is_null() {
+                    return;
+                }
+                let kind = xpc_get_type(msg);
+                if kind == xpc_type_error() {
+                    // Cancel disconnected/invalid peer so XPC releases peer resources cleanly.
+                    xpc_connection_cancel(peer);
+                    return;
+                }
+                if kind != xpc_type_dictionary() {
                     return;
                 }
                 let response = handle_message(msg);

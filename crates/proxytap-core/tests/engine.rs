@@ -72,6 +72,59 @@ fn start_update_pac_and_stop_lifecycle_works() {
     engine.shutdown();
 }
 
+#[test]
+fn concurrent_start_and_stop_are_serialized_without_leaking_ports() {
+    use std::sync::Arc;
+    use std::thread;
+
+    let free_http = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_port = free_http.local_addr().unwrap().port();
+    drop(free_http);
+
+    let free_pac = TcpListener::bind("127.0.0.1:0").unwrap();
+    let pac_port = free_pac.local_addr().unwrap().port();
+    drop(free_pac);
+
+    let engine = Arc::new(LocalProxyEngine::new().unwrap());
+    let spec = EngineStartSpec {
+        http_listen_addr: "127.0.0.1".to_string(),
+        http_port,
+        pac_port,
+        endpoint: EndpointConfig {
+            host: "127.0.0.1".to_string(),
+            port: 8388,
+            cipher: ShadowsocksCipher::Aes256Gcm,
+            password: "secret".to_string(),
+        },
+        pac_script: "function FindProxyForURL(){return 'DIRECT';}".to_string(),
+    };
+
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let eng = Arc::clone(&engine);
+        let sp = spec.clone();
+        handles.push(thread::spawn(move || {
+            eng.start(&sp).expect("serialized start must succeed");
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    assert!(engine.status().running);
+    engine.shutdown();
+    assert!(!engine.status().running);
+
+    assert!(
+        TcpListener::bind(("127.0.0.1", http_port)).is_ok(),
+        "HTTP port must be cleanly released after concurrent starts and shutdown"
+    );
+    assert!(
+        TcpListener::bind(("127.0.0.1", pac_port)).is_ok(),
+        "PAC port must be cleanly released after concurrent starts and shutdown"
+    );
+}
+
 fn fetch_pac_sync(addr: std::net::SocketAddr) -> String {
     use std::io::{Read, Write};
     let mut stream = std::net::TcpStream::connect(addr).unwrap();

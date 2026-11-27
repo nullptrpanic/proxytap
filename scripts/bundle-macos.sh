@@ -6,9 +6,11 @@ PROFILE="debug"
 CARGO_FLAGS=()
 INSTALL=0
 NOTARIZE=0
+ARCH="arm64"
+MIN_MACOS="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 
-for arg in "$@"; do
-  case "$arg" in
+while [[ $# -gt 0 ]]; do
+  case "$1" in
     --release)
       PROFILE="release"
       CARGO_FLAGS+=(--release)
@@ -19,13 +21,35 @@ for arg in "$@"; do
     --notarize)
       NOTARIZE=1
       ;;
+    --arch)
+      shift
+      if [[ $# -eq 0 ]]; then
+        echo "Error: --arch requires a value: arm64 | intel | universal" >&2
+        exit 1
+      fi
+      ARCH="$1"
+      ;;
+    --arch=*)
+      ARCH="${1#*=}"
+      ;;
     *)
-      echo "Unknown option: $arg" >&2
-      echo "Usage: $0 [--release] [--notarize] [--install]" >&2
+      echo "Unknown option: $1" >&2
+      echo "Usage: $0 [--release] [--arch arm64|intel|universal] [--notarize] [--install]" >&2
       exit 1
       ;;
   esac
+  shift
 done
+
+case "$ARCH" in
+  arm64|intel|universal) ;;
+  *)
+    echo "Error: unsupported --arch '$ARCH' (expected: arm64, intel, or universal)" >&2
+    exit 1
+    ;;
+esac
+
+export MACOSX_DEPLOYMENT_TARGET="$MIN_MACOS"
 
 TEAM_ID="3U9S9CK5PJ"
 APP_BUNDLE_ID="com.nullptrpanic.proxytap"
@@ -70,14 +94,19 @@ if [[ "$NOTARIZE" -eq 1 && "$IS_DEVELOPER_ID" -ne 1 ]]; then
 fi
 
 echo "Using signing identity: ${IDENTITY_LINE:-$IDENTITY} (Team $TEAM_ID)"
+echo "Target arch: $ARCH | MACOSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET"
 
 cd "$ROOT_DIR"
-cargo build ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} -p proxytap-app --bin proxytap-app -p proxytap-daemon --bin proxytap-daemon
 
-APP_BIN="$ROOT_DIR/target/$PROFILE/proxytap-app"
-DAEMON_BIN="$ROOT_DIR/target/$PROFILE/proxytap-daemon"
+build_target() {
+  local target_triple="$1"
+  cargo build ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} \
+    --target "$target_triple" \
+    -p proxytap-app --bin proxytap-app \
+    -p proxytap-daemon --bin proxytap-daemon
+}
+
 BUNDLE_DIR="$ROOT_DIR/target/bundle/ProxyTap.app"
-
 rm -rf "$BUNDLE_DIR"
 mkdir -p "$BUNDLE_DIR/Contents/MacOS"
 mkdir -p "$BUNDLE_DIR/Contents/Library/LaunchDaemons"
@@ -85,8 +114,32 @@ mkdir -p "$BUNDLE_DIR/Contents/Library/LaunchDaemons"
 cp "$ROOT_DIR/macos/Info.plist" "$BUNDLE_DIR/Contents/Info.plist"
 cp "$ROOT_DIR/macos/com.nullptrpanic.proxytap.daemon.plist" \
    "$BUNDLE_DIR/Contents/Library/LaunchDaemons/com.nullptrpanic.proxytap.daemon.plist"
-cp "$APP_BIN" "$BUNDLE_DIR/Contents/MacOS/proxytap-app"
-cp "$DAEMON_BIN" "$BUNDLE_DIR/Contents/MacOS/proxytap-daemon"
+
+case "$ARCH" in
+  arm64)
+    build_target "aarch64-apple-darwin"
+    cp "$ROOT_DIR/target/aarch64-apple-darwin/$PROFILE/proxytap-app" "$BUNDLE_DIR/Contents/MacOS/proxytap-app"
+    cp "$ROOT_DIR/target/aarch64-apple-darwin/$PROFILE/proxytap-daemon" "$BUNDLE_DIR/Contents/MacOS/proxytap-daemon"
+    ;;
+  intel)
+    build_target "x86_64-apple-darwin"
+    cp "$ROOT_DIR/target/x86_64-apple-darwin/$PROFILE/proxytap-app" "$BUNDLE_DIR/Contents/MacOS/proxytap-app"
+    cp "$ROOT_DIR/target/x86_64-apple-darwin/$PROFILE/proxytap-daemon" "$BUNDLE_DIR/Contents/MacOS/proxytap-daemon"
+    ;;
+  universal)
+    build_target "aarch64-apple-darwin"
+    build_target "x86_64-apple-darwin"
+    lipo -create \
+      "$ROOT_DIR/target/aarch64-apple-darwin/$PROFILE/proxytap-app" \
+      "$ROOT_DIR/target/x86_64-apple-darwin/$PROFILE/proxytap-app" \
+      -output "$BUNDLE_DIR/Contents/MacOS/proxytap-app"
+    lipo -create \
+      "$ROOT_DIR/target/aarch64-apple-darwin/$PROFILE/proxytap-daemon" \
+      "$ROOT_DIR/target/x86_64-apple-darwin/$PROFILE/proxytap-daemon" \
+      -output "$BUNDLE_DIR/Contents/MacOS/proxytap-daemon"
+    ;;
+esac
+
 chmod 755 "$BUNDLE_DIR/Contents/MacOS/proxytap-app" "$BUNDLE_DIR/Contents/MacOS/proxytap-daemon"
 
 TIMESTAMP_FLAG="--timestamp=none"
@@ -113,7 +166,7 @@ codesign --force --options runtime "$TIMESTAMP_FLAG" \
   "$BUNDLE_DIR"
 
 codesign --verify --deep --strict --verbose=2 "$BUNDLE_DIR"
-echo "Built and signed: $BUNDLE_DIR"
+echo "Built and signed ($ARCH): $BUNDLE_DIR"
 
 if [[ "$NOTARIZE" -eq 1 ]]; then
   CONFIG_JSON="$APIKEY_DIR/config.json"
@@ -127,11 +180,11 @@ if [[ "$NOTARIZE" -eq 1 ]]; then
   KEY_PATH="$APIKEY_DIR/$KEY_FILE"
 
   SUBMIT_ZIP="$ROOT_DIR/target/bundle/ProxyTap-notarize.zip"
-  DIST_ZIP="$ROOT_DIR/target/bundle/ProxyTap.zip"
+  DIST_ZIP="$ROOT_DIR/target/bundle/ProxyTap-${ARCH}.zip"
   rm -f "$SUBMIT_ZIP" "$DIST_ZIP"
 
   echo "Packaging $BUNDLE_DIR for Apple notarization..."
-  ditto -c -k --keepParent "$BUNDLE_DIR" "$SUBMIT_ZIP"
+  ditto -c -k --norsrc --noextattr --keepParent "$BUNDLE_DIR" "$SUBMIT_ZIP"
 
   echo "Submitting to Apple notary service (key $KEY_ID)..."
   NOTARY_JSON="$(xcrun notarytool submit "$SUBMIT_ZIP" \
@@ -163,8 +216,19 @@ if [[ "$NOTARIZE" -eq 1 ]]; then
   echo "Assessing with Gatekeeper (spctl)..."
   spctl --assess --type execute --verbose=4 "$BUNDLE_DIR"
 
-  ditto -c -k --keepParent "$BUNDLE_DIR" "$DIST_ZIP"
-  echo "Notarized and packaged: $DIST_ZIP"
+  # Never include AppleDouble (._*) sidecar files; they break sealed code signatures on unzip.
+  ditto -c -k --norsrc --noextattr --keepParent "$BUNDLE_DIR" "$DIST_ZIP"
+
+  # Verify the archive extracts cleanly with standard unzip and passes distribution checks.
+  VERIFY_DIR="$(mktemp -d)"
+  trap 'rm -rf "$VERIFY_DIR"' EXIT
+  unzip -q "$DIST_ZIP" -d "$VERIFY_DIR"
+  codesign --verify --deep --strict --verbose=2 "$VERIFY_DIR/ProxyTap.app"
+  spctl --assess --type execute --verbose=4 "$VERIFY_DIR/ProxyTap.app"
+  syspolicy_check distribution "$VERIFY_DIR/ProxyTap.app"
+  rm -rf "$VERIFY_DIR"
+  trap - EXIT
+  echo "Notarized and verified clean archive: $DIST_ZIP"
 fi
 
 if [[ "$INSTALL" -eq 1 ]]; then

@@ -56,6 +56,7 @@ macro_rules! output {
 
 struct JLogger<W> {
     writer: Arc<Mutex<W>>,
+    max_level: LevelFilter,
 }
 
 struct RecordEx<'a> {
@@ -74,11 +75,7 @@ impl Serialize for RecordEx<'_> {
             &Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string(),
         )?;
         if let Some(file) = self.record.file() {
-            if let Some(file) = file.strip_prefix("crates/") {
-                map.serialize_entry("file", file)?
-            } else {
-                map.serialize_entry("file", file)?;
-            }
+            map.serialize_entry("file", normalize_log_file(file))?;
         }
         if let Some(line) = self.record.line() {
             map.serialize_entry("line", &line)?;
@@ -104,8 +101,17 @@ struct RecordFallback<'a> {
 }
 
 impl<W: Send + Write> log::Log for JLogger<W> {
-    fn enabled(&self, _: &log::Metadata) -> bool {
-        true
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        if metadata.level() > self.max_level {
+            return false;
+        }
+        // Keep ProxyTap's own logs at the configured level, while suppressing noisy
+        // third-party INFO logs (e.g. shadowsocks per-connection chatter) unless DEBUG/TRACE.
+        let target = metadata.target();
+        if target.starts_with("proxytap") || self.max_level >= LevelFilter::Debug {
+            return true;
+        }
+        metadata.level() <= log::Level::Warn
     }
 
     fn log(&self, record: &log::Record) {
@@ -149,11 +155,93 @@ pub fn init(writer: impl Write + Send + 'static, level: LevelFilter) -> io::Resu
     }
 }
 
+fn normalize_log_file(path: &str) -> &str {
+    if let Some(rest) = path.strip_prefix("crates/") {
+        return rest;
+    }
+    if let Some((_, after_registry)) = path.split_once(".cargo/registry/src/") {
+        if let Some((_, crate_rel)) = after_registry.split_once('/') {
+            return crate_rel;
+        }
+        return after_registry;
+    }
+    if let Some((_, after_git)) = path.split_once(".cargo/git/checkouts/") {
+        return after_git;
+    }
+    // For any other absolute path, keep `<crate>/src/...` when present or trim leading `/`.
+    if path.starts_with('/') {
+        if let Some((prefix, after_src)) = path.rsplit_once("/src/") {
+            let crate_dir = prefix.rsplit('/').next().unwrap_or("");
+            if !crate_dir.is_empty() {
+                let start = prefix.len() - crate_dir.len();
+                return &path[start..];
+            }
+            return after_src;
+        }
+        return path.trim_start_matches('/');
+    }
+    path
+}
+
 fn try_init(writer: impl Write + Send + 'static, level: LevelFilter) -> io::Result<()> {
     log::set_boxed_logger(Box::new(JLogger {
         writer: Arc::new(Mutex::new(writer)),
+        max_level: level,
     }))
     .map_err(|err| io::Error::new(io::ErrorKind::AlreadyExists, format!("{}", err)))?;
     log::set_max_level(level);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use log::{Level, Log, Metadata};
+
+    fn meta(target: &'static str, level: Level) -> Metadata<'static> {
+        Metadata::builder().target(target).level(level).build()
+    }
+
+    #[test]
+    fn third_party_info_logs_are_filtered_until_debug_level() {
+        let info_logger = JLogger {
+            writer: Arc::new(Mutex::new(Vec::<u8>::new())),
+            max_level: LevelFilter::Info,
+        };
+        assert!(info_logger.enabled(&meta("proxytap_app::ui", Level::Info)));
+        assert!(!info_logger.enabled(&meta("proxytap_app::ui", Level::Debug)));
+        assert!(!info_logger.enabled(&meta("shadowsocks_service::local", Level::Info)));
+        assert!(info_logger.enabled(&meta("shadowsocks_service::local", Level::Warn)));
+        assert!(info_logger.enabled(&meta("hyper::proto", Level::Error)));
+
+        let debug_logger = JLogger {
+            writer: Arc::new(Mutex::new(Vec::<u8>::new())),
+            max_level: LevelFilter::Debug,
+        };
+        assert!(debug_logger.enabled(&meta("shadowsocks_service::local", Level::Info)));
+        assert!(debug_logger.enabled(&meta("shadowsocks_service::local", Level::Debug)));
+    }
+
+    #[test]
+    fn normalize_log_file_strips_workspace_and_cargo_registry_prefixes() {
+        assert_eq!(
+            normalize_log_file("crates/proxytap-core/src/pac/updater.rs"),
+            "proxytap-core/src/pac/updater.rs"
+        );
+        assert_eq!(
+            normalize_log_file(
+                "/Users/dev/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/gpui-pre-0.3.14/src/window.rs"
+            ),
+            "gpui-pre-0.3.14/src/window.rs"
+        );
+        assert_eq!(
+            normalize_log_file("/Users/dev/.cargo/git/checkouts/foo-123/abcdef/src/lib.rs"),
+            "foo-123/abcdef/src/lib.rs"
+        );
+        assert_eq!(
+            normalize_log_file("/Users/dev/work/some-crate/src/net/mod.rs"),
+            "some-crate/src/net/mod.rs"
+        );
+        assert_eq!(normalize_log_file("src/main.rs"), "src/main.rs");
+    }
 }
