@@ -1,4 +1,6 @@
 pub mod about_view;
+pub mod alert_view;
+pub mod i18n;
 pub mod logs_view;
 pub mod pac_rules_view;
 pub mod prefs_view;
@@ -13,7 +15,9 @@ use std::sync::Arc;
 use gpui_kit::{App, Pixels, Size, px, size};
 use proxytap_core::LocalProxyEngine;
 use proxytap_transparent::RealTransparentProxyBackend;
-use proxytap_tray::{RealSysProxyBackend, TrayAppController};
+use proxytap_tray::{AppLanguage, RealSysProxyBackend, TrayAppController};
+
+use self::i18n::tr;
 
 pub type SharedController =
     Arc<TrayAppController<LocalProxyEngine, RealSysProxyBackend, RealTransparentProxyBackend>>;
@@ -27,28 +31,31 @@ pub enum WindowId {
     Logs,
     Traffic,
     About,
+    Alert,
 }
 
 impl WindowId {
-    pub const fn title(self) -> &'static str {
+    pub const fn title(self, lang: AppLanguage) -> &'static str {
         match self {
-            WindowId::Servers => "服务器设置",
-            WindowId::Preferences => "偏好设置",
-            WindowId::Pac => "PAC 规则",
-            WindowId::Logs => "日志",
-            WindowId::Traffic => "流量面板",
-            WindowId::About => "关于 ProxyTap",
+            WindowId::Servers => tr(lang, "服务器设置", "Server Settings"),
+            WindowId::Preferences => tr(lang, "偏好设置", "Preferences"),
+            WindowId::Pac => tr(lang, "PAC 规则", "PAC Rules"),
+            WindowId::Logs => tr(lang, "日志", "Logs"),
+            WindowId::Traffic => tr(lang, "流量看板", "Traffic Dashboard"),
+            WindowId::About => tr(lang, "关于 ProxyTap", "About ProxyTap"),
+            WindowId::Alert => tr(lang, "提示", "Notice"),
         }
     }
 
     pub fn default_size(self) -> Size<Pixels> {
         match self {
             WindowId::Servers => size(px(740.), px(450.)),
-            WindowId::Preferences => size(px(620.), px(380.)),
+            WindowId::Preferences => size(px(620.), px(410.)),
             WindowId::Pac => size(px(860.), px(560.)),
             WindowId::Logs => size(px(980.), px(540.)),
-            WindowId::Traffic => size(px(840.), px(460.)),
+            WindowId::Traffic => size(px(520.), px(300.)),
             WindowId::About => size(px(440.), px(310.)),
+            WindowId::Alert => size(px(530.), px(380.)),
         }
     }
 }

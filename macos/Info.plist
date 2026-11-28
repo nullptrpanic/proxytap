@@ -8,6 +8,8 @@
     <string>ProxyTap</string>
     <key>CFBundleExecutable</key>
     <string>proxytap-app</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.nullptrpanic.proxytap</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -26,5 +28,7 @@
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSSystemExtensionUsageDescription</key>
+    <string>ProxyTap uses a Network Extension to route outbound TCP traffic according to your transparent proxy rules.</string>
 </dict>
 </plist>

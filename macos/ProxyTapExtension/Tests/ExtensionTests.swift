@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import NetworkExtension
 
 func assertEqual<T: Equatable>(_ a: T, _ b: T, _ msg: String, file: StaticString = #file, line: UInt = #line) {
@@ -224,6 +225,107 @@ func runRuleEngineTests() {
         }
     }
     assertTrue((settings.excludedNetworkRules?.count ?? 0) >= 9, "Excluded rules include loopback, LAN, and literal SS server")
+
+    // Non-byte-aligned IPv6 CIDR prefixes must never trap/overflow (regression for /33, /65, /127)
+    assertTrue(IPAddressUtil.cidrContains("2001:db8::/33", ipString: "2001:db8:7fff::1"), "IPv6 /33 match")
+    assertTrue(!IPAddressUtil.cidrContains("2001:db8::/33", ipString: "2001:db8:8000::1"), "IPv6 /33 non-match")
+    assertTrue(IPAddressUtil.cidrContains("2001:db8::/65", ipString: "2001:db8::7fff:0:0:1"), "IPv6 /65 match")
+    assertTrue(!IPAddressUtil.cidrContains("2001:db8::/65", ipString: "2001:db8::8000:0:0:1"), "IPv6 /65 non-match")
+    assertTrue(IPAddressUtil.cidrContains("2001:db8::/127", ipString: "2001:db8::1"), "IPv6 /127 match")
+    assertTrue(!IPAddressUtil.cidrContains("2001:db8::/127", ipString: "2001:db8::2"), "IPv6 /127 non-match")
+}
+
+struct SharedPacFixture: Decodable {
+    struct Case: Decodable {
+        let host: String
+        let expectProxy: Bool
+        enum CodingKeys: String, CodingKey {
+            case host
+            case expectProxy = "expect_proxy"
+        }
+    }
+    let proxyDomains: [String]
+    let directDomains: [String]
+    let cases: [Case]
+    enum CodingKeys: String, CodingKey {
+        case proxyDomains = "proxy_domains"
+        case directDomains = "direct_domains"
+        case cases
+    }
+}
+
+func runSharedPacParityTests() {
+    let fixturePath = "tests/fixtures/pac_routing_cases.json"
+    guard let data = FileManager.default.contents(atPath: fixturePath),
+          let fixture = try? JSONDecoder().decode(SharedPacFixture.self, from: data) else {
+        fputs("FAIL: unable to load \(fixturePath)\n", stderr)
+        exit(1)
+    }
+
+    let engine = RuleEngine()
+    engine.update(snapshot: RuntimeSnapshot(
+        cmd: "update_config",
+        proxyActive: true,
+        mode: .pac,
+        localHttpHost: "127.0.0.1",
+        localHttpPort: 1087,
+        defaultProxyId: nil,
+        proxies: [],
+        hostPid: 9999,
+        ssServerHost: nil,
+        ssServerPort: 0,
+        rules: [],
+        pacProxyDomains: fixture.proxyDomains,
+        pacDirectDomains: fixture.directDomains
+    ))
+
+    for c in fixture.cases {
+        let decision = engine.evaluateFull(FlowInput(
+            pid: 123,
+            appIdentities: ["curl"],
+            hostname: c.host,
+            remoteIP: nil,
+            remotePort: 443
+        ))
+        let isProxy: Bool
+        if case .proxy = decision {
+            isProxy = true
+        } else {
+            isProxy = false
+        }
+        assertEqual(isProxy, c.expectProxy, "Shared PAC parity mismatch for host \(c.host)")
+    }
+}
+
+func runRelayPolicyTests() {
+    // Web ports allow Chrome speculative preconnects without premature SNI peek timeout.
+    for port: UInt16 in [80, 443, 8080, 8443] {
+        assertEqual(RelaySession.peekTimeoutMs(forPort: port), 3000, "Web port \(port) peek timeout")
+    }
+    // Non-web server-speaks-first ports keep 300ms timeout.
+    for port: UInt16 in [22, 25, 143, 3306, 5432] {
+        assertEqual(RelaySession.peekTimeoutMs(forPort: port), 300, "Server-speaks-first port \(port) peek timeout")
+    }
+
+    // Queue pool stays bounded and cycles across fixed queues.
+    let first = RelayQueuePool.nextQueue()
+    var distinctLabels = Set<String>([first.label])
+    for _ in 1..<RelayQueuePool.queueCount {
+        distinctLabels.insert(RelayQueuePool.nextQueue().label)
+    }
+    assertEqual(distinctLabels.count, RelayQueuePool.queueCount, "RelayQueuePool distributes across all queues")
+    let wrapped = RelayQueuePool.nextQueue()
+    assertEqual(wrapped.label, first.label, "RelayQueuePool wraps around cleanly")
+
+    // TCP parameters enable noDelay and keepalive.
+    let params = RelaySession.makeTcpParameters()
+    if let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
+        assertTrue(tcp.noDelay, "TCP noDelay enabled")
+        assertTrue(tcp.enableKeepalive, "TCP keepalive enabled")
+        assertEqual(tcp.keepaliveIdle, 30, "TCP keepalive idle")
+    } else {
+        assertTrue(false, "Expected NWProtocolTCP.Options transport protocol")
+    }
 }
 
 @main
@@ -231,6 +333,8 @@ struct ExtensionTestRunner {
     static func main() {
         runSnifferTests()
         runRuleEngineTests()
+        runSharedPacParityTests()
+        runRelayPolicyTests()
         print("ALL SWIFT EXTENSION TESTS PASSED")
     }
 }

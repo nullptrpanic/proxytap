@@ -233,7 +233,7 @@ enum IPAddressUtil {
                 if netV6[i] != targetV6[i] { return false }
             }
             if remBits > 0 {
-                let mask = UInt8(0xFF << (8 - remBits))
+                let mask = UInt8(0xFF) &<< (8 - remBits)
                 if (netV6[fullBytes] & mask) != (targetV6[fullBytes] & mask) {
                     return false
                 }
@@ -576,16 +576,15 @@ final class RuleEngine {
         if h.isEmpty || !h.contains(".") || IPAddressUtil.isBuiltinBypassHost(h) || IPAddressUtil.isIPLiteral(h) {
             return false
         }
-        if domainMatchesSet(h, set: directSet) {
-            return false
-        }
-        return domainMatchesSet(h, set: proxySet)
-    }
-
-    private func domainMatchesSet(_ host: String, set: Set<String>) -> Bool {
-        var current = host[...]
+        // Walk from most-specific domain label up to parent domains (matching generated PAC JS):
+        // more-specific rule wins, and direct wins ties at the exact same specificity level.
+        var current = h[...]
         while true {
-            if set.contains(String(current)) {
+            let candidate = String(current)
+            if directSet.contains(candidate) {
+                return false
+            }
+            if proxySet.contains(candidate) {
                 return true
             }
             guard let dot = current.firstIndex(of: ".") else {

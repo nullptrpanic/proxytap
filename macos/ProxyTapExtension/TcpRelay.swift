@@ -3,6 +3,25 @@ import Network
 import NetworkExtension
 import OSLog
 
+/// Fixed pool of serial queues shared across all relay sessions so heavy browser fan-out never
+/// creates hundreds of independent root `DispatchQueue`s inside the memory-constrained extension.
+enum RelayQueuePool {
+    static let queueCount = 16
+    private static let queues: [DispatchQueue] = (0..<queueCount).map { idx in
+        DispatchQueue(label: "com.nullptrpanic.proxytap.extension.relay.\(idx)")
+    }
+    private static let lock = NSLock()
+    private static var cursor = 0
+
+    static func nextQueue() -> DispatchQueue {
+        lock.lock()
+        let idx = cursor
+        cursor = (cursor + 1) % queueCount
+        lock.unlock()
+        return queues[idx]
+    }
+}
+
 final class RelayRegistry {
     private let lock = NSLock()
     private var nextId: UInt64 = 1
@@ -35,8 +54,8 @@ final class RelayRegistry {
 }
 
 /// Handles a single intercepted `NEAppProxyTCPFlow`, supporting both fast-path (known `remoteHostname`)
-/// and read-only first-packet peeking (TLS SNI / HTTP Host, 4096B / 300ms timeout) without ever
-/// issuing overlapping `flow.readData` calls.
+/// and read-only first-packet peeking (TLS SNI / HTTP Host) without ever issuing overlapping
+/// `flow.readData` calls.
 final class RelaySession {
     enum Mode {
         case fastPathProxy(target: ResolvedProxy, targetHost: String)
@@ -44,24 +63,32 @@ final class RelaySession {
     }
 
     private static let logger = Logger(subsystem: "com.nullptrpanic.proxytap.extension", category: "relay")
-    private static let peekTimeoutMs = 300
-    private static let connectTimeoutSec = 5
+    static let webPeekTimeoutMs = 3000
+    static let defaultPeekTimeoutMs = 300
+    static let directConnectTimeoutSec = 15
+    static let proxyConnectTimeoutSec = 20
+    static let halfCloseTimeoutSec = 15
 
     private let flow: NEAppProxyTCPFlow
     private let remoteIP: String
     private let remotePort: UInt16
     private let mode: Mode
     private let registry: RelayRegistry
-    private let queue = DispatchQueue(label: "com.nullptrpanic.proxytap.extension.relay")
+    private let queue: DispatchQueue
 
     private var sessionId: UInt64 = 0
     private var connection: NWConnection?
     private var peekTimer: DispatchSourceTimer?
     private var connectTimer: DispatchSourceTimer?
+    private var halfCloseTimer: DispatchSourceTimer?
+    private var activeTargetDesc: String = ""
 
     private var closed = false
     private var flowReadInFlight = false
     private var flowEOF = false
+    private var remoteEOF = false
+    private var flowReadClosed = false
+    private var flowWriteClosed = false
     private var routeResolved = false
     private var tunnelReady = false
     private var peekBuffer = Data()
@@ -80,6 +107,27 @@ final class RelaySession {
         self.remotePort = remotePort
         self.mode = mode
         self.registry = registry
+        self.queue = RelayQueuePool.nextQueue()
+        self.activeTargetDesc = "\(remoteIP):\(remotePort)"
+    }
+
+    static func peekTimeoutMs(forPort port: UInt16) -> Int {
+        switch port {
+        case 80, 443, 8080, 8443:
+            return webPeekTimeoutMs
+        default:
+            return defaultPeekTimeoutMs
+        }
+    }
+
+    static func makeTcpParameters() -> NWParameters {
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.noDelay = true
+        tcpOptions.enableKeepalive = true
+        tcpOptions.keepaliveIdle = 30
+        tcpOptions.keepaliveInterval = 10
+        tcpOptions.keepaliveCount = 3
+        return NWParameters(tls: nil, tcp: tcpOptions)
     }
 
     func start() {
@@ -88,7 +136,7 @@ final class RelaySession {
             guard let self = self else { return }
             self.queue.async {
                 if let error = error {
-                    Self.logger.debug("flow.open failed: \(error.localizedDescription, privacy: .public)")
+                    Self.logger.warning("flow.open failed (\(self.activeTargetDesc, privacy: .public)): \(error.localizedDescription, privacy: .public)")
                     self.teardown(error: error)
                     return
                 }
@@ -120,14 +168,16 @@ final class RelaySession {
         }
     }
 
-    // MARK: - Peek phase (TLS SNI / HTTP Host, 4096B max, 300ms timeout)
+    // MARK: - Peek phase (TLS SNI / HTTP Host)
 
     private func startPeekPhase() {
+        let timeoutMs = Self.peekTimeoutMs(forPort: remotePort)
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + .milliseconds(Self.peekTimeoutMs))
+        timer.schedule(deadline: .now() + .milliseconds(timeoutMs))
         timer.setEventHandler { [weak self] in
             guard let self = self, !self.closed, !self.routeResolved else { return }
-            // Timeout protects server-speaks-first TCP protocols (SSH, MySQL, SMTP, IMAP).
+            // Timeout protects server-speaks-first TCP protocols (SSH, MySQL, SMTP, IMAP)
+            // while allowing Chrome preconnected web sockets up to 3s to send ClientHello.
             self.finalizePeekAndRoute(extractedHost: nil)
         }
         peekTimer = timer
@@ -151,7 +201,12 @@ final class RelaySession {
                 guard let data = data, !data.isEmpty else {
                     self.flowEOF = true
                     if !self.routeResolved {
-                        self.finalizePeekAndRoute(extractedHost: nil)
+                        if self.peekBuffer.isEmpty {
+                            // Client closed cleanly without sending any payload; no need to dial out.
+                            self.teardown(error: nil)
+                        } else {
+                            self.finalizePeekAndRoute(extractedHost: nil)
+                        }
                     } else if self.tunnelReady {
                         self.sendFinalEOFToRemote()
                     }
@@ -181,6 +236,10 @@ final class RelaySession {
             return
         }
 
+        if remoteEOF {
+            armOrResetHalfCloseTimer()
+        }
+
         // Route already decided: either queue until tunnelReady or forward with backpressure.
         if !tunnelReady {
             pendingOutbound.append(chunk)
@@ -199,10 +258,15 @@ final class RelaySession {
             return
         }
 
+        let resolvedHost = extractedHost ?? baseInput.hostname
+        if let h = resolvedHost, !h.isEmpty {
+            activeTargetDesc = "\(h):\(remotePort)"
+        }
+
         let fullInput = FlowInput(
             pid: baseInput.pid,
             appIdentities: baseInput.appIdentities,
-            hostname: extractedHost ?? baseInput.hostname,
+            hostname: resolvedHost,
             remoteIP: baseInput.remoteIP,
             remotePort: baseInput.remotePort
         )
@@ -222,21 +286,31 @@ final class RelaySession {
     // MARK: - Outbound Connections (HTTP CONNECT or Direct)
 
     private func connectViaHttpProxy(target: ResolvedProxy, connectHost: String) {
+        activeTargetDesc = "proxy(\(target.host):\(target.port))->\(connectHost):\(remotePort)"
         guard let nwPort = Network.NWEndpoint.Port(rawValue: target.port) else {
             teardown(error: NSError(domain: NEAppProxyErrorDomain, code: NEAppProxyFlowError.invalidArgument.rawValue))
             return
         }
-        let conn = NWConnection(host: Network.NWEndpoint.Host(target.host), port: nwPort, using: .tcp)
+        let conn = NWConnection(
+            host: Network.NWEndpoint.Host(target.host),
+            port: nwPort,
+            using: Self.makeTcpParameters()
+        )
         connection = conn
-        armConnectTimeout()
+        armConnectTimeout(seconds: Self.proxyConnectTimeoutSec)
 
         conn.stateUpdateHandler = { [weak self] state in
             guard let self = self else { return }
             switch state {
             case .ready:
                 self.sendHttpConnectHandshake(target: target, connectHost: connectHost)
+            case .waiting(let err):
+                if Self.isFastFailWaitingError(err) {
+                    Self.logger.warning("proxy connect fast-failed (\(self.activeTargetDesc, privacy: .public)): \(err.localizedDescription, privacy: .public)")
+                    self.teardown(error: err)
+                }
             case .failed(let err):
-                Self.logger.debug("proxy connection failed: \(err.localizedDescription, privacy: .public)")
+                Self.logger.warning("proxy connect failed (\(self.activeTargetDesc, privacy: .public)): \(err.localizedDescription, privacy: .public)")
                 self.teardown(error: err)
             case .cancelled:
                 self.teardown(error: nil)
@@ -271,6 +345,7 @@ final class RelaySession {
         conn.send(content: reqData, completion: .contentProcessed { [weak self] err in
             guard let self = self, !self.closed else { return }
             if let err = err {
+                Self.logger.warning("proxy CONNECT send failed (\(self.activeTargetDesc, privacy: .public)): \(err.localizedDescription, privacy: .public)")
                 self.teardown(error: err)
                 return
             }
@@ -282,10 +357,6 @@ final class RelaySession {
         guard let conn = connection, !closed else { return }
         conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, isComplete, error in
             guard let self = self, !self.closed else { return }
-            if let error = error {
-                self.teardown(error: error)
-                return
-            }
             if let data = data, !data.isEmpty {
                 self.handshakeBuffer.append(data)
             }
@@ -298,7 +369,7 @@ final class RelaySession {
                 guard let headerStr = String(data: headerData, encoding: .isoLatin1),
                       let firstRaw = headerStr.unicodeScalars.split(separator: "\n", maxSplits: 1).first,
                       Self.isHttp200StatusLine(String(firstRaw).trimmingCharacters(in: CharacterSet(charactersIn: "\r"))) else {
-                    Self.logger.warning("HTTP CONNECT rejected by upstream proxy")
+                    Self.logger.warning("HTTP CONNECT rejected (\(self.activeTargetDesc, privacy: .public))")
                     self.teardown(error: NSError(domain: NEAppProxyErrorDomain, code: NEAppProxyFlowError.hostUnreachable.rawValue))
                     return
                 }
@@ -309,7 +380,14 @@ final class RelaySession {
                 return
             }
 
+            if let error = error {
+                Self.logger.warning("proxy CONNECT response error (\(self.activeTargetDesc, privacy: .public)): \(error.localizedDescription, privacy: .public)")
+                self.teardown(error: error)
+                return
+            }
+
             if isComplete || self.handshakeBuffer.count > 8192 {
+                Self.logger.warning("proxy CONNECT closed before 200 (\(self.activeTargetDesc, privacy: .public))")
                 self.teardown(error: NSError(domain: NEAppProxyErrorDomain, code: NEAppProxyFlowError.hostUnreachable.rawValue))
                 return
             }
@@ -328,9 +406,13 @@ final class RelaySession {
             teardown(error: NSError(domain: NEAppProxyErrorDomain, code: NEAppProxyFlowError.invalidArgument.rawValue))
             return
         }
-        let conn = NWConnection(host: Network.NWEndpoint.Host(remoteIP), port: nwPort, using: .tcp)
+        let conn = NWConnection(
+            host: Network.NWEndpoint.Host(remoteIP),
+            port: nwPort,
+            using: Self.makeTcpParameters()
+        )
         connection = conn
-        armConnectTimeout()
+        armConnectTimeout(seconds: Self.directConnectTimeoutSec)
 
         conn.stateUpdateHandler = { [weak self] state in
             guard let self = self else { return }
@@ -339,7 +421,13 @@ final class RelaySession {
                 self.connectTimer?.cancel()
                 self.connectTimer = nil
                 self.enterBidirectionalPump(initialServerBytes: nil)
+            case .waiting(let err):
+                if Self.isFastFailWaitingError(err) {
+                    Self.logger.warning("direct connect fast-failed (\(self.activeTargetDesc, privacy: .public)): \(err.localizedDescription, privacy: .public)")
+                    self.teardown(error: err)
+                }
             case .failed(let err):
+                Self.logger.warning("direct connect failed (\(self.activeTargetDesc, privacy: .public)): \(err.localizedDescription, privacy: .public)")
                 self.teardown(error: err)
             case .cancelled:
                 self.teardown(error: nil)
@@ -350,14 +438,28 @@ final class RelaySession {
         conn.start(queue: queue)
     }
 
-    private func armConnectTimeout() {
+    private func armConnectTimeout(seconds: Int) {
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + .seconds(Self.connectTimeoutSec))
+        timer.schedule(deadline: .now() + .seconds(seconds))
         timer.setEventHandler { [weak self] in
             guard let self = self, !self.closed, !self.tunnelReady else { return }
+            Self.logger.warning("connect timed out after \(seconds)s (\(self.activeTargetDesc, privacy: .public))")
             self.teardown(error: NSError(domain: NEAppProxyErrorDomain, code: NEAppProxyFlowError.timedOut.rawValue))
         }
         connectTimer = timer
+        timer.resume()
+    }
+
+    private func armOrResetHalfCloseTimer() {
+        guard !closed, flowEOF != remoteEOF else { return }
+        halfCloseTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .seconds(Self.halfCloseTimeoutSec))
+        timer.setEventHandler { [weak self] in
+            guard let self = self, !self.closed else { return }
+            self.teardown(error: nil)
+        }
+        halfCloseTimer = timer
         timer.resume()
     }
 
@@ -372,6 +474,7 @@ final class RelaySession {
             flow.write(leftover) { [weak self] err in
                 guard let self = self else { return }
                 self.queue.async {
+                    if self.closed { return }
                     if let err = err {
                         self.teardown(error: err)
                         return
@@ -429,27 +532,40 @@ final class RelaySession {
 
     private func sendFinalEOFToRemote() {
         guard let conn = connection, !closed else { return }
-        conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in })
+        conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] err in
+            guard let self = self, !self.closed else { return }
+            if let err = err {
+                self.teardown(error: err)
+                return
+            }
+            self.closeFlowRead(error: nil)
+            self.armOrResetHalfCloseTimer()
+            self.maybeFinishCleanly()
+        })
     }
 
     private func pumpRemoteToFlow() {
-        guard let conn = connection, !closed else { return }
+        guard let conn = connection, !closed, !remoteEOF else { return }
         conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
             guard let self = self, !self.closed else { return }
-            if let error = error {
-                self.teardown(error: error)
-                return
-            }
+            // Flush any received bytes BEFORE propagating error/EOF so trailing response bytes
+            // followed immediately by TCP RST (common on CDNs/load balancers) are never lost.
             if let data = data, !data.isEmpty {
+                if self.flowEOF {
+                    self.armOrResetHalfCloseTimer()
+                }
                 self.flow.write(data) { [weak self] writeErr in
                     guard let self = self else { return }
                     self.queue.async {
+                        if self.closed { return }
                         if let writeErr = writeErr {
                             self.teardown(error: writeErr)
                             return
                         }
-                        if isComplete {
-                            self.teardown(error: nil)
+                        if let error = error {
+                            self.teardown(error: error)
+                        } else if isComplete {
+                            self.handleRemoteEOF()
                         } else {
                             self.pumpRemoteToFlow()
                         }
@@ -457,12 +573,90 @@ final class RelaySession {
                 }
                 return
             }
+            if let error = error {
+                self.teardown(error: error)
+                return
+            }
             if isComplete {
-                self.teardown(error: nil)
+                self.handleRemoteEOF()
             } else {
                 self.pumpRemoteToFlow()
             }
         }
+    }
+
+    private func handleRemoteEOF() {
+        guard !closed, !remoteEOF else { return }
+        remoteEOF = true
+        closeFlowWrite(error: nil)
+        armOrResetHalfCloseTimer()
+        maybeFinishCleanly()
+    }
+
+    private func closeFlowRead(error: Error?) {
+        guard !flowReadClosed else { return }
+        flowReadClosed = true
+        flow.closeReadWithError(error)
+    }
+
+    private func closeFlowWrite(error: Error?) {
+        guard !flowWriteClosed else { return }
+        flowWriteClosed = true
+        flow.closeWriteWithError(error)
+    }
+
+    private func maybeFinishCleanly() {
+        if flowEOF && remoteEOF {
+            teardown(error: nil)
+        }
+    }
+
+    private static func isFastFailWaitingError(_ err: NWError) -> Bool {
+        switch err {
+        case .posix(let code):
+            switch code {
+            case .ECONNREFUSED, .EHOSTUNREACH, .ENETUNREACH, .ENETDOWN, .ECONNRESET, .ECONNABORTED, .EPIPE:
+                return true
+            default:
+                return false
+            }
+        default:
+            return false
+        }
+    }
+
+    /// Maps `NWError` / arbitrary errors into `NEAppProxyErrorDomain` per Apple's `NEAppProxyFlow`
+    /// contract so the source app receives accurate BSD `errno` values (`ECONNREFUSED`, `ETIMEDOUT`, etc.).
+    private static func mapToFlowError(_ error: Error?) -> Error? {
+        guard let error = error else { return nil }
+        let nsErr = error as NSError
+        if nsErr.domain == NEAppProxyErrorDomain {
+            return nsErr
+        }
+        if let nwErr = error as? NWError {
+            let flowCode: NEAppProxyFlowError.Code
+            switch nwErr {
+            case .posix(let code):
+                switch code {
+                case .ECONNREFUSED:
+                    flowCode = .refused
+                case .ETIMEDOUT:
+                    flowCode = .timedOut
+                case .ECONNRESET, .EPIPE, .ECONNABORTED:
+                    flowCode = .peerReset
+                case .EHOSTUNREACH, .ENETUNREACH, .ENETDOWN:
+                    flowCode = .hostUnreachable
+                default:
+                    flowCode = .aborted
+                }
+            case .dns:
+                flowCode = .hostUnreachable
+            default:
+                flowCode = .aborted
+            }
+            return NSError(domain: NEAppProxyErrorDomain, code: flowCode.rawValue)
+        }
+        return NSError(domain: NEAppProxyErrorDomain, code: NEAppProxyFlowError.aborted.rawValue)
     }
 
     private func teardown(error: Error?) {
@@ -473,6 +667,8 @@ final class RelaySession {
         peekTimer = nil
         connectTimer?.cancel()
         connectTimer = nil
+        halfCloseTimer?.cancel()
+        halfCloseTimer = nil
 
         if let conn = connection {
             conn.stateUpdateHandler = nil
@@ -480,8 +676,9 @@ final class RelaySession {
             connection = nil
         }
 
-        flow.closeReadWithError(error)
-        flow.closeWriteWithError(error)
+        let mappedError = Self.mapToFlowError(error)
+        closeFlowRead(error: mappedError)
+        closeFlowWrite(error: mappedError)
         registry.unregister(sessionId)
     }
 }

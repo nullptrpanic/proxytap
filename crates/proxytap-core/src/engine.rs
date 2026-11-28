@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use thiserror::Error;
 use tokio::runtime::{Builder, Runtime};
+use tokio_util::sync::CancellationToken;
 
 use crate::pac::{PacError, PacServer, fetch_gfwlist as fetch_gfwlist_async};
 use crate::shadowsocks::{EndpointConfig, ShadowsocksError, ShadowsocksHttpServer};
@@ -44,12 +45,20 @@ pub enum CoreError {
     Shadowsocks(#[from] ShadowsocksError),
     #[error("{0}")]
     Pac(#[from] PacError),
+    #[error("代理引擎未运行")]
+    NotRunning,
     #[error("引擎内部状态锁异常")]
     LockPoisoned,
 }
 
 pub trait ProxyEngine: Send + Sync {
     fn start(&self, spec: &EngineStartSpec) -> Result<EngineStatus, CoreError>;
+    fn switch_endpoint(
+        &self,
+        http_listen_addr: &str,
+        http_port: u16,
+        endpoint: &EndpointConfig,
+    ) -> Result<EngineStatus, CoreError>;
     fn stop(&self);
     fn status(&self) -> EngineStatus;
     fn update_pac_script(&self, pac_script: String);
@@ -60,6 +69,7 @@ pub trait ProxyEngine: Send + Sync {
 struct RunningServices {
     http: ShadowsocksHttpServer,
     pac: PacServer,
+    session_conn_cancel: CancellationToken,
 }
 
 pub struct LocalProxyEngine {
@@ -94,9 +104,9 @@ impl LocalProxyEngine {
 
     fn stop_inner(&self, existing: Option<RunningServices>) {
         if let Some(services) = existing {
+            services.session_conn_cancel.cancel();
             self.runtime.block_on(async {
-                services.pac.shutdown().await;
-                services.http.shutdown().await;
+                tokio::join!(services.pac.shutdown(), services.http.shutdown());
             });
         }
     }
@@ -115,19 +125,93 @@ impl ProxyEngine for LocalProxyEngine {
         self.stop_inner(prev);
 
         let started = self.runtime.block_on(async {
-            let http = ShadowsocksHttpServer::start(
-                &spec.http_listen_addr,
-                spec.http_port,
-                &spec.endpoint,
-            )
-            .await?;
+            let session_conn_cancel = CancellationToken::new();
+            let (http_res, pac_res) = tokio::join!(
+                ShadowsocksHttpServer::start_with_conn_cancel(
+                    &spec.http_listen_addr,
+                    spec.http_port,
+                    &spec.endpoint,
+                    session_conn_cancel.clone(),
+                ),
+                PacServer::start(spec.pac_port, spec.pac_script.clone()),
+            );
 
-            match PacServer::start(spec.pac_port, spec.pac_script.clone()).await {
-                Ok(pac) => Ok(RunningServices { http, pac }),
-                Err(pac_err) => {
+            match (http_res, pac_res) {
+                (Ok(http), Ok(pac)) => Ok(RunningServices {
+                    http,
+                    pac,
+                    session_conn_cancel,
+                }),
+                (Ok(http), Err(pac_err)) => {
                     // Roll back HTTP listener cleanly so no socket leaks on partial failure.
                     http.shutdown().await;
                     Err(CoreError::Pac(pac_err))
+                }
+                (Err(http_err), Ok(pac)) => {
+                    // Roll back PAC listener cleanly so no socket leaks on partial failure.
+                    pac.shutdown().await;
+                    Err(CoreError::Shadowsocks(http_err))
+                }
+                (Err(http_err), Err(_)) => Err(CoreError::Shadowsocks(http_err)),
+            }
+        })?;
+
+        let status = EngineStatus {
+            running: true,
+            http_addr: Some(started.http.local_addr()),
+            pac_addr: Some(started.pac.local_addr()),
+        };
+        let mut guard = self.running.lock().map_err(|_| CoreError::LockPoisoned)?;
+        *guard = Some(started);
+        Ok(status)
+    }
+
+    fn switch_endpoint(
+        &self,
+        http_listen_addr: &str,
+        http_port: u16,
+        endpoint: &EndpointConfig,
+    ) -> Result<EngineStatus, CoreError> {
+        let _lifecycle = self
+            .lifecycle_lock
+            .lock()
+            .map_err(|_| CoreError::LockPoisoned)?;
+        let prev = {
+            let mut guard = self.running.lock().map_err(|_| CoreError::LockPoisoned)?;
+            guard.take()
+        };
+        let Some(RunningServices {
+            http,
+            pac,
+            session_conn_cancel,
+        }) = prev
+        else {
+            return Err(CoreError::NotRunning);
+        };
+
+        let started = self.runtime.block_on(async {
+            // Stop only the listening socket so existing in-flight tunnels finish cleanly
+            // across endpoint switches; a later `stop()` cancels `session_conn_cancel` and
+            // aborts all tunnels (both pre-switch and post-switch).
+            http.shutdown_listener_only().await;
+            match ShadowsocksHttpServer::start_with_conn_cancel(
+                http_listen_addr,
+                http_port,
+                endpoint,
+                session_conn_cancel.clone(),
+            )
+            .await
+            {
+                Ok(new_http) => Ok(RunningServices {
+                    http: new_http,
+                    pac,
+                    session_conn_cancel,
+                }),
+                Err(err) => {
+                    // Release PAC listener & active tunnels so failed hot-swap leaves no orphan socket.
+                    session_conn_cancel.cancel();
+                    pac.shutdown().await;
+                    Err(CoreError::Shadowsocks(err))
                 }
             }
         })?;

@@ -139,10 +139,14 @@ BUNDLE_DIR="$ROOT_DIR/target/bundle/ProxyTap.app"
 EXT_BUNDLE_DIR="$BUNDLE_DIR/Contents/Library/SystemExtensions/${EXT_BUNDLE_ID}.systemextension"
 rm -rf "$BUNDLE_DIR"
 mkdir -p "$BUNDLE_DIR/Contents/MacOS"
+mkdir -p "$BUNDLE_DIR/Contents/Resources"
 mkdir -p "$BUNDLE_DIR/Contents/Library/LaunchDaemons"
 mkdir -p "$EXT_BUNDLE_DIR/Contents/MacOS"
 
 cp "$ROOT_DIR/macos/Info.plist" "$BUNDLE_DIR/Contents/Info.plist"
+if [[ -f "$ROOT_DIR/macos/AppIcon.icns" ]]; then
+  cp "$ROOT_DIR/macos/AppIcon.icns" "$BUNDLE_DIR/Contents/Resources/AppIcon.icns"
+fi
 cp "$ROOT_DIR/macos/com.nullptrpanic.proxytap.daemon.plist" \
    "$BUNDLE_DIR/Contents/Library/LaunchDaemons/com.nullptrpanic.proxytap.daemon.plist"
 cp "$EXT_SRC_DIR/Info.plist" "$EXT_BUNDLE_DIR/Contents/Info.plist"

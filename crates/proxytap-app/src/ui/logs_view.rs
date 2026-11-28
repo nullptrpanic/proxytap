@@ -1,21 +1,31 @@
+use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::button::Button;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{
+    Copy, Editor, EditorState, FoldRange, HighlightStyleResolver, Input, InputEdit, InputEvent,
+    InputHighlighter, InputState, Rope, SelectAll,
+};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
-use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarMode};
+use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use proxytap_logger::normalize_log_file;
+use proxytap_tray::AppLanguage;
 
-use crate::platform::{LogTailer, show_hud_toast, write_clipboard};
+use crate::platform::{LogPollOutcome, LogTailer, show_hud_toast, write_clipboard};
 
+use super::i18n::{format_controller_error, tr};
 use super::theme::{active_tab_bg, json_syntax_colors};
 use super::{NoticeCallback, SharedController};
 
 const MAX_DISPLAY_LOG_ROWS: usize = 500;
+const MAX_CACHED_LOG_ROWS: usize = 4000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LogLevelFilter {
@@ -26,12 +36,21 @@ enum LogLevelFilter {
 }
 
 impl LogLevelFilter {
-    const ALL: &'static [(LogLevelFilter, &'static str)] = &[
-        (LogLevelFilter::All, "全部"),
-        (LogLevelFilter::Info, "INFO"),
-        (LogLevelFilter::Warn, "WARN"),
-        (LogLevelFilter::Error, "ERROR"),
+    const ALL: &'static [LogLevelFilter] = &[
+        LogLevelFilter::All,
+        LogLevelFilter::Info,
+        LogLevelFilter::Warn,
+        LogLevelFilter::Error,
     ];
+
+    fn label(self, lang: AppLanguage) -> &'static str {
+        match self {
+            LogLevelFilter::All => tr(lang, "全部", "All"),
+            LogLevelFilter::Info => "INFO",
+            LogLevelFilter::Warn => "WARN",
+            LogLevelFilter::Error => "ERROR",
+        }
+    }
 
     fn matches(self, level: &str) -> bool {
         match self {
@@ -46,23 +65,47 @@ impl LogLevelFilter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogRow {
     pub raw: String,
+    pub raw_lower: String,
     pub time_short: String,
     pub level: String,
     pub source: String,
-    pub pretty_json: Option<String>,
+    pub is_json: bool,
+}
+
+pub fn pretty_format_json(raw: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    serde_json::to_string_pretty(&val).ok()
 }
 
 pub fn parse_log_row(line: &str) -> LogRow {
-    let raw = line.to_string();
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(line) else {
+        let raw = line.to_string();
+        let raw_lower = raw.to_ascii_lowercase();
         return LogRow {
             raw,
+            raw_lower,
             time_short: "—".to_string(),
             level: "LOG".to_string(),
             source: "—".to_string(),
-            pretty_json: None,
+            is_json: false,
         };
     };
+
+    // Normalize legacy absolute file paths already sitting in historical proxytap.log files
+    // so both table and JSON detail always show clean relative paths.
+    let mut normalized_file_changed = false;
+    if let Some(obj) = val.as_object_mut()
+        && let Some(raw_file) = obj.get("file").and_then(|v| v.as_str())
+    {
+        let normalized = normalize_log_file(raw_file);
+        if normalized != raw_file {
+            obj.insert(
+                "file".to_string(),
+                serde_json::Value::String(normalized.to_string()),
+            );
+            normalized_file_changed = true;
+        }
+    }
 
     let time_full = val
         .get("time")
@@ -94,14 +137,20 @@ pub fn parse_log_row(line: &str) -> LogRow {
         _ => "—".to_string(),
     };
 
-    let pretty_json = serde_json::to_string_pretty(&val).ok();
+    let raw = if normalized_file_changed {
+        serde_json::to_string(&val).unwrap_or_else(|_| line.to_string())
+    } else {
+        line.to_string()
+    };
+    let raw_lower = raw.to_ascii_lowercase();
 
     LogRow {
         raw,
+        raw_lower,
         time_short,
         level,
         source,
-        pretty_json,
+        is_json: true,
     }
 }
 
@@ -227,43 +276,172 @@ fn is_token_boundary(bytes: &[u8], pos: usize) -> bool {
         || matches!(bytes[pos], b',' | b'}' | b']' | b':')
 }
 
+/// Lightweight parser-free JSON syntax highlighter feeding `gpui_kit::component::input::Editor`
+/// so the log detail panel provides native drag/double-click/triple-click selection and copying
+/// without pulling in tree-sitter or syntect grammars.
+struct JsonLogHighlighter {
+    is_dark: Arc<AtomicBool>,
+    spans: Vec<(Range<usize>, JsonTokenKind)>,
+}
+
+impl JsonLogHighlighter {
+    fn new(is_dark: Arc<AtomicBool>) -> Self {
+        Self {
+            is_dark,
+            spans: Vec::new(),
+        }
+    }
+
+    fn reparse(&mut self, full_text: &str) {
+        self.spans.clear();
+        let mut offset = 0usize;
+        for chunk in full_text.split_inclusive('\n') {
+            let line_body = chunk.trim_end_matches(['\r', '\n']);
+            let mut cursor = offset;
+            for (kind, tok) in tokenize_json_line(line_body) {
+                let end = cursor + tok.len();
+                if end > cursor {
+                    self.spans.push((cursor..end, kind));
+                }
+                cursor = end;
+            }
+            let chunk_end = offset + chunk.len();
+            if chunk_end > cursor {
+                self.spans.push((cursor..chunk_end, JsonTokenKind::Plain));
+            }
+            offset = chunk_end;
+        }
+    }
+}
+
+impl InputHighlighter for JsonLogHighlighter {
+    fn language(&self) -> SharedString {
+        "json".into()
+    }
+
+    fn update(
+        &mut self,
+        _edit: Option<InputEdit>,
+        text: &Rope,
+        _folding: bool,
+        _window: &mut Window,
+        _cx: &mut Context<EditorState>,
+    ) {
+        self.reparse(&text.to_string());
+    }
+
+    fn styles(
+        &self,
+        range: &Range<usize>,
+        _resolver: &dyn HighlightStyleResolver,
+    ) -> Vec<(Range<usize>, HighlightStyle)> {
+        if range.start >= range.end {
+            return Vec::new();
+        }
+        let palette = json_syntax_colors(self.is_dark.load(Ordering::Relaxed));
+        let mut runs = Vec::new();
+        let mut cursor = range.start;
+
+        let start_idx = self
+            .spans
+            .partition_point(|(span, _)| span.end <= range.start);
+        for (span, kind) in &self.spans[start_idx..] {
+            if span.start >= range.end {
+                break;
+            }
+            let seg_start = span.start.max(range.start);
+            let seg_end = span.end.min(range.end);
+            if seg_start > cursor {
+                runs.push((cursor..seg_start, HighlightStyle::default()));
+            }
+            if seg_end > seg_start {
+                let style = match kind {
+                    JsonTokenKind::Key => HighlightStyle {
+                        color: Some(palette.key),
+                        ..Default::default()
+                    },
+                    JsonTokenKind::String => HighlightStyle {
+                        color: Some(palette.string),
+                        ..Default::default()
+                    },
+                    JsonTokenKind::Number => HighlightStyle {
+                        color: Some(palette.number),
+                        ..Default::default()
+                    },
+                    JsonTokenKind::Keyword => HighlightStyle {
+                        color: Some(palette.keyword),
+                        ..Default::default()
+                    },
+                    JsonTokenKind::Punctuation => HighlightStyle {
+                        color: Some(palette.punctuation),
+                        ..Default::default()
+                    },
+                    JsonTokenKind::Plain => HighlightStyle::default(),
+                };
+                runs.push((seg_start..seg_end, style));
+                cursor = seg_end;
+            }
+        }
+        if cursor < range.end {
+            runs.push((cursor..range.end, HighlightStyle::default()));
+        }
+        runs
+    }
+
+    fn fold_ranges(&self, _text: &Rope) -> Vec<FoldRange> {
+        Vec::new()
+    }
+}
+
 struct LogsTableDelegate {
+    lang: AppLanguage,
     columns: Vec<Column>,
     rows: Vec<LogRow>,
 }
 
 impl LogsTableDelegate {
-    fn new() -> Self {
-        let columns = vec![
-            Column::new("time", "时间")
+    fn build_columns(lang: AppLanguage) -> Vec<Column> {
+        vec![
+            Column::new("time", tr(lang, "时间", "Time"))
                 .width(px(158.))
                 .min_width(px(110.))
                 .max_width(px(280.))
                 .resizable(true)
                 .movable(false),
-            Column::new("level", "级别")
+            Column::new("level", tr(lang, "级别", "Level"))
                 .width(px(74.))
                 .min_width(px(58.))
                 .max_width(px(120.))
                 .text_center()
                 .resizable(true)
                 .movable(false),
-            Column::new("source", "来源文件")
+            Column::new("source", tr(lang, "来源文件", "Source"))
                 .width(px(152.))
                 .min_width(px(85.))
                 .max_width(px(420.))
                 .resizable(true)
                 .movable(false),
-            Column::new("content", "日志内容")
+            Column::new("content", tr(lang, "日志内容", "Message"))
                 .width(px(760.))
                 .min_width(px(220.))
                 .max_width(px(3200.))
                 .resizable(true)
                 .movable(false),
-        ];
+        ]
+    }
+
+    fn new(lang: AppLanguage) -> Self {
         Self {
-            columns,
+            lang,
+            columns: Self::build_columns(lang),
             rows: Vec::new(),
+        }
+    }
+
+    fn set_language(&mut self, lang: AppLanguage) {
+        if self.lang != lang {
+            self.lang = lang;
+            self.columns = Self::build_columns(lang);
         }
     }
 
@@ -327,7 +505,7 @@ impl TableDelegate for LogsTableDelegate {
             .justify_center()
             .text_sm()
             .text_color(cx.theme().muted_foreground)
-            .child("暂无匹配的日志")
+            .child(tr(self.lang, "暂无匹配的日志", "No matching logs"))
     }
 
     fn render_td(
@@ -400,16 +578,20 @@ pub struct LogsView {
     on_notice: NoticeCallback,
     filter_input: Entity<InputState>,
     table_state: Entity<TableState<LogsTableDelegate>>,
+    json_editor: Entity<EditorState>,
+    is_dark_flag: Arc<AtomicBool>,
     level_filter: LogLevelFilter,
     tailer: LogTailer,
+    parsed_cache: Vec<LogRow>,
+    pending_line: String,
     log_path_display: String,
     last_filter: String,
+    last_inspector_text: String,
     row_count: usize,
     selected_row: Option<usize>,
+    newest_first: bool,
     inspector_visible: bool,
     inspector_pretty: bool,
-    inspector_tokens: Arc<Vec<Vec<(JsonTokenKind, String)>>>,
-    json_scroll: ScrollHandle,
     _filter_sub: Subscription,
     _table_sub: Subscription,
     _poll_task: Task<()>,
@@ -422,9 +604,13 @@ impl LogsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("过滤关键字…"));
+        let lang = controller.config().language;
+        let is_dark_flag = Arc::new(AtomicBool::new(cx.theme().is_dark()));
+        let filter_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(lang, "过滤关键字…", "Filter keyword…"))
+        });
         let table_state = cx.new(|cx| {
-            TableState::new(LogsTableDelegate::new(), window, cx)
+            TableState::new(LogsTableDelegate::new(lang), window, cx)
                 .col_resizable(true)
                 .col_movable(false)
                 .col_selectable(false)
@@ -432,12 +618,29 @@ impl LogsView {
                 .sortable(false)
         });
 
+        let dark_for_hl = Arc::clone(&is_dark_flag);
+        let json_editor = cx.new(|cx| {
+            let mut state = EditorState::new(window, cx)
+                .soft_wrap(false)
+                .line_number(false)
+                .folding(false)
+                .active_line_only_when_focused(true);
+            state.set_highlighter_factory(
+                Rc::new(move |_lang| {
+                    Some(Box::new(JsonLogHighlighter::new(Arc::clone(&dark_for_hl))))
+                }),
+                cx,
+            );
+            state.set_highlighter("json", cx);
+            state
+        });
+
         let filter_sub = cx.subscribe_in(
             &filter_input,
             window,
-            |this, _, event: &InputEvent, _window, cx| {
+            |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::Change) {
-                    this.recompute_filtered(cx);
+                    this.recompute_filtered(true, window, cx);
                 }
             },
         );
@@ -445,16 +648,16 @@ impl LogsView {
         let table_sub = cx.subscribe_in(
             &table_state,
             window,
-            |this, _, event: &TableEvent, _window, cx| match event {
+            |this, _, event: &TableEvent, window, cx| match event {
                 TableEvent::SelectRow(ix) | TableEvent::DoubleClickedRow(ix) => {
                     this.selected_row = Some(*ix);
                     this.inspector_visible = true;
-                    this.rebuild_inspector_tokens(cx);
+                    this.sync_inspector_editor(window, cx);
                     cx.notify();
                 }
                 TableEvent::ClearSelection => {
                     this.selected_row = None;
-                    this.inspector_tokens = Arc::new(Vec::new());
+                    this.sync_inspector_editor(window, cx);
                     cx.notify();
                 }
                 _ => {}
@@ -480,68 +683,169 @@ impl LogsView {
             on_notice,
             filter_input,
             table_state,
+            json_editor,
+            is_dark_flag,
             level_filter: LogLevelFilter::All,
             tailer: LogTailer::default(),
+            parsed_cache: Vec::new(),
+            pending_line: String::new(),
             log_path_display: String::new(),
             last_filter: String::new(),
+            last_inspector_text: String::new(),
             row_count: 0,
             selected_row: None,
+            newest_first: true,
             inspector_visible: true,
             inspector_pretty: true,
-            inspector_tokens: Arc::new(Vec::new()),
-            json_scroll: ScrollHandle::new(),
             _filter_sub: filter_sub,
             _table_sub: table_sub,
             _poll_task: poll_task,
         };
-        view.refresh_if_changed(window, cx);
+        view.refresh_if_changed_with_scroll(true, window, cx);
         view
     }
 
-    pub fn refresh_if_changed(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn sync_language(&mut self, lang: AppLanguage, cx: &mut Context<Self>) {
+        self.table_state.update(cx, |table, cx| {
+            table.delegate_mut().set_language(lang);
+            table.refresh(cx);
+        });
+        cx.notify();
+    }
+
+    pub fn refresh_if_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_if_changed_with_scroll(false, window, cx);
+    }
+
+    pub fn refresh_if_changed_with_scroll(
+        &mut self,
+        force_scroll_latest: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let path = self.controller.log_path();
         let display = path.display().to_string();
         let path_changed = display != self.log_path_display;
         if path_changed {
             self.log_path_display = display;
         }
-        let file_changed = self.tailer.poll(&path);
+        let outcome = self.tailer.poll_delta(&path);
+        let file_changed = match outcome {
+            LogPollOutcome::Unchanged => false,
+            LogPollOutcome::Appended(delta) => {
+                self.ingest_delta(&delta);
+                true
+            }
+            LogPollOutcome::Replaced => {
+                self.rebuild_parsed_cache();
+                true
+            }
+        };
         let filter = self.filter_input.read(cx).value().to_string();
-        if !file_changed && !path_changed && filter == self.last_filter {
+        if !force_scroll_latest && !file_changed && !path_changed && filter == self.last_filter {
             return;
         }
-        self.recompute_filtered(cx);
+        self.recompute_filtered(force_scroll_latest, window, cx);
     }
 
-    fn recompute_filtered(&mut self, cx: &mut Context<Self>) {
+    fn rebuild_parsed_cache(&mut self) {
+        self.parsed_cache.clear();
+        self.pending_line.clear();
+        let content = self.tailer.content();
+        let mut lines: Vec<&str> = content
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        let has_trailing_nl = content.ends_with('\n');
+        if !has_trailing_nl && let Some(last) = lines.pop() {
+            self.pending_line.push_str(last);
+        }
+        let start = lines.len().saturating_sub(MAX_CACHED_LOG_ROWS);
+        self.parsed_cache
+            .extend(lines[start..].iter().map(|line| parse_log_row(line)));
+    }
+
+    fn ingest_delta(&mut self, delta: &str) {
+        self.pending_line.push_str(delta);
+        let mut consumed = 0usize;
+        while let Some(rel_nl) = self.pending_line[consumed..].find('\n') {
+            let line = self.pending_line[consumed..consumed + rel_nl].trim_end_matches('\r');
+            if !line.trim().is_empty() {
+                self.parsed_cache.push(parse_log_row(line));
+            }
+            consumed += rel_nl + 1;
+        }
+        if consumed > 0 {
+            self.pending_line.drain(..consumed);
+        }
+        if self.parsed_cache.len() > MAX_CACHED_LOG_ROWS {
+            let drain_end = self.parsed_cache.len() - MAX_CACHED_LOG_ROWS;
+            self.parsed_cache.drain(..drain_end);
+        }
+    }
+
+    fn latest_row_index(&self, len: usize) -> Option<usize> {
+        if len == 0 {
+            None
+        } else if self.newest_first {
+            Some(0)
+        } else {
+            Some(len - 1)
+        }
+    }
+
+    fn recompute_filtered(
+        &mut self,
+        force_scroll_latest: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_latest = self.latest_row_index(self.row_count);
+        let was_on_latest = self.selected_row.is_none() || self.selected_row == prev_latest;
+        let prev_selected_raw = if !force_scroll_latest && !was_on_latest {
+            self.selected_log_row(cx).map(|r| r.raw)
+        } else {
+            None
+        };
+
         let filter = self.filter_input.read(cx).value().to_string();
         let kw = filter.trim().to_ascii_lowercase();
         let level_filter = self.level_filter;
 
+        // Collect at most `MAX_DISPLAY_LOG_ROWS` matching rows from the tail of the
+        // incrementally parsed cache (plus any unfinished trailing line) without re-parsing JSON.
+        let pending_row = (!self.pending_line.trim().is_empty())
+            .then(|| parse_log_row(self.pending_line.trim_end_matches('\r')));
         let mut parsed: Vec<LogRow> = self
-            .tailer
-            .content()
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .filter(|line| kw.is_empty() || line.to_ascii_lowercase().contains(&kw))
-            .map(parse_log_row)
+            .parsed_cache
+            .iter()
+            .chain(pending_row.iter())
+            .rev()
             .filter(|row| level_filter.matches(&row.level))
+            .filter(|row| kw.is_empty() || row.raw_lower.contains(&kw))
+            .take(MAX_DISPLAY_LOG_ROWS)
+            .cloned()
             .collect();
-
-        if parsed.len() > MAX_DISPLAY_LOG_ROWS {
-            let drain_end = parsed.len() - MAX_DISPLAY_LOG_ROWS;
-            parsed.drain(..drain_end);
+        if !self.newest_first {
+            parsed.reverse();
         }
 
         self.last_filter = filter;
         self.row_count = parsed.len();
 
+        let should_follow_latest = force_scroll_latest || was_on_latest;
         let next_selected = if self.row_count == 0 {
             None
+        } else if should_follow_latest {
+            self.latest_row_index(self.row_count)
+        } else if let Some(prev_raw) = prev_selected_raw
+            && let Some(pos) = parsed.iter().position(|r| r.raw == prev_raw)
+        {
+            Some(pos)
         } else {
             self.selected_row
                 .map(|ix| ix.min(self.row_count - 1))
-                .or(Some(self.row_count - 1))
+                .or_else(|| self.latest_row_index(self.row_count))
         };
         self.selected_row = next_selected;
 
@@ -549,13 +853,16 @@ impl LogsView {
             table.delegate_mut().set_rows(parsed);
             if let Some(ix) = next_selected {
                 table.set_selected_row(ix, cx);
+                if should_follow_latest {
+                    table.scroll_to_row(ix, cx);
+                }
             } else {
                 table.clear_selection(cx);
             }
             cx.notify();
         });
 
-        self.rebuild_inspector_tokens(cx);
+        self.sync_inspector_editor(window, cx);
         cx.notify();
     }
 
@@ -566,38 +873,49 @@ impl LogsView {
 
     fn inspector_text(&self, row: &LogRow) -> String {
         if self.inspector_pretty
-            && let Some(pretty) = &row.pretty_json
+            && row.is_json
+            && let Some(pretty) = pretty_format_json(&row.raw)
         {
-            return pretty.clone();
+            return pretty;
         }
         row.raw.clone()
     }
 
-    fn rebuild_inspector_tokens(&mut self, cx: &App) {
-        self.json_scroll.set_offset(point(px(0.), px(0.)));
-        let Some(row) = self.selected_log_row(cx) else {
-            self.inspector_tokens = Arc::new(Vec::new());
+    fn sync_inspector_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next_text = self
+            .selected_log_row(cx)
+            .map(|row| self.inspector_text(&row))
+            .unwrap_or_default();
+        // Avoid calling `set_value` when the displayed log hasn't changed so live 1s polling
+        // never clears the user's active text selection.
+        if next_text == self.last_inspector_text {
             return;
-        };
-        let text = self.inspector_text(&row);
-        let tokenized: Vec<Vec<(JsonTokenKind, String)>> =
-            text.lines().map(tokenize_json_line).collect();
-        self.inspector_tokens = Arc::new(tokenized);
+        }
+        self.last_inspector_text = next_text.clone();
+        self.json_editor.update(cx, |state, cx| {
+            state.set_value(next_text, window, cx);
+        });
     }
 
     fn clear_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ctrl = Arc::clone(&self.controller);
+        let lang = self.controller.config().language;
         cx.spawn_in(window, async move |weak, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move { ctrl.clear_logs() })
                 .await;
-            let _ = weak.update_in(cx, |this, _window, cx| match res {
+            let _ = weak.update_in(cx, |this, window, cx| match res {
                 Ok(()) => {
                     this.tailer.reset();
+                    this.parsed_cache.clear();
+                    this.pending_line.clear();
                     this.row_count = 0;
                     this.selected_row = None;
-                    this.inspector_tokens = Arc::new(Vec::new());
+                    this.last_inspector_text.clear();
+                    this.json_editor.update(cx, |state, cx| {
+                        state.set_value("", window, cx);
+                    });
                     this.table_state.update(cx, |table, cx| {
                         table.delegate_mut().set_rows(Vec::new());
                         table.clear_selection(cx);
@@ -606,7 +924,7 @@ impl LogsView {
                     cx.notify();
                 }
                 Err(err) => {
-                    (this.on_notice)(Some(err.to_string()), true, cx);
+                    (this.on_notice)(Some(format_controller_error(lang, &err)), true, cx);
                 }
             });
         })
@@ -618,17 +936,25 @@ impl Render for LogsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let is_dark = theme.is_dark();
-        let syntax = json_syntax_colors(is_dark);
+        let lang = self.controller.config().language;
+        let prev_dark = self.is_dark_flag.swap(is_dark, Ordering::Relaxed);
+        if prev_dark != is_dark {
+            self.json_editor.update(cx, |state, cx| {
+                state.set_highlighter("json", cx);
+            });
+        }
+
         let path_text = self.log_path_display.clone();
         let selected_row = self.selected_log_row(cx);
         let show_inspector = self.inspector_visible && selected_row.is_some();
+
+        let copy_menu_label = tr(lang, "复制", "Copy");
+        let select_all_menu_label = tr(lang, "全选", "Select All");
 
         let inspector_pane = if let Some(row) = selected_row {
             let (lvl_bg, lvl_fg) = level_colors(&row.level, is_dark);
             let time_label = row.time_short.clone();
             let copy_text = self.inspector_text(&row);
-            let tokens = Arc::clone(&self.inspector_tokens);
-            let fg = theme.foreground;
 
             div()
                 .size_full()
@@ -681,27 +1007,32 @@ impl Render for LogsView {
                                 .items_center()
                                 .gap_1p5()
                                 .flex_shrink_0()
-                                .when(row.pretty_json.is_some(), |el| {
+                                .when(row.is_json, |el| {
                                     el.child(
                                         Button::new("log-insp-fmt")
                                             .label(if self.inspector_pretty {
-                                                "原始"
+                                                tr(lang, "原始", "Raw")
                                             } else {
-                                                "美化"
+                                                tr(lang, "美化", "Pretty")
                                             })
-                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                            .on_click(cx.listener(|this, _, window, cx| {
                                                 this.inspector_pretty = !this.inspector_pretty;
-                                                this.rebuild_inspector_tokens(cx);
+                                                this.sync_inspector_editor(window, cx);
                                                 cx.notify();
                                             })),
                                     )
                                 })
-                                .child(Button::new("log-insp-copy").label("复制").on_click(
-                                    cx.listener(move |_this, _, _window, cx| {
-                                        write_clipboard(&copy_text);
-                                        show_hud_toast("已复制日志 JSON", cx);
-                                    }),
-                                ))
+                                .child(
+                                    Button::new("log-insp-copy")
+                                        .label(tr(lang, "复制", "Copy"))
+                                        .on_click(cx.listener(move |_this, _, _window, cx| {
+                                            write_clipboard(&copy_text);
+                                            show_hud_toast(
+                                                tr(lang, "已复制日志 JSON", "Copied log JSON"),
+                                                cx,
+                                            );
+                                        })),
+                                )
                                 .child(
                                     div()
                                         .id("log-insp-close")
@@ -721,74 +1052,38 @@ impl Render for LogsView {
                         ),
                 )
                 .child(
-                    // Dedicated 2D scroll container with always-visible draggable horizontal &
-                    // vertical scrollbars whenever JSON lines overflow the inspector viewport.
-                    div()
-                        .relative()
-                        .flex_1()
-                        .min_h(px(0.))
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .id("log-json-scroll-area")
-                                .size_full()
-                                .flex()
-                                .overflow_scroll()
-                                .track_scroll(&self.json_scroll)
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .size_auto()
-                                        .min_size_full()
-                                        .p_3p5()
-                                        .pb_5()
-                                        .pr_5()
-                                        .font_family("Menlo")
-                                        .text_xs()
-                                        .flex()
-                                        .flex_col()
-                                        .items_start()
-                                        .gap_0p5()
-                                        .children(tokens.iter().map(|line_tokens| {
-                                            div()
-                                                .flex()
-                                                .flex_shrink_0()
-                                                .items_center()
-                                                .whitespace_nowrap()
-                                                .children(line_tokens.iter().map(|(kind, text)| {
-                                                    let color = match kind {
-                                                        JsonTokenKind::Key => syntax.key,
-                                                        JsonTokenKind::String => syntax.string,
-                                                        JsonTokenKind::Number => syntax.number,
-                                                        JsonTokenKind::Keyword => syntax.keyword,
-                                                        JsonTokenKind::Punctuation => {
-                                                            syntax.punctuation
-                                                        }
-                                                        JsonTokenKind::Plain => fg,
-                                                    };
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .whitespace_nowrap()
-                                                        .text_color(color)
-                                                        .child(text.clone())
-                                                }))
-                                        })),
-                                ),
-                        )
-                        .child(
-                            div().absolute().inset_0().child(
-                                Scrollbar::new(&self.json_scroll)
-                                    .id("log-json-scrollbar")
-                                    .axis(ScrollbarAxis::Both)
-                                    .mode(ScrollbarMode::Always)
-                                    .viewport_from_layout(),
-                            ),
-                        ),
+                    // Native read-only code Editor: supports mouse drag selection, double-click
+                    // word selection, triple-click line selection, Cmd+C / Cmd+A, right-click
+                    // copy, 2D scrolling, and Light/Dark JSON syntax highlighting.
+                    div().flex_1().min_h(px(0.)).min_w(px(0.)).child(
+                        Editor::new(&self.json_editor)
+                            .readonly(true)
+                            .appearance(false)
+                            .bordered(false)
+                            .size_full()
+                            .font_family("Menlo")
+                            .text_xs()
+                            .context_menu(move |menu, _, _| {
+                                menu.menu(copy_menu_label, Box::new(Copy))
+                                    .menu(select_all_menu_label, Box::new(SelectAll))
+                            }),
+                    ),
                 )
                 .into_any_element()
         } else {
             div().into_any_element()
+        };
+
+        let log_file_label = match lang {
+            AppLanguage::Zh => format!("日志文件：{path_text}"),
+            AppLanguage::En => format!("Log file: {path_text}"),
+        };
+        let row_summary = match lang {
+            AppLanguage::Zh => format!("共 {} 条 · 右侧支持划词/双击复制", self.row_count),
+            AppLanguage::En => format!(
+                "{} entries · Drag or double-click right pane to copy",
+                self.row_count
+            ),
         };
 
         div()
@@ -817,67 +1112,77 @@ impl Render for LogsView {
                             .border_1()
                             .border_color(theme.border)
                             .bg(theme.background)
-                            .children(LogLevelFilter::ALL.iter().enumerate().map(
-                                |(i, (lvl, label))| {
-                                    let active = self.level_filter == *lvl;
-                                    let target = *lvl;
-                                    div()
-                                        .id(("log-lvl", i))
-                                        .px_2p5()
-                                        .py_1()
-                                        .rounded(px(5.))
-                                        .text_xs()
-                                        .cursor_pointer()
-                                        .bg(if active {
-                                            active_tab_bg(is_dark)
-                                        } else {
-                                            gpui_kit::transparent_black()
-                                        })
-                                        .font_weight(if active {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(if active {
-                                            theme.foreground
-                                        } else {
-                                            theme.muted_foreground
-                                        })
-                                        .on_click(cx.listener(move |this, _, _window, cx| {
-                                            if this.level_filter != target {
-                                                this.level_filter = target;
-                                                this.recompute_filtered(cx);
-                                            }
-                                        }))
-                                        .child(*label)
-                                },
-                            )),
+                            .children(LogLevelFilter::ALL.iter().enumerate().map(|(i, lvl)| {
+                                let active = self.level_filter == *lvl;
+                                let target = *lvl;
+                                div()
+                                    .id(("log-lvl", i))
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(px(5.))
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .bg(if active {
+                                        active_tab_bg(is_dark)
+                                    } else {
+                                        gpui_kit::transparent_black()
+                                    })
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if active {
+                                        theme.foreground
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if this.level_filter != target {
+                                            this.level_filter = target;
+                                            this.recompute_filtered(true, window, cx);
+                                        }
+                                    }))
+                                    .child(target.label(lang))
+                            })),
+                    )
+                    .child(
+                        Button::new("logs-sort-order")
+                            .label(if self.newest_first {
+                                tr(lang, "最新在前 ↓", "Newest ↓")
+                            } else {
+                                tr(lang, "时间正序 ↑", "Oldest ↑")
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.newest_first = !this.newest_first;
+                                this.recompute_filtered(true, window, cx);
+                            })),
                     )
                     .child(
                         Button::new("logs-refresh")
                             .min_w(px(64.))
-                            .label("刷新")
+                            .label(tr(lang, "刷新", "Refresh"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.tailer.reset();
-                                this.refresh_if_changed(window, cx);
+                                this.refresh_if_changed_with_scroll(true, window, cx);
                             })),
                     )
                     .child(div().flex_1())
                     .child(
                         Button::new("logs-toggle-inspector")
                             .label(if show_inspector {
-                                "隐藏详情"
+                                tr(lang, "隐藏详情", "Hide JSON")
                             } else {
-                                "JSON 详情"
+                                tr(lang, "JSON 详情", "JSON Detail")
                             })
-                            .on_click(cx.listener(|this, _, _window, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.inspector_visible = !this.inspector_visible;
                                 if this.inspector_visible
                                     && this.selected_row.is_none()
-                                    && this.row_count > 0
+                                    && let Some(latest) = this.latest_row_index(this.row_count)
                                 {
-                                    this.selected_row = Some(this.row_count - 1);
-                                    this.rebuild_inspector_tokens(cx);
+                                    this.selected_row = Some(latest);
+                                    this.sync_inspector_editor(window, cx);
                                 }
                                 cx.notify();
                             })),
@@ -885,7 +1190,7 @@ impl Render for LogsView {
                     .child(
                         Button::new("logs-clear")
                             .min_w(px(64.))
-                            .label("清空")
+                            .label(tr(lang, "清空", "Clear"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.clear_logs(window, cx);
                             })),
@@ -930,19 +1235,16 @@ impl Render for LogsView {
                         div()
                             .overflow_hidden()
                             .whitespace_nowrap()
-                            .child(format!("日志文件：{path_text}")),
+                            .child(log_file_label),
                     )
-                    .child(div().flex_shrink_0().child(format!(
-                        "共 {} 条 · 点击任意行查看高亮 JSON",
-                        self.row_count
-                    ))),
+                    .child(div().flex_shrink_0().child(row_summary)),
             )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{JsonTokenKind, parse_log_row, tokenize_json_line};
+    use super::{JsonTokenKind, parse_log_row, pretty_format_json, tokenize_json_line};
 
     #[test]
     fn parse_log_row_extracts_structured_fields_and_falls_back_for_plain_text() {
@@ -951,12 +1253,27 @@ mod tests {
         assert_eq!(row.time_short, "11-27 14:38:12.184");
         assert_eq!(row.level, "INFO");
         assert_eq!(row.source, "updater.rs:40");
-        assert!(row.pretty_json.as_deref().unwrap().contains("\n"));
+        assert!(row.is_json);
+        assert!(pretty_format_json(&row.raw).unwrap().contains("\n"));
 
         let plain = parse_log_row("non-json fallback line");
         assert_eq!(plain.level, "LOG");
         assert_eq!(plain.source, "—");
-        assert!(plain.pretty_json.is_none());
+        assert!(!plain.is_json);
+        assert!(pretty_format_json(&plain.raw).is_none());
+    }
+
+    #[test]
+    fn parse_log_row_normalizes_legacy_absolute_cargo_file_paths() {
+        let legacy = r#"{"message":"err","time":"2026-11-27 20:43:55.400","file":"/Users/bytedance/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/gpui-pre-0.3.14/src/window.rs","line":2251,"level":"ERROR"}"#;
+        let row = parse_log_row(legacy);
+        assert_eq!(row.source, "window.rs:2251");
+        assert!(!row.raw.contains("/Users/bytedance"));
+        assert!(
+            pretty_format_json(&row.raw)
+                .unwrap()
+                .contains("\"gpui-pre-0.3.14/src/window.rs\"")
+        );
     }
 
     #[test]

@@ -158,3 +158,92 @@ async fn start_fails_when_port_is_already_bound() {
     assert!(err.is_err(), "start must fail on occupied port");
     drop(occupied);
 }
+
+#[tokio::test]
+async fn shutdown_terminates_active_connect_tunnels_while_listener_only_preserves_them() {
+    use tokio::time::{Duration, timeout};
+    use tokio_util::sync::CancellationToken;
+
+    // Echo TCP origin server so we can verify live bidirectional CONNECT traffic.
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_listener.local_addr().unwrap();
+    let echo_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = echo_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 || sock.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let (ss_addr, ss_task) = spawn_local_ss_server(CipherKind::AES_256_GCM, "tunnel-secret").await;
+    let endpoint = EndpointConfig {
+        host: ss_addr.ip().to_string(),
+        port: ss_addr.port(),
+        cipher: ShadowsocksCipher::Aes256Gcm,
+        password: "tunnel-secret".to_string(),
+    };
+
+    let session_cancel = CancellationToken::new();
+    let proxy = ShadowsocksHttpServer::start_with_conn_cancel(
+        "127.0.0.1",
+        0,
+        &endpoint,
+        session_cancel.clone(),
+    )
+    .await
+    .expect("start http relay");
+    let proxy_addr = proxy.local_addr();
+
+    // Establish an active CONNECT tunnel and verify echo works.
+    let mut tunnel = TcpStream::connect(proxy_addr).await.unwrap();
+    let connect_req = format!("CONNECT {echo_addr} HTTP/1.1\r\nHost: {echo_addr}\r\n\r\n");
+    tunnel.write_all(connect_req.as_bytes()).await.unwrap();
+    let mut hdr = [0u8; 128];
+    let n = tunnel.read(&mut hdr).await.unwrap();
+    assert!(String::from_utf8_lossy(&hdr[..n]).contains("200"));
+
+    tunnel.write_all(b"ping1").await.unwrap();
+    let mut reply = [0u8; 16];
+    let rn = tunnel.read(&mut reply).await.unwrap();
+    assert_eq!(&reply[..rn], b"ping1");
+
+    // 1. Listener-only shutdown (node hot-swap) frees port while preserving existing tunnel.
+    proxy.shutdown_listener_only().await;
+    let proxy2 = ShadowsocksHttpServer::start_with_conn_cancel(
+        "127.0.0.1",
+        proxy_addr.port(),
+        &endpoint,
+        session_cancel.clone(),
+    )
+    .await
+    .expect("rebind same port after listener-only shutdown");
+
+    tunnel.write_all(b"ping2").await.unwrap();
+    let rn2 = tunnel.read(&mut reply).await.unwrap();
+    assert_eq!(&reply[..rn2], b"ping2");
+
+    // 2. Full shutdown immediately aborts ALL active CONNECT tunnels (including pre-switch ones).
+    proxy2.shutdown().await;
+    let after = timeout(Duration::from_secs(2), async {
+        let _ = tunnel.write_all(b"ping3").await;
+        let mut buf = [0u8; 16];
+        tunnel.read(&mut buf).await
+    })
+    .await
+    .expect("tunnel must terminate promptly on shutdown");
+    match after {
+        Ok(0) | Err(_) => {}
+        Ok(n) => panic!(
+            "tunnel must not keep forwarding after shutdown, got {:?}",
+            &reply[..n]
+        ),
+    }
+
+    ss_task.abort();
+    echo_task.abort();
+}

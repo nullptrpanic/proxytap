@@ -1,16 +1,15 @@
-use objc2::AnyThread;
+use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2_app_kit::{NSBezierPath, NSColor, NSImage};
-use objc2_foundation::{NSPoint, NSSize, NSString};
+use objc2::runtime::Bool;
+use objc2_app_kit::{NSBezierPath, NSColor, NSImage, NSLineJoinStyle};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
 /// Draws a crisp 16×16 template paper-plane icon for the macOS status bar.
+/// Solid when enabled, hollow outline when disabled, rendered dynamically at native
+/// display scale (`1x` / `@2x` Retina / `@3x`) for Light & Dark menu bars.
 pub fn paper_plane_icon(enabled: bool) -> Retained<NSImage> {
     let size = NSSize::new(16.0, 16.0);
-    let image = NSImage::initWithSize(NSImage::alloc(), size);
-
-    #[allow(deprecated)]
-    {
-        image.lockFocus();
+    let handler = RcBlock::new(move |_dst_rect: NSRect| -> Bool {
         let path = NSBezierPath::bezierPath();
         // Paper plane silhouette in AppKit bottom-left coordinates
         path.moveToPoint(NSPoint::new(1.5, 8.2));
@@ -25,11 +24,13 @@ pub fn paper_plane_icon(enabled: bool) -> Retained<NSImage> {
         } else {
             NSColor::colorWithWhite_alpha(0.0, 0.55).setStroke();
             path.setLineWidth(1.3);
+            path.setLineJoinStyle(NSLineJoinStyle::Round);
             path.stroke();
         }
-        image.unlockFocus();
-    }
+        Bool::YES
+    });
 
+    let image = NSImage::imageWithSize_flipped_drawingHandler(size, false, &handler);
     image.setTemplate(true);
     image
 }
@@ -49,6 +50,14 @@ pub fn power_symbol(enabled: bool) -> Option<Retained<NSImage>> {
     } else {
         "power.circle"
     })
+}
+
+pub fn transparent_proxy_symbol() -> Option<Retained<NSImage>> {
+    sf_symbol_template("network")
+}
+
+pub fn mitm_symbol() -> Option<Retained<NSImage>> {
+    sf_symbol_template("lock.shield")
 }
 
 pub fn traffic_panel_symbol() -> Option<Retained<NSImage>> {

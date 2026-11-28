@@ -167,12 +167,3 @@ pub fn hover_tab_bg(is_dark: bool) -> Hsla {
         rgb(0xE5E5EC).into()
     }
 }
-
-/// Subtle grouped form card surface matching ShadowsocksX-NG's NSBox panel.
-pub fn card_surface_bg(is_dark: bool) -> Hsla {
-    if is_dark {
-        rgb(0x25252B).into()
-    } else {
-        rgb(0xF8F8FA).into()
-    }
-}

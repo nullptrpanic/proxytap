@@ -2,6 +2,8 @@ pub mod model;
 pub mod ss_url;
 pub mod store;
 
-pub use model::{CipherMethod, Config, HttpConfig, PacConfig, ProxyMode, ServerConfig};
+pub use model::{
+    AppLanguage, CipherMethod, Config, HttpConfig, PacConfig, ProxyMode, ServerConfig,
+};
 pub use ss_url::{SsUrlError, parse_ss_url};
 pub use store::{ConfigError, ConfigStore};

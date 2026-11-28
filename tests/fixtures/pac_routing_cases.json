@@ -1,0 +1,37 @@
+{
+  "proxy_domains": [
+    "api.example.com",
+    "google.com",
+    "same.test",
+    "a.com",
+    "c.b.a.com"
+  ],
+  "direct_domains": [
+    "example.com",
+    "cn.google.com",
+    "same.test",
+    "b.a.com"
+  ],
+  "cases": [
+    { "host": "api.example.com", "expect_proxy": true },
+    { "host": "sub.api.example.com", "expect_proxy": true },
+    { "host": "www.example.com", "expect_proxy": false },
+    { "host": "example.com", "expect_proxy": false },
+    { "host": "www.google.com", "expect_proxy": true },
+    { "host": "cn.google.com", "expect_proxy": false },
+    { "host": "maps.cn.google.com", "expect_proxy": false },
+    { "host": "same.test", "expect_proxy": false },
+    { "host": "sub.same.test", "expect_proxy": false },
+    { "host": "a.com", "expect_proxy": true },
+    { "host": "www.a.com", "expect_proxy": true },
+    { "host": "b.a.com", "expect_proxy": false },
+    { "host": "d.b.a.com", "expect_proxy": false },
+    { "host": "c.b.a.com", "expect_proxy": true },
+    { "host": "x.c.b.a.com", "expect_proxy": true },
+    { "host": "baidu.com", "expect_proxy": false },
+    { "host": "localhost", "expect_proxy": false },
+    { "host": "printer.local", "expect_proxy": false },
+    { "host": "127.0.0.1", "expect_proxy": false },
+    { "host": "8.8.8.8", "expect_proxy": false }
+  ]
+}

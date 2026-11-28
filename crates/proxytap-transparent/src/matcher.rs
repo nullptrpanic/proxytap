@@ -262,17 +262,15 @@ pub fn pac_should_proxy(host: &str, proxy_domains: &[String], direct_domains: &[
     }
 
     let direct_set: HashSet<&str> = direct_domains.iter().map(String::as_str).collect();
-    if domain_matches_set(&h, &direct_set) {
-        return false;
-    }
     let proxy_set: HashSet<&str> = proxy_domains.iter().map(String::as_str).collect();
-    domain_matches_set(&h, &proxy_set)
-}
-
-fn domain_matches_set(host: &str, domains: &HashSet<&str>) -> bool {
-    let mut current = host;
+    // Walk from most-specific hostname up to parent domains (matching generated PAC JS & Swift):
+    // more-specific rule wins, and direct wins ties at the exact same specificity level.
+    let mut current: &str = &h;
     loop {
-        if domains.contains(current) {
+        if direct_set.contains(current) {
+            return false;
+        }
+        if proxy_set.contains(current) {
             return true;
         }
         match current.find('.') {
@@ -561,6 +559,53 @@ mod tests {
                 assert_eq!(ep.port, 2087);
             }
             other => panic!("expected default local proxy in Manual mode, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ipv6_non_byte_aligned_cidrs_match_accurately() {
+        assert!(cidr_contains(
+            "2001:db8::/33",
+            "2001:db8:7fff::1".parse().unwrap()
+        ));
+        assert!(!cidr_contains(
+            "2001:db8::/33",
+            "2001:db8:8000::1".parse().unwrap()
+        ));
+        assert!(cidr_contains(
+            "2001:db8::/127",
+            "2001:db8::1".parse().unwrap()
+        ));
+        assert!(!cidr_contains(
+            "2001:db8::/127",
+            "2001:db8::2".parse().unwrap()
+        ));
+    }
+
+    #[test]
+    fn pac_routing_matches_shared_cross_language_fixture() {
+        #[derive(serde::Deserialize)]
+        struct Case {
+            host: String,
+            expect_proxy: bool,
+        }
+        #[derive(serde::Deserialize)]
+        struct Fixture {
+            proxy_domains: Vec<String>,
+            direct_domains: Vec<String>,
+            cases: Vec<Case>,
+        }
+
+        let raw = include_str!("../../../tests/fixtures/pac_routing_cases.json");
+        let fixture: Fixture = serde_json::from_str(raw).expect("valid fixture json");
+        for case in fixture.cases {
+            let actual =
+                pac_should_proxy(&case.host, &fixture.proxy_domains, &fixture.direct_domains);
+            assert_eq!(
+                actual, case.expect_proxy,
+                "matcher mismatch for host {}",
+                case.host
+            );
         }
     }
 }

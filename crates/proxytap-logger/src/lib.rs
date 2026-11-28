@@ -118,6 +118,9 @@ impl<W: Send + Write> log::Log for JLogger<W> {
         if !self.enabled(record.metadata()) {
             return;
         }
+        if self.max_level < LevelFilter::Debug && is_benign_local_disconnect(record) {
+            return;
+        }
 
         if let Ok(mut guard) = self.writer.lock() {
             let source = record.key_values();
@@ -147,6 +150,21 @@ impl<W: Send + Write> log::Log for JLogger<W> {
     fn flush(&self) {}
 }
 
+fn is_benign_local_disconnect(record: &log::Record) -> bool {
+    if !record
+        .target()
+        .starts_with("shadowsocks_service::local::http")
+    {
+        return false;
+    }
+    let msg = record.args().to_string();
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("connection closed before message completed")
+        || lower.contains("broken pipe")
+        || lower.contains("connection reset by peer")
+        || lower.contains("unexpected end of file")
+}
+
 pub fn init(writer: impl Write + Send + 'static, level: LevelFilter) -> io::Result<()> {
     match try_init(writer, level) {
         Ok(()) => Ok(()),
@@ -155,7 +173,7 @@ pub fn init(writer: impl Write + Send + 'static, level: LevelFilter) -> io::Resu
     }
 }
 
-fn normalize_log_file(path: &str) -> &str {
+pub fn normalize_log_file(path: &str) -> &str {
     if let Some(rest) = path.strip_prefix("crates/") {
         return rest;
     }
@@ -243,5 +261,48 @@ mod tests {
             "some-crate/src/net/mod.rs"
         );
         assert_eq!(normalize_log_file("src/main.rs"), "src/main.rs");
+    }
+
+    #[test]
+    fn benign_shadowsocks_local_http_disconnects_are_filtered_at_info_level() {
+        let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let info_logger = JLogger {
+            writer: Arc::clone(&buf),
+            max_level: LevelFilter::Info,
+        };
+
+        let benign_record = log::Record::builder()
+            .args(format_args!(
+                "HTTP connection 127.0.0.1:58808 handler failed with error: connection closed before message completed"
+            ))
+            .level(Level::Error)
+            .target("shadowsocks_service::local::http::server")
+            .build();
+        info_logger.log(&benign_record);
+        assert!(buf.lock().unwrap().is_empty());
+
+        let real_err = log::Record::builder()
+            .args(format_args!("failed to connect to remote server"))
+            .level(Level::Error)
+            .target("shadowsocks_service::local::http::server")
+            .build();
+        info_logger.log(&real_err);
+        assert!(
+            String::from_utf8(buf.lock().unwrap().clone())
+                .unwrap()
+                .contains("failed to connect to remote server")
+        );
+
+        let debug_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let debug_logger = JLogger {
+            writer: Arc::clone(&debug_buf),
+            max_level: LevelFilter::Debug,
+        };
+        debug_logger.log(&benign_record);
+        assert!(
+            String::from_utf8(debug_buf.lock().unwrap().clone())
+                .unwrap()
+                .contains("connection closed before message completed")
+        );
     }
 }

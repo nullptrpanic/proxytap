@@ -1,6 +1,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,13 +17,14 @@ use proxytap_logger::{
 };
 use proxytap_transparent::{
     NoopTransparentProxyBackend, ResolvedProxyEndpoint, TransparentError, TransparentMode,
-    TransparentProxyBackend, TransparentRuntimeSnapshot, TransparentStatus,
+    TransparentProxyBackend, TransparentProxyServer, TransparentRule, TransparentRuntimeSnapshot,
+    TransparentStatus,
 };
 use thiserror::Error;
 
 use crate::config::{
-    Config, ConfigError, ConfigStore, HttpConfig, PacConfig, ProxyMode, ServerConfig, SsUrlError,
-    parse_ss_url,
+    AppLanguage, Config, ConfigError, ConfigStore, HttpConfig, PacConfig, ProxyMode, ServerConfig,
+    SsUrlError, parse_ss_url,
 };
 use crate::tray::{TrayServerItem, TraySnapshot};
 
@@ -101,11 +103,69 @@ impl SysProxyBackend for RealSysProxyBackend {
     }
 }
 
+#[derive(Clone)]
+struct CachedPac {
+    listen_addr: String,
+    http_port: u16,
+    pac_script: String,
+    proxy_domains: Vec<String>,
+    direct_domains: Vec<String>,
+    rule_count: usize,
+    pac_rev: u64,
+}
+
+enum TransparentFollowUp {
+    None,
+    Stop,
+    Start {
+        cfg: Box<Config>,
+        epoch: u64,
+    },
+    Sync {
+        cfg: Box<Config>,
+        force_pac: bool,
+        epoch: u64,
+    },
+}
+
 struct ControllerState {
     config: Config,
     helper_needs_approval: bool,
     sysproxy_applied: bool,
     pac_synced_revision: Option<u64>,
+    transparent_status: TransparentStatus,
+    /// Monotonically incremented whenever master proxy disables, transparent proxy disables,
+    /// engine rolls back, or app shuts down — allows slow NE operations to detect staleness
+    /// and issue a compensating `stop()`.
+    transparent_epoch: u64,
+    cached_pac: Option<CachedPac>,
+}
+
+fn should_query_transparent(transparent_enabled: bool, status: &TransparentStatus) -> bool {
+    transparent_enabled
+        || !matches!(
+            status,
+            TransparentStatus::Stopped
+                | TransparentStatus::NotInstalled
+                | TransparentStatus::NotInApplications
+        )
+}
+
+fn should_stop_transparent(transparent_enabled: bool, status: &TransparentStatus) -> bool {
+    transparent_enabled
+        || matches!(
+            status,
+            TransparentStatus::Running | TransparentStatus::Starting
+        )
+}
+
+fn is_transparent_approved_or_ready(status: &TransparentStatus) -> bool {
+    !matches!(
+        status,
+        TransparentStatus::NeedsApproval
+            | TransparentStatus::NotInApplications
+            | TransparentStatus::Error(_)
+    )
 }
 
 pub struct TrayAppController<
@@ -118,9 +178,15 @@ pub struct TrayAppController<
     sysproxy: Arc<B>,
     transparent: Arc<T>,
     log_handle: Option<FileLogHandle>,
-    /// Serializes mutating lifecycle operations across background threads while keeping
-    /// read-only queries (`config`, `tray_snapshot`, etc.) unblocked.
+    /// Set once `shutdown()` begins; prevents any in-flight or subsequent background task
+    /// from re-enabling the proxy engine, system proxy, or transparent proxy extension.
+    shutting_down: AtomicBool,
+    /// Serializes mutating local-engine & system-proxy operations across background threads
+    /// while keeping read-only queries (`config`, `tray_snapshot`, etc.) unblocked.
     op_lock: Mutex<()>,
+    /// Separate lock for slow `NETransparentProxyManager` / `OSSystemExtensionRequest` IPC
+    /// (up to 60s on first-time user consent) so transparent activation never stalls toggles.
+    transparent_lock: Mutex<()>,
     state: Mutex<ControllerState>,
 }
 
@@ -150,11 +216,24 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         log_handle: Option<FileLogHandle>,
     ) -> Result<Self, ControllerError> {
         let mut config = store.load()?;
+        let mut cached_pac = None;
         if config.pac.rule_count == 0
             && let Ok(text) = decode_gfwlist(&store.read_gfwlist_b64())
         {
-            let rules = compile_rules(&text, &store.read_user_rules());
-            config.pac.rule_count = rules.rule_count();
+            let compiled = compile_rules(&text, &store.read_user_rules());
+            let pac_script = generate_pac(&compiled, &config.http.listen_addr, config.http.port);
+            let rule_count = compiled.rule_count();
+            let pac_rev = hash_compiled_pac(&compiled);
+            config.pac.rule_count = rule_count;
+            cached_pac = Some(CachedPac {
+                listen_addr: config.http.listen_addr.clone(),
+                http_port: config.http.port,
+                pac_script,
+                proxy_domains: compiled.proxy_domains.into_iter().collect(),
+                direct_domains: compiled.direct_domains.into_iter().collect(),
+                rule_count,
+                pac_rev,
+            });
         }
         Ok(Self {
             store,
@@ -162,14 +241,42 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             sysproxy,
             transparent,
             log_handle,
+            shutting_down: AtomicBool::new(false),
             op_lock: Mutex::new(()),
+            transparent_lock: Mutex::new(()),
             state: Mutex::new(ControllerState {
                 config,
                 helper_needs_approval: false,
                 sysproxy_applied: false,
                 pac_synced_revision: None,
+                transparent_status: TransparentStatus::Stopped,
+                transparent_epoch: 0,
+                cached_pac,
             }),
         })
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    /// Persists a cloned candidate config BEFORE mutating in-memory `ControllerState`,
+    /// guaranteeing UI/memory state never diverges from disk/runtime when `store.save()` fails.
+    fn save_and_commit<R>(
+        &self,
+        mutate_cfg: impl FnOnce(&mut Config) -> Result<R, ControllerError>,
+        commit_state: impl FnOnce(&mut ControllerState, &R),
+    ) -> Result<(Config, R), ControllerError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| ControllerError::LockPoisoned)?;
+        let mut next_cfg = guard.config.clone();
+        let meta = mutate_cfg(&mut next_cfg)?;
+        self.store.save(&next_cfg)?;
+        guard.config = next_cfg.clone();
+        commit_state(&mut guard, &meta);
+        Ok((next_cfg, meta))
     }
 
     pub fn config(&self) -> Config {
@@ -202,9 +309,13 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         TraySnapshot {
             enabled: cfg.enabled,
             mode: cfg.mode,
+            language: cfg.language,
             helper_needs_approval: cfg.enabled
                 && cfg.mode != ProxyMode::Manual
                 && guard.helper_needs_approval,
+            transparent_enabled: cfg.transparent.enabled,
+            transparent_status: guard.transparent_status.clone(),
+            mitm_enabled: cfg.transparent.mitm_enabled,
             servers,
             selected_server_label,
             http_listen_addr: cfg.http.listen_addr.clone(),
@@ -214,139 +325,298 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
     }
 
     pub fn reconcile_on_launch(&self) -> Result<(), ControllerError> {
-        let _op = self
-            .op_lock
-            .lock()
-            .map_err(|_| ControllerError::LockPoisoned)?;
-        let cfg = self.config();
-        if !cfg.enabled {
+        if self.is_shutting_down() {
             return Ok(());
         }
-        self.set_enabled_locked(true)
+        let cfg = self.config();
+        // Skip NETransparentProxyManager IPC when transparent proxy is disabled so launch
+        // and immediate tray toggles never wait on the system-extension query.
+        if cfg.transparent.enabled {
+            let _tp = self
+                .transparent_lock
+                .lock()
+                .map_err(|_| ControllerError::LockPoisoned)?;
+            if self.is_shutting_down() {
+                return Ok(());
+            }
+            let tp_status = self.transparent.status();
+            if let Ok(mut guard) = self.state.lock() {
+                if tp_status == TransparentStatus::NeedsApproval && guard.config.transparent.enabled
+                {
+                    let mut next = guard.config.clone();
+                    next.transparent.enabled = false;
+                    if self.store.save(&next).is_ok() {
+                        guard.config = next;
+                    }
+                }
+                guard.transparent_status = tp_status;
+            }
+        }
+        if !cfg.enabled || self.is_shutting_down() {
+            return Ok(());
+        }
+        self.set_enabled_with_progress(true, || {})
     }
 
     pub fn set_enabled(&self, enabled: bool) -> Result<(), ControllerError> {
-        let _op = self
-            .op_lock
-            .lock()
-            .map_err(|_| ControllerError::LockPoisoned)?;
-        self.set_enabled_locked(enabled)
+        self.set_enabled_with_progress(enabled, || {})
     }
 
-    fn set_enabled_locked(&self, enabled: bool) -> Result<(), ControllerError> {
+    pub fn set_enabled_with_progress<F: FnOnce()>(
+        &self,
+        enabled: bool,
+        on_local_ready: F,
+    ) -> Result<(), ControllerError> {
+        if self.is_shutting_down() {
+            return Ok(());
+        }
+        let tp_follow_up = {
+            let _op = self
+                .op_lock
+                .lock()
+                .map_err(|_| ControllerError::LockPoisoned)?;
+            if self.is_shutting_down() {
+                return Ok(());
+            }
+            self.set_enabled_locked(enabled, on_local_ready)?
+        };
+        // Execute potentially slow transparent-proxy NE IPC outside `op_lock`.
+        self.run_transparent_follow_up(tp_follow_up);
+        Ok(())
+    }
+
+    fn set_enabled_locked<F: FnOnce()>(
+        &self,
+        enabled: bool,
+        on_local_ready: F,
+    ) -> Result<TransparentFollowUp, ControllerError> {
+        if self.is_shutting_down() {
+            return Ok(TransparentFollowUp::None);
+        }
+
         if !enabled {
-            {
-                let mut guard = self
-                    .state
-                    .lock()
-                    .map_err(|_| ControllerError::LockPoisoned)?;
-                guard.config.enabled = false;
-                guard.helper_needs_approval = false;
-                guard.sysproxy_applied = false;
-                guard.pac_synced_revision = None;
-                self.store.save(&guard.config)?;
-            }
-            if let Err(err) = self.transparent.stop() {
-                let entry = LoggerEntry::new().with_error(&err);
-                warn!(entry = entry, "stop transparent proxy on disable failed");
-            }
+            let mut need_stop_tp = false;
+            self.save_and_commit(
+                |cfg| {
+                    cfg.enabled = false;
+                    Ok(())
+                },
+                |guard, _| {
+                    need_stop_tp = should_stop_transparent(
+                        guard.config.transparent.enabled,
+                        &guard.transparent_status,
+                    );
+                    guard.helper_needs_approval = false;
+                    guard.sysproxy_applied = false;
+                    guard.pac_synced_revision = None;
+                    guard.transparent_status = TransparentStatus::Stopped;
+                    guard.transparent_epoch = guard.transparent_epoch.wrapping_add(1);
+                },
+            )?;
+
+            self.engine.stop();
+            // Local listeners are already torn down and state persisted; let the UI
+            // reflect the change immediately before XPC / NE teardown finishes.
+            on_local_ready();
+
             if let Err(err) = self.sysproxy.clear_if_approved() {
                 let entry = LoggerEntry::new().with_error(&err);
                 warn!(entry = entry, "clear system proxy on disable failed");
             }
-            self.engine.stop();
             info!("proxytap disabled");
-            return Ok(());
+            return Ok(if need_stop_tp {
+                TransparentFollowUp::Stop
+            } else {
+                TransparentFollowUp::None
+            });
         }
 
         let cfg = self.config();
         self.start_engine_or_rollback(&cfg)?;
 
-        let (mode, next_cfg) = {
-            let mut guard = self
-                .state
-                .lock()
-                .map_err(|_| ControllerError::LockPoisoned)?;
-            guard.config.enabled = true;
-            self.store.save(&guard.config)?;
-            (guard.config.mode, guard.config.clone())
+        if self.is_shutting_down() {
+            self.engine.stop();
+            return Ok(TransparentFollowUp::None);
+        }
+
+        let (next_cfg, epoch) = match self.save_and_commit(
+            |cfg| {
+                cfg.enabled = true;
+                Ok(())
+            },
+            |_, _| {},
+        ) {
+            Ok((next_cfg, _)) => {
+                let epoch = self.state.lock().map(|g| g.transparent_epoch).unwrap_or(0);
+                (next_cfg, epoch)
+            }
+            Err(err) => {
+                // Persistence failed after starting local engine; stop engine so runtime
+                // remains consistent with persisted & in-memory `enabled = false`.
+                self.engine.stop();
+                return Err(err);
+            }
         };
 
-        self.apply_system_proxy_for_mode(mode, &next_cfg);
-        if next_cfg.transparent.enabled {
-            self.start_transparent_best_effort(&next_cfg);
+        // Local HTTP + PAC engine is live and config saved; update tray immediately
+        // instead of blocking user feedback behind daemon cold-spawn + SCPreferences.
+        on_local_ready();
+
+        if self.is_shutting_down() {
+            self.engine.stop();
+            let _ = self.sysproxy.clear_if_approved();
+            return Ok(TransparentFollowUp::None);
         }
+
+        self.apply_system_proxy_for_mode(next_cfg.mode, &next_cfg);
+
+        if self.is_shutting_down() {
+            self.engine.stop();
+            let _ = self.sysproxy.clear_if_approved();
+            return Ok(TransparentFollowUp::None);
+        }
+
         info!("proxytap enabled");
-        Ok(())
+        Ok(if next_cfg.transparent.enabled {
+            TransparentFollowUp::Start {
+                cfg: Box::new(next_cfg),
+                epoch,
+            }
+        } else {
+            TransparentFollowUp::None
+        })
     }
 
     pub fn toggle_enabled(&self) -> Result<(), ControllerError> {
-        let _op = self
-            .op_lock
-            .lock()
-            .map_err(|_| ControllerError::LockPoisoned)?;
-        let next = !self.config().enabled;
-        self.set_enabled_locked(next)
+        self.toggle_enabled_with_progress(|| {})
+    }
+
+    pub fn toggle_enabled_with_progress<F: FnOnce()>(
+        &self,
+        on_local_ready: F,
+    ) -> Result<(), ControllerError> {
+        if self.is_shutting_down() {
+            return Ok(());
+        }
+        let tp_follow_up = {
+            let _op = self
+                .op_lock
+                .lock()
+                .map_err(|_| ControllerError::LockPoisoned)?;
+            if self.is_shutting_down() {
+                return Ok(());
+            }
+            let next = !self.config().enabled;
+            self.set_enabled_locked(next, on_local_ready)?
+        };
+        self.run_transparent_follow_up(tp_follow_up);
+        Ok(())
     }
 
     pub fn set_mode(&self, mode: ProxyMode) -> Result<(), ControllerError> {
-        let _op = self
-            .op_lock
-            .lock()
-            .map_err(|_| ControllerError::LockPoisoned)?;
-        let cfg = {
-            let mut guard = self
-                .state
+        self.set_mode_with_progress(mode, || {})
+    }
+
+    pub fn set_mode_with_progress<F: FnOnce()>(
+        &self,
+        mode: ProxyMode,
+        on_local_ready: F,
+    ) -> Result<(), ControllerError> {
+        if self.is_shutting_down() {
+            return Ok(());
+        }
+        let tp_follow_up = {
+            let _op = self
+                .op_lock
                 .lock()
                 .map_err(|_| ControllerError::LockPoisoned)?;
-            guard.config.mode = mode;
-            if mode == ProxyMode::Manual {
-                guard.helper_needs_approval = false;
+            if self.is_shutting_down() {
+                return Ok(());
             }
-            self.store.save(&guard.config)?;
-            guard.config.clone()
-        };
+            let (cfg, _) = self.save_and_commit(
+                |cfg| {
+                    cfg.mode = mode;
+                    Ok(())
+                },
+                |guard, _| {
+                    if mode == ProxyMode::Manual {
+                        guard.helper_needs_approval = false;
+                    }
+                },
+            )?;
+            let epoch = self.state.lock().map(|g| g.transparent_epoch).unwrap_or(0);
+            on_local_ready();
 
-        if cfg.enabled {
-            if mode == ProxyMode::Manual {
-                let _ = self.sysproxy.clear_if_approved();
-                if let Ok(mut guard) = self.state.lock() {
-                    guard.sysproxy_applied = false;
+            if cfg.enabled && !self.is_shutting_down() {
+                if mode == ProxyMode::Manual {
+                    let _ = self.sysproxy.clear_if_approved();
+                    if let Ok(mut guard) = self.state.lock() {
+                        guard.sysproxy_applied = false;
+                    }
+                } else {
+                    self.apply_system_proxy_for_mode(mode, &cfg);
+                    if self.is_shutting_down() {
+                        let _ = self.sysproxy.clear_if_approved();
+                        return Ok(());
+                    }
+                }
+                if cfg.transparent.enabled {
+                    TransparentFollowUp::Sync {
+                        cfg: Box::new(cfg),
+                        force_pac: mode == ProxyMode::Pac,
+                        epoch,
+                    }
+                } else {
+                    TransparentFollowUp::None
                 }
             } else {
-                self.apply_system_proxy_for_mode(mode, &cfg);
+                TransparentFollowUp::None
             }
-            if cfg.transparent.enabled {
-                self.sync_transparent_best_effort(&cfg, mode == ProxyMode::Pac);
-            }
-        }
+        };
+        self.run_transparent_follow_up(tp_follow_up);
         Ok(())
     }
 
     pub fn select_server(&self, server_id: &str) -> Result<(), ControllerError> {
-        let _op = self
-            .op_lock
-            .lock()
-            .map_err(|_| ControllerError::LockPoisoned)?;
-        let cfg = {
-            let mut guard = self
-                .state
+        if self.is_shutting_down() {
+            return Ok(());
+        }
+        let tp_follow_up = {
+            let _op = self
+                .op_lock
                 .lock()
                 .map_err(|_| ControllerError::LockPoisoned)?;
-            if !guard.config.servers.iter().any(|s| s.id == server_id) {
-                return Err(ControllerError::ServerNotFound);
+            if self.is_shutting_down() {
+                return Ok(());
             }
-            guard.config.selected_server = Some(server_id.to_string());
-            self.store.save(&guard.config)?;
-            guard.config.clone()
-        };
+            let (cfg, _) = self.save_and_commit(
+                |cfg| {
+                    if !cfg.servers.iter().any(|s| s.id == server_id) {
+                        return Err(ControllerError::ServerNotFound);
+                    }
+                    cfg.selected_server = Some(server_id.to_string());
+                    Ok(())
+                },
+                |_, _| {},
+            )?;
+            let epoch = self.state.lock().map(|g| g.transparent_epoch).unwrap_or(0);
 
-        if cfg.enabled {
-            self.start_engine_or_rollback(&cfg)?;
-            if cfg.transparent.enabled {
-                self.sync_transparent_best_effort(&cfg, false);
+            if cfg.enabled && !self.is_shutting_down() {
+                self.switch_endpoint_or_rollback(&cfg)?;
+                if cfg.transparent.enabled {
+                    TransparentFollowUp::Sync {
+                        cfg: Box::new(cfg),
+                        force_pac: false,
+                        epoch,
+                    }
+                } else {
+                    TransparentFollowUp::None
+                }
+            } else {
+                TransparentFollowUp::None
             }
-        }
+        };
+        self.run_transparent_follow_up(tp_follow_up);
         Ok(())
     }
 
@@ -356,16 +626,17 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             .op_lock
             .lock()
             .map_err(|_| ControllerError::LockPoisoned)?;
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| ControllerError::LockPoisoned)?;
-        let should_select = guard.config.selected_server.is_none();
-        if should_select {
-            guard.config.selected_server = Some(server.id.clone());
-        }
-        guard.config.servers.push(server.clone());
-        self.store.save(&guard.config)?;
+        let server_clone = server.clone();
+        self.save_and_commit(
+            move |cfg| {
+                if cfg.selected_server.is_none() {
+                    cfg.selected_server = Some(server_clone.id.clone());
+                }
+                cfg.servers.push(server_clone);
+                Ok(())
+            },
+            |_, _| {},
+        )?;
         Ok(server)
     }
 
@@ -374,93 +645,138 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         servers: Vec<ServerConfig>,
         selected_server: Option<String>,
     ) -> Result<(), ControllerError> {
-        let _op = self
-            .op_lock
-            .lock()
-            .map_err(|_| ControllerError::LockPoisoned)?;
-        let (prev_enabled, cfg) = {
-            let mut guard = self
-                .state
+        if self.is_shutting_down() {
+            return Ok(());
+        }
+        let tp_follow_up = {
+            let _op = self
+                .op_lock
                 .lock()
                 .map_err(|_| ControllerError::LockPoisoned)?;
-            let prev_enabled = guard.config.enabled;
-            let resolved_selected = selected_server
-                .filter(|id| servers.iter().any(|s| s.id == *id))
-                .or_else(|| servers.first().map(|s| s.id.clone()));
-            guard.config.servers = servers;
-            guard.config.selected_server = resolved_selected;
-            self.store.save(&guard.config)?;
-            (prev_enabled, guard.config.clone())
-        };
+            if self.is_shutting_down() {
+                return Ok(());
+            }
+            let (cfg, prev_enabled) = self.save_and_commit(
+                |cfg| {
+                    let prev_enabled = cfg.enabled;
+                    let resolved_selected = selected_server
+                        .filter(|id| servers.iter().any(|s| s.id == *id))
+                        .or_else(|| servers.first().map(|s| s.id.clone()));
+                    cfg.servers = servers;
+                    cfg.selected_server = resolved_selected;
+                    Ok(prev_enabled)
+                },
+                |_, _| {},
+            )?;
+            let epoch = self.state.lock().map(|g| g.transparent_epoch).unwrap_or(0);
 
-        if prev_enabled {
-            if cfg.selected().is_some() {
-                self.start_engine_or_rollback(&cfg)?;
-                if cfg.transparent.enabled {
-                    self.sync_transparent_best_effort(&cfg, false);
+            if prev_enabled && !self.is_shutting_down() {
+                if cfg.selected().is_some() {
+                    self.switch_endpoint_or_rollback(&cfg)?;
+                    if cfg.transparent.enabled {
+                        TransparentFollowUp::Sync {
+                            cfg: Box::new(cfg),
+                            force_pac: false,
+                            epoch,
+                        }
+                    } else {
+                        TransparentFollowUp::None
+                    }
+                } else {
+                    self.set_enabled_locked(false, || {})?
                 }
             } else {
-                self.set_enabled_locked(false)?;
+                TransparentFollowUp::None
             }
-        }
+        };
+        self.run_transparent_follow_up(tp_follow_up);
         Ok(())
     }
 
     pub fn save_preferences(
         &self,
+        language: AppLanguage,
         http: HttpConfig,
         pac: PacConfig,
         log_dir: Option<String>,
         log_max_size_mb: u64,
         launch_at_login: bool,
     ) -> Result<(), ControllerError> {
-        let _op = self
-            .op_lock
-            .lock()
-            .map_err(|_| ControllerError::LockPoisoned)?;
-        let normalized_log_dir = log_dir
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-        let (prev_cfg, next_cfg) = {
-            let mut guard = self
-                .state
+        if self.is_shutting_down() {
+            return Ok(());
+        }
+        let tp_follow_up = {
+            let _op = self
+                .op_lock
                 .lock()
                 .map_err(|_| ControllerError::LockPoisoned)?;
-            let prev = guard.config.clone();
-            guard.config.http = http;
-            guard.config.pac.port = pac.port;
-            guard.config.pac.gfwlist_url = pac.gfwlist_url;
-            guard.config.log_dir = normalized_log_dir;
-            guard.config.log_max_size_mb = log_max_size_mb;
-            guard.config.launch_at_login = launch_at_login;
-            self.store.save(&guard.config)?;
-            (prev, guard.config.clone())
+            if self.is_shutting_down() {
+                return Ok(());
+            }
+            let normalized_log_dir = log_dir
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            let (next_cfg, (prev_cfg, http_changed)) = self.save_and_commit(
+                |cfg| {
+                    let prev = cfg.clone();
+                    let http_changed = prev.http != http;
+                    cfg.language = language;
+                    cfg.http = http;
+                    cfg.pac.port = pac.port;
+                    cfg.pac.gfwlist_url = pac.gfwlist_url;
+                    cfg.log_dir = normalized_log_dir;
+                    cfg.log_max_size_mb = log_max_size_mb;
+                    cfg.launch_at_login = launch_at_login;
+                    Ok((prev, http_changed))
+                },
+                |guard, &(_, http_changed)| {
+                    if http_changed {
+                        guard.cached_pac = None;
+                    }
+                },
+            )?;
+            let _ = http_changed;
+            let epoch = self.state.lock().map(|g| g.transparent_epoch).unwrap_or(0);
+
+            if prev_cfg.launch_at_login != next_cfg.launch_at_login
+                && let Err(err) = self.sysproxy.set_login_item(next_cfg.launch_at_login)
+            {
+                let entry = LoggerEntry::new().with_error(&err);
+                warn!(entry = entry, "failed to update login item");
+            }
+
+            if let Some(handle) = &self.log_handle {
+                let dir = resolve_log_dir(next_cfg.log_dir.as_deref());
+                handle.set_config(dir, next_cfg.log_max_size_bytes())?;
+            }
+
+            let network_changed =
+                prev_cfg.http != next_cfg.http || prev_cfg.pac.port != next_cfg.pac.port;
+            if next_cfg.enabled && network_changed && !self.is_shutting_down() {
+                self.start_engine_or_rollback(&next_cfg)?;
+                if next_cfg.mode != ProxyMode::Manual && !self.is_shutting_down() {
+                    self.apply_system_proxy_for_mode(next_cfg.mode, &next_cfg);
+                    if self.is_shutting_down() {
+                        let _ = self.sysproxy.clear_if_approved();
+                        self.engine.stop();
+                        return Ok(());
+                    }
+                }
+                if next_cfg.transparent.enabled {
+                    TransparentFollowUp::Sync {
+                        cfg: Box::new(next_cfg),
+                        force_pac: false,
+                        epoch,
+                    }
+                } else {
+                    TransparentFollowUp::None
+                }
+            } else {
+                TransparentFollowUp::None
+            }
         };
-
-        if prev_cfg.launch_at_login != next_cfg.launch_at_login
-            && let Err(err) = self.sysproxy.set_login_item(next_cfg.launch_at_login)
-        {
-            let entry = LoggerEntry::new().with_error(&err);
-            warn!(entry = entry, "failed to update login item");
-        }
-
-        if let Some(handle) = &self.log_handle {
-            let dir = resolve_log_dir(next_cfg.log_dir.as_deref());
-            handle.set_config(dir, next_cfg.log_max_size_bytes())?;
-        }
-
-        let network_changed =
-            prev_cfg.http != next_cfg.http || prev_cfg.pac.port != next_cfg.pac.port;
-        if next_cfg.enabled && network_changed {
-            self.start_engine_or_rollback(&next_cfg)?;
-            if next_cfg.mode != ProxyMode::Manual {
-                self.apply_system_proxy_for_mode(next_cfg.mode, &next_cfg);
-            }
-            if next_cfg.transparent.enabled {
-                self.sync_transparent_best_effort(&next_cfg, false);
-            }
-        }
+        self.run_transparent_follow_up(tp_follow_up);
         Ok(())
     }
 
@@ -479,93 +795,97 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
     }
 
     pub fn set_user_rules(&self, text: &str) -> Result<usize, ControllerError> {
-        let _op = self
-            .op_lock
-            .lock()
-            .map_err(|_| ControllerError::LockPoisoned)?;
-        self.store.write_user_rules(text)?;
-        let (pac_js, rule_count, cfg) = {
-            let mut guard = self
-                .state
+        let (rule_count, tp_follow_up) = {
+            let _op = self
+                .op_lock
                 .lock()
                 .map_err(|_| ControllerError::LockPoisoned)?;
-            let (pac_js, rule_count) = self.compile_pac_for(&guard.config);
-            guard.config.pac.rule_count = rule_count;
-            self.store.save(&guard.config)?;
-            (pac_js, rule_count, guard.config.clone())
+            self.store.write_user_rules(text)?;
+            self.apply_compiled_pac_update_locked(None)?
         };
-        self.engine.update_pac_script(pac_js);
-        if cfg.enabled
-            && cfg.mode == ProxyMode::Pac
-            && self.sysproxy.daemon_status() == DaemonStatus::Enabled
-        {
-            let _ = self
-                .sysproxy
-                .apply_pac(&pac_url_with_timestamp(cfg.pac.port));
-        }
-        if cfg.enabled && cfg.transparent.enabled {
-            self.sync_transparent_best_effort(&cfg, true);
-        }
+        self.run_transparent_follow_up(tp_follow_up);
         Ok(rule_count)
     }
 
     pub fn update_gfwlist(&self) -> Result<(String, usize), ControllerError> {
         let cfg = self.config();
-        let proxy_url = if self.engine.status().running {
-            Some(format!(
-                "http://{}:{}",
-                cfg.effective_http_connect_host(),
-                cfg.http.port
-            ))
-        } else {
-            None
-        };
+        let proxy_url = self.engine.status().running.then(|| cfg.http_proxy_url());
 
         // Keep the potentially slow network fetch outside `op_lock` so toggles/saves aren't blocked.
         let raw_b64 = self
             .engine
             .fetch_gfwlist(&cfg.pac.gfwlist_url, proxy_url.as_deref())?;
 
-        let _op = self
-            .op_lock
-            .lock()
-            .map_err(|_| ControllerError::LockPoisoned)?;
-        self.store.write_gfwlist_b64(&raw_b64)?;
-
         let timestamp = Local::now().format("%Y-%m-%d %H:%M").to_string();
-        let (pac_js, rule_count, updated_cfg) = {
-            let mut guard = self
-                .state
+        let (rule_count, tp_follow_up) = {
+            let _op = self
+                .op_lock
                 .lock()
                 .map_err(|_| ControllerError::LockPoisoned)?;
-            let (pac_js, rule_count) = self.compile_pac_for(&guard.config);
-            guard.config.pac.last_updated = Some(timestamp.clone());
-            guard.config.pac.rule_count = rule_count;
-            self.store.save(&guard.config)?;
-            (pac_js, rule_count, guard.config.clone())
+            self.store.write_gfwlist_b64(&raw_b64)?;
+            self.apply_compiled_pac_update_locked(Some(timestamp.clone()))?
         };
+        self.run_transparent_follow_up(tp_follow_up);
+
+        Ok((timestamp, rule_count))
+    }
+
+    /// Shared post-write PAC pipeline (compile -> atomic save -> live PAC server reload ->
+    /// macOS PAC URL cache-bust -> transparent proxy sync). Caller must hold `op_lock`.
+    fn apply_compiled_pac_update_locked(
+        &self,
+        updated_timestamp: Option<String>,
+    ) -> Result<(usize, TransparentFollowUp), ControllerError> {
+        let cfg_http = self.config().http;
+        let fresh = self.compile_pac_fresh(&cfg_http.listen_addr, cfg_http.port);
+        let pac_js = fresh.pac_script.clone();
+        let rule_count = fresh.rule_count;
+
+        let (updated_cfg, _) = self.save_and_commit(
+            |cfg| {
+                if let Some(ts) = updated_timestamp {
+                    cfg.pac.last_updated = Some(ts);
+                }
+                cfg.pac.rule_count = rule_count;
+                Ok(())
+            },
+            |guard, _| {
+                guard.cached_pac = Some(fresh);
+            },
+        )?;
+        let epoch = self.state.lock().map(|g| g.transparent_epoch).unwrap_or(0);
 
         self.engine.update_pac_script(pac_js);
         if updated_cfg.enabled
             && updated_cfg.mode == ProxyMode::Pac
+            && !self.is_shutting_down()
             && self.sysproxy.daemon_status() == DaemonStatus::Enabled
         {
             let _ = self
                 .sysproxy
                 .apply_pac(&pac_url_with_timestamp(updated_cfg.pac.port));
         }
-        if updated_cfg.enabled && updated_cfg.transparent.enabled {
-            self.sync_transparent_best_effort(&updated_cfg, true);
-        }
 
-        Ok((timestamp, rule_count))
+        let tp =
+            if updated_cfg.enabled && updated_cfg.transparent.enabled && !self.is_shutting_down() {
+                TransparentFollowUp::Sync {
+                    cfg: Box::new(updated_cfg),
+                    force_pac: true,
+                    epoch,
+                }
+            } else {
+                TransparentFollowUp::None
+            };
+        Ok((rule_count, tp))
     }
 
+    /// Refreshes helper approval status (and transparent status only when relevant) WITHOUT
+    /// holding `op_lock`, so opening the menu never stalls a subsequent toggle or server switch.
     pub fn refresh_helper_status(&self) {
-        let Ok(_op) = self.op_lock.lock() else {
+        if self.is_shutting_down() {
             return;
-        };
-        let (enabled, mode, was_pending, cfg) = {
+        }
+        let (enabled, mode, was_pending, query_tp) = {
             let Ok(guard) = self.state.lock() else {
                 return;
             };
@@ -573,9 +893,34 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                 guard.config.enabled,
                 guard.config.mode,
                 guard.helper_needs_approval,
-                guard.config.clone(),
+                should_query_transparent(
+                    guard.config.transparent.enabled,
+                    &guard.transparent_status,
+                ),
             )
         };
+
+        if query_tp && !self.is_shutting_down() {
+            let tp_status = self.transparent.status();
+            if let Ok(mut guard) = self.state.lock() {
+                // If the user disabled the System Extension externally in macOS System Settings
+                // (`NeedsApproval`), clear the persisted enabled flag so tray state stays truthful
+                // and clicking Transparent Proxy re-opens the approval wizard.
+                if tp_status == TransparentStatus::NeedsApproval && guard.config.transparent.enabled
+                {
+                    let mut next = guard.config.clone();
+                    next.transparent.enabled = false;
+                    if self.store.save(&next).is_ok() {
+                        guard.config = next;
+                    }
+                }
+                guard.transparent_status = tp_status;
+            }
+        }
+
+        if self.is_shutting_down() {
+            return;
+        }
 
         if !enabled || mode == ProxyMode::Manual {
             if let Ok(mut guard) = self.state.lock() {
@@ -587,9 +932,34 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         let status = self.sysproxy.daemon_status();
         if status == DaemonStatus::Enabled {
             if was_pending {
-                let res = self.apply_to_enabled_daemon(mode, &cfg);
+                // Only take `op_lock` when transitioning from pending-approval -> enabled
+                // so we serialize applying system proxy with concurrent user toggles & shutdown.
+                let Ok(_op) = self.op_lock.lock() else {
+                    return;
+                };
+                if self.is_shutting_down() {
+                    return;
+                }
+                let current_cfg = {
+                    let Ok(guard) = self.state.lock() else {
+                        return;
+                    };
+                    if !guard.config.enabled
+                        || guard.config.mode == ProxyMode::Manual
+                        || !guard.helper_needs_approval
+                    {
+                        return;
+                    }
+                    guard.config.clone()
+                };
+                let res = self.apply_to_enabled_daemon(current_cfg.mode, &current_cfg);
+                if self.is_shutting_down() {
+                    let _ = self.sysproxy.clear_if_approved();
+                    return;
+                }
                 if let Ok(mut guard) = self.state.lock() {
                     guard.helper_needs_approval = res.is_err();
+                    guard.sysproxy_applied = res.is_ok();
                 }
             } else if let Ok(mut guard) = self.state.lock() {
                 guard.helper_needs_approval = false;
@@ -604,7 +974,11 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
     }
 
     pub fn transparent_status(&self) -> TransparentStatus {
-        self.transparent.status()
+        let status = self.transparent.status();
+        if let Ok(mut guard) = self.state.lock() {
+            guard.transparent_status = status.clone();
+        }
+        status
     }
 
     pub fn open_network_extension_settings(&self) {
@@ -624,21 +998,28 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         &self,
         enabled: bool,
     ) -> Result<TransparentStatus, ControllerError> {
-        let _op = self
-            .op_lock
-            .lock()
-            .map_err(|_| ControllerError::LockPoisoned)?;
+        if self.is_shutting_down() {
+            return Ok(TransparentStatus::Stopped);
+        }
 
         if !enabled {
-            {
-                let mut guard = self
-                    .state
-                    .lock()
-                    .map_err(|_| ControllerError::LockPoisoned)?;
-                guard.config.transparent.enabled = false;
-                guard.pac_synced_revision = None;
-                self.store.save(&guard.config)?;
-            }
+            // Persist & bump epoch BEFORE waiting for `transparent_lock`, so any in-flight
+            // slow `transparent.start()` sees staleness immediately and runs compensating stop.
+            self.save_and_commit(
+                |cfg| {
+                    cfg.transparent.enabled = false;
+                    Ok(())
+                },
+                |guard, _| {
+                    guard.pac_synced_revision = None;
+                    guard.transparent_status = TransparentStatus::Stopped;
+                    guard.transparent_epoch = guard.transparent_epoch.wrapping_add(1);
+                },
+            )?;
+            let _tp = self
+                .transparent_lock
+                .lock()
+                .map_err(|_| ControllerError::LockPoisoned)?;
             if let Err(err) = self.transparent.stop() {
                 let entry = LoggerEntry::new().with_error(&err);
                 warn!(entry = entry, "stop transparent proxy failed");
@@ -647,35 +1028,119 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             return Ok(TransparentStatus::Stopped);
         }
 
-        let cfg = self.config();
+        let _tp = self
+            .transparent_lock
+            .lock()
+            .map_err(|_| ControllerError::LockPoisoned)?;
+        if self.is_shutting_down() {
+            return Ok(TransparentStatus::Stopped);
+        }
+
+        let (cfg, start_epoch) = {
+            let guard = self
+                .state
+                .lock()
+                .map_err(|_| ControllerError::LockPoisoned)?;
+            (guard.config.clone(), guard.transparent_epoch)
+        };
+
         if !cfg.enabled {
             // Proxy master switch is off: verify/install extension now without starting tunnel,
             // and arm transparent proxy to auto-start as soon as the user enables ProxyTap.
-            let status = self.transparent.install_extension()?;
-            {
-                let mut guard = self
+            let status = match self.transparent.install_extension() {
+                Ok(status) => status,
+                Err(err) => {
+                    let latest = self.transparent.status();
+                    if let Ok(mut guard) = self.state.lock() {
+                        guard.transparent_status = latest;
+                    }
+                    return Err(ControllerError::Transparent(err));
+                }
+            };
+            let stale = self.is_shutting_down()
+                || self
                     .state
                     .lock()
-                    .map_err(|_| ControllerError::LockPoisoned)?;
-                guard.config.transparent.enabled = true;
-                self.store.save(&guard.config)?;
+                    .map(|g| g.transparent_epoch != start_epoch)
+                    .unwrap_or(true);
+            if stale {
+                return Ok(TransparentStatus::Stopped);
             }
-            info!("transparent proxy armed (waiting for proxy master switch)");
+            if is_transparent_approved_or_ready(&status) {
+                let status_for_commit = status.clone();
+                self.save_and_commit(
+                    |cfg| {
+                        cfg.transparent.enabled = true;
+                        Ok(())
+                    },
+                    |guard, _| {
+                        guard.transparent_status = status_for_commit;
+                    },
+                )?;
+                info!("transparent proxy armed (waiting for proxy master switch)");
+            } else if let Ok(mut guard) = self.state.lock() {
+                guard.transparent_status = status.clone();
+            }
             return Ok(status);
         }
 
         let (snapshot, pac_rev) = self.build_transparent_snapshot(&cfg, true);
-        let status = self.transparent.start(&snapshot)?;
-        {
-            let mut guard = self
+        let status = match self.transparent.start(&snapshot) {
+            Ok(status) => status,
+            Err(err) => {
+                let latest = self.transparent.status();
+                if let Ok(mut guard) = self.state.lock() {
+                    guard.transparent_status = latest;
+                }
+                return Err(ControllerError::Transparent(err));
+            }
+        };
+
+        // Re-check whether the master switch was turned off, transparent proxy was cancelled,
+        // or the app began shutting down while slow `transparent.start()` was in flight.
+        let stale = self.is_shutting_down()
+            || self
                 .state
                 .lock()
-                .map_err(|_| ControllerError::LockPoisoned)?;
-            guard.config.transparent.enabled = true;
-            guard.pac_synced_revision = Some(pac_rev);
-            self.store.save(&guard.config)?;
+                .map(|g| g.transparent_epoch != start_epoch || !g.config.enabled)
+                .unwrap_or(true);
+        if stale {
+            if matches!(
+                status,
+                TransparentStatus::Running | TransparentStatus::Starting
+            ) {
+                let _ = self.transparent.stop();
+            }
+            if let Ok(mut guard) = self.state.lock() {
+                guard.transparent_status = TransparentStatus::Stopped;
+            }
+            info!("discarded stale transparent proxy start after concurrent disable/shutdown");
+            return Ok(TransparentStatus::Stopped);
         }
-        info!("transparent proxy enabled");
+
+        if is_transparent_approved_or_ready(&status) {
+            let status_for_commit = status.clone();
+            if let Err(err) = self.save_and_commit(
+                |cfg| {
+                    cfg.transparent.enabled = true;
+                    Ok(())
+                },
+                |guard, _| {
+                    guard.pac_synced_revision = Some(pac_rev);
+                    guard.transparent_status = status_for_commit;
+                },
+            ) {
+                // Config save failed after starting tunnel: stop tunnel so runtime matches disk.
+                let _ = self.transparent.stop();
+                if let Ok(mut guard) = self.state.lock() {
+                    guard.transparent_status = TransparentStatus::Stopped;
+                }
+                return Err(err);
+            }
+            info!("transparent proxy enabled");
+        } else if let Ok(mut guard) = self.state.lock() {
+            guard.transparent_status = status.clone();
+        }
         Ok(status)
     }
 
@@ -684,12 +1149,63 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             .op_lock
             .lock()
             .map_err(|_| ControllerError::LockPoisoned)?;
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| ControllerError::LockPoisoned)?;
-        guard.config.transparent.mitm_enabled = enabled;
-        self.store.save(&guard.config)?;
+        self.save_and_commit(
+            |cfg| {
+                cfg.transparent.mitm_enabled = enabled;
+                Ok(())
+            },
+            |_, _| {},
+        )?;
+        Ok(())
+    }
+
+    pub fn save_transparent_config(
+        &self,
+        default_proxy_id: Option<String>,
+        proxies: Vec<TransparentProxyServer>,
+        mut rules: Vec<TransparentRule>,
+    ) -> Result<(), ControllerError> {
+        if self.is_shutting_down() {
+            return Ok(());
+        }
+        let tp_follow_up = {
+            let _op = self
+                .op_lock
+                .lock()
+                .map_err(|_| ControllerError::LockPoisoned)?;
+            if self.is_shutting_down() {
+                return Ok(());
+            }
+
+            let valid_proxy =
+                |id: &str| !id.is_empty() && id != "local" && proxies.iter().any(|p| p.id == id);
+            let sanitized_default = default_proxy_id.filter(|id| valid_proxy(id));
+            for rule in &mut rules {
+                rule.proxy_id = rule.proxy_id.take().filter(|id| valid_proxy(id));
+            }
+
+            let (next_cfg, _) = self.save_and_commit(
+                |cfg| {
+                    cfg.transparent.default_proxy_id = sanitized_default;
+                    cfg.transparent.proxies = proxies;
+                    cfg.transparent.rules = rules;
+                    Ok(())
+                },
+                |_, _| {},
+            )?;
+            let epoch = self.state.lock().map(|g| g.transparent_epoch).unwrap_or(0);
+
+            if next_cfg.enabled && next_cfg.transparent.enabled && !self.is_shutting_down() {
+                TransparentFollowUp::Sync {
+                    cfg: Box::new(next_cfg),
+                    force_pac: false,
+                    epoch,
+                }
+            } else {
+                TransparentFollowUp::None
+            }
+        };
+        self.run_transparent_follow_up(tp_follow_up);
         Ok(())
     }
 
@@ -726,25 +1242,53 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
     }
 
     pub fn shutdown(&self) {
-        let should_clear_sysproxy = self
+        // Flip shutdown gate & invalidate any in-flight transparent-proxy operations FIRST.
+        self.shutting_down.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.state.lock() {
+            guard.transparent_epoch = guard.transparent_epoch.wrapping_add(1);
+        }
+
+        // Wait for any in-flight `op_lock` holder (which checks `shutting_down` and exits
+        // promptly) so no background toggle/apply can re-apply system proxy after we clear it.
+        let _op = self.op_lock.lock();
+
+        let engine_running = self.engine.status().running;
+        let (should_clear_sysproxy, should_stop_tp) = self
             .state
             .lock()
             .map(|guard| {
-                guard.sysproxy_applied
+                let clear_sys = guard.sysproxy_applied
                     || (guard.config.enabled && guard.config.mode != ProxyMode::Manual)
+                    || (engine_running && guard.config.mode != ProxyMode::Manual);
+                let stop_tp = should_stop_transparent(
+                    guard.config.transparent.enabled,
+                    &guard.transparent_status,
+                );
+                (clear_sys, stop_tp)
             })
-            .unwrap_or(true);
+            .unwrap_or((true, false));
 
-        if let Err(err) = self.transparent.stop() {
-            let entry = LoggerEntry::new().with_error(&err);
-            warn!(entry = entry, "stop transparent proxy on shutdown failed");
-        }
-        if should_clear_sysproxy {
-            let _ = self.sysproxy.clear_if_approved();
-        }
+        // Run system-proxy cleanup and transparent-proxy stop concurrently so a slow NE IPC
+        // call can never delay restoring macOS system proxy before the quit deadline.
+        std::thread::scope(|s| {
+            if should_stop_tp {
+                s.spawn(|| {
+                    if let Err(err) = self.transparent.stop() {
+                        let entry = LoggerEntry::new().with_error(&err);
+                        warn!(entry = entry, "stop transparent proxy on shutdown failed");
+                    }
+                });
+            }
+            if should_clear_sysproxy {
+                s.spawn(|| {
+                    let _ = self.sysproxy.clear_if_approved();
+                });
+            }
+        });
         if let Ok(mut guard) = self.state.lock() {
             guard.sysproxy_applied = false;
             guard.pac_synced_revision = None;
+            guard.transparent_status = TransparentStatus::Stopped;
         }
         self.engine.shutdown();
     }
@@ -752,50 +1296,110 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
     fn start_engine_or_rollback(&self, cfg: &Config) -> Result<(), ControllerError> {
         let spec = self.build_start_spec(cfg)?;
         if let Err(err) = self.engine.start(&spec) {
-            {
-                let mut guard = self
-                    .state
-                    .lock()
-                    .map_err(|_| ControllerError::LockPoisoned)?;
-                guard.config.enabled = false;
-                guard.helper_needs_approval = false;
-                guard.sysproxy_applied = false;
-                guard.pac_synced_revision = None;
-                let _ = self.store.save(&guard.config);
-            }
-            let _ = self.transparent.stop();
-            let _ = self.sysproxy.clear_if_approved();
-            let entry = LoggerEntry::new().with_error(&err);
-            error!(
-                entry = entry,
-                "engine start failed; rolled back to off and cleared system proxy"
-            );
-            return Err(ControllerError::Core(err));
+            return Err(self.rollback_after_engine_failure(err)?);
         }
         Ok(())
     }
 
+    fn switch_endpoint_or_rollback(&self, cfg: &Config) -> Result<(), ControllerError> {
+        if !self.engine.status().running {
+            return self.start_engine_or_rollback(cfg);
+        }
+        let server = cfg.selected().ok_or(ControllerError::NoServerSelected)?;
+        match self.engine.switch_endpoint(
+            &cfg.http.listen_addr,
+            cfg.http.port,
+            &server.to_endpoint(),
+        ) {
+            Ok(_) => Ok(()),
+            Err(CoreError::NotRunning) => self.start_engine_or_rollback(cfg),
+            Err(err) => Err(self.rollback_after_engine_failure(err)?),
+        }
+    }
+
+    fn rollback_after_engine_failure(
+        &self,
+        err: CoreError,
+    ) -> Result<ControllerError, ControllerError> {
+        let stop_tp = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| ControllerError::LockPoisoned)?;
+            let stop_tp = should_stop_transparent(
+                guard.config.transparent.enabled,
+                &guard.transparent_status,
+            );
+            guard.config.enabled = false;
+            guard.helper_needs_approval = false;
+            guard.sysproxy_applied = false;
+            guard.pac_synced_revision = None;
+            guard.transparent_status = TransparentStatus::Stopped;
+            guard.transparent_epoch = guard.transparent_epoch.wrapping_add(1);
+            let _ = self.store.save(&guard.config);
+            stop_tp
+        };
+        if stop_tp {
+            let _ = self.transparent.stop();
+        }
+        let _ = self.sysproxy.clear_if_approved();
+        let entry = LoggerEntry::new().with_error(&err);
+        error!(
+            entry = entry,
+            "engine start failed; rolled back to off and cleared system proxy"
+        );
+        Ok(ControllerError::Core(err))
+    }
+
     fn build_start_spec(&self, cfg: &Config) -> Result<EngineStartSpec, ControllerError> {
         let server = cfg.selected().ok_or(ControllerError::NoServerSelected)?;
-        let (pac_script, _) = self.compile_pac_for(cfg);
+        let cached = self.get_or_compile_pac(cfg);
         Ok(EngineStartSpec {
             http_listen_addr: cfg.http.listen_addr.clone(),
             http_port: cfg.http.port,
             pac_port: cfg.pac.port,
             endpoint: server.to_endpoint(),
-            pac_script,
+            pac_script: cached.pac_script,
         })
     }
 
-    fn compile_pac_for(&self, cfg: &Config) -> (String, usize) {
+    fn get_or_compile_pac(&self, cfg: &Config) -> CachedPac {
+        if let Ok(guard) = self.state.lock()
+            && let Some(cached) = &guard.cached_pac
+            && cached.listen_addr == cfg.http.listen_addr
+            && cached.http_port == cfg.http.port
+        {
+            return cached.clone();
+        }
+        let compiled = self.compile_pac_fresh(&cfg.http.listen_addr, cfg.http.port);
+        if let Ok(mut guard) = self.state.lock() {
+            guard.cached_pac = Some(compiled.clone());
+        }
+        compiled
+    }
+
+    fn compile_pac_fresh(&self, listen_addr: &str, http_port: u16) -> CachedPac {
         let gfwlist_text = decode_gfwlist(&self.store.read_gfwlist_b64()).unwrap_or_default();
         let user_rules = self.store.read_user_rules();
         let compiled = compile_rules(&gfwlist_text, &user_rules);
-        let pac_js = generate_pac(&compiled, &cfg.http.listen_addr, cfg.http.port);
-        (pac_js, compiled.rule_count())
+        let pac_script = generate_pac(&compiled, listen_addr, http_port);
+        let rule_count = compiled.rule_count();
+        let pac_rev = hash_compiled_pac(&compiled);
+        CachedPac {
+            listen_addr: listen_addr.to_string(),
+            http_port,
+            pac_script,
+            proxy_domains: compiled.proxy_domains.into_iter().collect(),
+            direct_domains: compiled.direct_domains.into_iter().collect(),
+            rule_count,
+            pac_rev,
+        }
     }
 
     fn apply_system_proxy_for_mode(&self, mode: ProxyMode, cfg: &Config) {
+        if self.is_shutting_down() {
+            return;
+        }
         if mode == ProxyMode::Manual {
             if let Ok(mut guard) = self.state.lock() {
                 guard.helper_needs_approval = false;
@@ -805,6 +1409,9 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
 
         let mut status = self.sysproxy.daemon_status();
         if status != DaemonStatus::Enabled {
+            if self.is_shutting_down() {
+                return;
+            }
             match self.sysproxy.register_daemon() {
                 Ok(next_status) => status = next_status,
                 Err(err) => {
@@ -821,8 +1428,10 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             }
         }
 
-        if status != DaemonStatus::Enabled {
-            if let Ok(mut guard) = self.state.lock() {
+        if status != DaemonStatus::Enabled || self.is_shutting_down() {
+            if status != DaemonStatus::Enabled
+                && let Ok(mut guard) = self.state.lock()
+            {
                 guard.helper_needs_approval = true;
             }
             return;
@@ -852,15 +1461,79 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         res
     }
 
-    fn start_transparent_best_effort(&self, cfg: &Config) {
+    fn run_transparent_follow_up(&self, action: TransparentFollowUp) {
+        match action {
+            TransparentFollowUp::None => {}
+            TransparentFollowUp::Stop => {
+                if let Ok(_tp) = self.transparent_lock.lock()
+                    && let Err(err) = self.transparent.stop()
+                {
+                    let entry = LoggerEntry::new().with_error(&err);
+                    warn!(entry = entry, "stop transparent proxy on disable failed");
+                }
+            }
+            TransparentFollowUp::Start { cfg, epoch } => {
+                if let Ok(_tp) = self.transparent_lock.lock() {
+                    self.start_transparent_best_effort(&cfg, epoch);
+                }
+            }
+            TransparentFollowUp::Sync {
+                cfg,
+                force_pac,
+                epoch,
+            } => {
+                if let Ok(_tp) = self.transparent_lock.lock() {
+                    self.sync_transparent_best_effort(&cfg, force_pac, epoch);
+                }
+            }
+        }
+    }
+
+    fn is_transparent_op_stale(&self, expected_epoch: u64) -> bool {
+        if self.is_shutting_down() {
+            return true;
+        }
+        self.state
+            .lock()
+            .map(|g| {
+                g.transparent_epoch != expected_epoch
+                    || !g.config.enabled
+                    || !g.config.transparent.enabled
+            })
+            .unwrap_or(true)
+    }
+
+    fn start_transparent_best_effort(&self, cfg: &Config, expected_epoch: u64) {
+        if self.is_transparent_op_stale(expected_epoch) {
+            return;
+        }
         let (snapshot, pac_rev) = self.build_transparent_snapshot(cfg, true);
         match self.transparent.start(&snapshot) {
-            Ok(_) => {
+            Ok(status) => {
+                if self.is_transparent_op_stale(expected_epoch) {
+                    if matches!(
+                        status,
+                        TransparentStatus::Running | TransparentStatus::Starting
+                    ) {
+                        let _ = self.transparent.stop();
+                    }
+                    if let Ok(mut guard) = self.state.lock() {
+                        guard.transparent_status = TransparentStatus::Stopped;
+                    }
+                    return;
+                }
                 if let Ok(mut guard) = self.state.lock() {
-                    guard.pac_synced_revision = Some(pac_rev);
+                    if is_transparent_approved_or_ready(&status) {
+                        guard.pac_synced_revision = Some(pac_rev);
+                    }
+                    guard.transparent_status = status;
                 }
             }
             Err(err) => {
+                let latest = self.transparent.status();
+                if let Ok(mut guard) = self.state.lock() {
+                    guard.transparent_status = latest;
+                }
                 let entry = LoggerEntry::new().with_error(&err);
                 warn!(
                     entry = entry,
@@ -870,12 +1543,16 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         }
     }
 
-    fn sync_transparent_best_effort(&self, cfg: &Config, force_pac: bool) {
+    fn sync_transparent_best_effort(&self, cfg: &Config, force_pac: bool, expected_epoch: u64) {
+        if self.is_transparent_op_stale(expected_epoch) {
+            return;
+        }
         let (snapshot, pac_rev) = self.build_transparent_snapshot(cfg, force_pac);
         if let Err(err) = self.transparent.sync_config(&snapshot) {
             let entry = LoggerEntry::new().with_error(&err);
             warn!(entry = entry, "failed to sync transparent proxy config");
         } else if snapshot.pac_proxy_domains.is_some()
+            && !self.is_transparent_op_stale(expected_epoch)
             && let Ok(mut guard) = self.state.lock()
         {
             guard.pac_synced_revision = Some(pac_rev);
@@ -887,10 +1564,8 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         cfg: &Config,
         force_pac: bool,
     ) -> (TransparentRuntimeSnapshot, u64) {
-        let gfwlist_text = decode_gfwlist(&self.store.read_gfwlist_b64()).unwrap_or_default();
-        let user_rules = self.store.read_user_rules();
-        let compiled = compile_rules(&gfwlist_text, &user_rules);
-        let pac_rev = hash_compiled_pac(&compiled);
+        let cached = self.get_or_compile_pac(cfg);
+        let pac_rev = cached.pac_rev;
 
         let last_rev = self
             .state
@@ -916,8 +1591,8 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             ss_server_host,
             ss_server_port,
             rules: cfg.transparent.rules.clone(),
-            pac_proxy_domains: include_pac.then(|| compiled.proxy_domains.into_iter().collect()),
-            pac_direct_domains: include_pac.then(|| compiled.direct_domains.into_iter().collect()),
+            pac_proxy_domains: include_pac.then_some(cached.proxy_domains),
+            pac_direct_domains: include_pac.then_some(cached.direct_domains),
         };
 
         (snapshot, pac_rev)

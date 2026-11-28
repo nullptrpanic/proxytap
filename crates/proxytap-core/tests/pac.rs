@@ -177,6 +177,41 @@ async fn pac_server_serves_content_type_and_hot_swaps_script() {
 }
 
 #[tokio::test]
+async fn pac_server_closes_connection_immediately_even_when_client_requests_keep_alive() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio::time::{Duration, timeout};
+
+    let server = PacServer::start(0, "pac-close-test".to_string())
+        .await
+        .expect("start pac server");
+    let addr = server.local_addr();
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(b"GET /proxy.pac HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n")
+        .await
+        .unwrap();
+
+    // Server must close the socket right after sending the PAC script instead of holding FDs open.
+    let mut response = Vec::new();
+    timeout(Duration::from_secs(2), stream.read_to_end(&mut response))
+        .await
+        .expect("PAC server must close socket promptly")
+        .expect("read response to EOF");
+
+    let text = String::from_utf8_lossy(&response);
+    assert!(text.contains("200 OK"), "unexpected response: {text}");
+    assert!(
+        text.to_ascii_lowercase().contains("connection: close"),
+        "missing Connection: close header: {text}"
+    );
+    assert!(text.ends_with("pac-close-test"));
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn fetch_gfwlist_downloads_and_rejects_invalid_base64() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
@@ -217,4 +252,60 @@ async fn fetch_gfwlist_downloads_and_rejects_invalid_base64() {
     assert!(err.is_err());
 
     task.abort();
+}
+
+#[test]
+fn generated_pac_js_matches_shared_cross_language_fixture() {
+    #[derive(serde::Deserialize)]
+    struct Case {
+        host: String,
+        expect_proxy: bool,
+    }
+    #[derive(serde::Deserialize)]
+    struct Fixture {
+        proxy_domains: Vec<String>,
+        direct_domains: Vec<String>,
+        cases: Vec<Case>,
+    }
+
+    let raw = include_str!("../../../tests/fixtures/pac_routing_cases.json");
+    let fixture: Fixture = serde_json::from_str(raw).expect("valid fixture json");
+    let compiled = proxytap_core::pac::CompiledRules {
+        proxy_domains: fixture.proxy_domains.into_iter().collect(),
+        direct_domains: fixture.direct_domains.into_iter().collect(),
+        skipped_count: 0,
+    };
+    let pac = generate_pac(&compiled, "127.0.0.1", 1087);
+    let hosts_json = serde_json::to_string(
+        &fixture
+            .cases
+            .iter()
+            .map(|c| c.host.as_str())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let script = format!(
+        "{pac}\n\
+         const hosts = {hosts_json};\n\
+         JSON.stringify(hosts.map(h => FindProxyForURL('https://' + h + '/', h) !== 'DIRECT'));\n"
+    );
+
+    let output = Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", &script])
+        .output()
+        .expect("osascript must run on macOS");
+    assert!(
+        output.status.success(),
+        "osascript failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let results: Vec<bool> =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).unwrap();
+    for (case, actual) in fixture.cases.iter().zip(results) {
+        assert_eq!(
+            actual, case.expect_proxy,
+            "JS PAC mismatch for host {}",
+            case.host
+        );
+    }
 }

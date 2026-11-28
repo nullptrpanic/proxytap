@@ -32,7 +32,15 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
 
             if let json = initialJson, let snapshot = self.decodeSnapshot(from: json) {
                 self.ruleEngine.update(snapshot: snapshot)
-                self.armHostPidWatchdog(pid_t(snapshot.hostPid))
+                if !self.armHostPidWatchdog(pid_t(snapshot.hostPid)) {
+                    let err = NSError(
+                        domain: "com.nullptrpanic.proxytap.extension",
+                        code: -1,
+                        userInfo: [NSLocalizedDescriptionKey: "Host ProxyTap process is no longer running"]
+                    )
+                    completionHandler(err)
+                    return
+                }
             }
 
             let snap = self.ruleEngine.currentSnapshot()
@@ -84,17 +92,34 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
             }
 
             self.ruleEngine.update(snapshot: snapshot)
-            self.armHostPidWatchdog(pid_t(snapshot.hostPid))
+            if !self.armHostPidWatchdog(pid_t(snapshot.hostPid)) {
+                completionHandler?(Data("{\"ok\":false,\"error\":\"host_exited\"}".utf8))
+                return
+            }
 
             let newFingerprint = NetworkSettingsBuilder.exclusionFingerprint(for: snapshot)
             if newFingerprint != self.lastExclusionFingerprint {
-                self.lastExclusionFingerprint = newFingerprint
                 let settings = NetworkSettingsBuilder.buildSettings(for: snapshot)
-                self.setTunnelNetworkSettings(settings) { err in
-                    if let err = err {
-                        Self.logger.warning("dynamic setTunnelNetworkSettings failed: \(err.localizedDescription, privacy: .public)")
+                self.setTunnelNetworkSettings(settings) { [weak self] err in
+                    guard let self = self else {
+                        completionHandler?(Data("{\"ok\":false,\"error\":\"provider_deallocated\"}".utf8))
+                        return
                     }
-                    completionHandler?(Data("{\"ok\":true}".utf8))
+                    self.controlQueue.async { [weak self] in
+                        if let err = err {
+                            Self.logger.warning("dynamic setTunnelNetworkSettings failed: \(err.localizedDescription, privacy: .public)")
+                            let payload: [String: Any] = [
+                                "ok": false,
+                                "error": err.localizedDescription
+                            ]
+                            let data = (try? JSONSerialization.data(withJSONObject: payload))
+                                ?? Data("{\"ok\":false,\"error\":\"set_tunnel_settings_failed\"}".utf8)
+                            completionHandler?(data)
+                            return
+                        }
+                        self?.lastExclusionFingerprint = newFingerprint
+                        completionHandler?(Data("{\"ok\":true}".utf8))
+                    }
                 }
             } else {
                 completionHandler?(Data("{\"ok\":true}".utf8))
@@ -178,7 +203,11 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
                 case .ipv4(let v4):
                     hostStr = v4.debugDescription
                 case .ipv6(let v6):
-                    hostStr = IPAddressUtil.normalize(v6.debugDescription)
+                    if let mappedV4 = v6.asIPv4 {
+                        hostStr = mappedV4.debugDescription
+                    } else {
+                        hostStr = IPAddressUtil.normalize(v6.debugDescription)
+                    }
                 case .name(let name, _):
                     hostStr = name
                 @unknown default:
@@ -209,10 +238,12 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
 
     /// Watches the host `ProxyTap.app` PID so if it crashes or is killed (`SIGKILL`) without
     /// calling `stopVPNTunnel()`, this transparent proxy self-cancels cleanly and never orphans.
-    private func armHostPidWatchdog(_ pid: pid_t) {
-        guard pid > 1 else { return }
+    /// Returns `false` if the host PID has already exited.
+    @discardableResult
+    private func armHostPidWatchdog(_ pid: pid_t) -> Bool {
+        guard pid > 1 else { return true }
         if watchedHostPid == pid && hostPidWatchdog != nil {
-            return
+            return true
         }
         cancelHostPidWatchdog()
 
@@ -220,7 +251,7 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
         if kill(pid, 0) != 0 && errno == ESRCH {
             Self.logger.warning("host pid \(pid) already exited; canceling transparent proxy")
             cancelProxyWithError(nil)
-            return
+            return false
         }
 
         let source = DispatchSource.makeProcessSource(
@@ -238,6 +269,7 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
         watchedHostPid = pid
         hostPidWatchdog = source
         source.resume()
+        return true
     }
 
     private func cancelHostPidWatchdog() {

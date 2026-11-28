@@ -7,7 +7,7 @@ enum SniffResult: Equatable {
 }
 
 enum ProtocolSniffer {
-    static let maxPeekBytes = 4096
+    static let maxPeekBytes = 8192
 
     private static let httpMethods: [String] = [
         "GET ", "POST ", "HEAD ", "PUT ", "DELETE ", "OPTIONS ", "PATCH ", "TRACE ", "CONNECT "

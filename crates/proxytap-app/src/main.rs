@@ -17,23 +17,27 @@ use proxytap_core::LocalProxyEngine;
 use proxytap_logger::{
     LoggerEntry, error, info, init_single_file, resolve_level_from_env, resolve_log_dir, warn,
 };
-use proxytap_transparent::RealTransparentProxyBackend;
-use proxytap_tray::config::ProxyMode;
+use proxytap_transparent::{RealTransparentProxyBackend, TransparentStatus};
+use proxytap_tray::config::{AppLanguage, ProxyMode};
 use proxytap_tray::{
-    ConfigStore, RealSysProxyBackend, TrayAppController, TrayController, TrayEvent,
+    ConfigStore, ControllerError, RealSysProxyBackend, TrayAppController, TrayController, TrayEvent,
 };
 
-use crate::platform::{read_clipboard, show_hud_toast, write_clipboard};
+use crate::platform::{raise_nofile_limit, read_clipboard, show_hud_toast, write_clipboard};
+use crate::ui::alert_view::AlertKind;
+use crate::ui::i18n::{format_controller_error, format_transparent_detail, tr};
 use crate::ui::pac_rules_view::PacTab;
 use crate::ui::prefs_view::PrefsTab;
 use crate::ui::theme::sync_macos_theme;
-use crate::ui::window_shell::{WindowShell, WindowTarget};
+use crate::ui::window_shell::{OpenLogsCallback, WindowShell, WindowTarget};
 use crate::ui::{Banner, SharedController, WindowId};
 
 // Store WeakEntity so closing a window drops WindowShell and all child views/timers immediately.
 type WindowMap = Rc<RefCell<HashMap<WindowId, (AnyWindowHandle, WeakEntity<WindowShell>)>>>;
 
 fn main() {
+    let nofile_update = raise_nofile_limit();
+
     let store = ConfigStore::new(ConfigStore::default_app_support_dir());
     let initial_cfg = store.load().unwrap_or_default();
     let level = resolve_level_from_env();
@@ -56,6 +60,13 @@ fn main() {
             }
         }
     };
+
+    if let Some((before, after)) = nofile_update {
+        let entry = LoggerEntry::new()
+            .with_entry("before", before)
+            .with_entry("after", after);
+        info!(entry = entry, "configured process RLIMIT_NOFILE");
+    }
 
     let engine = Arc::new(LocalProxyEngine::new().expect("create proxy engine"));
     let sysproxy = Arc::new(RealSysProxyBackend::new());
@@ -115,8 +126,8 @@ fn main() {
                         ctrl.shutdown();
                         let _ = done_tx.send(());
                     });
-                    if done_rx.recv_timeout(Duration::from_secs(2)).is_err() {
-                        warn!("shutdown exceeded 2s deadline; proceeding with app exit");
+                    if done_rx.recv_timeout(Duration::from_secs(3)).is_err() {
+                        warn!("shutdown exceeded 3s deadline; proceeding with app exit");
                     }
                 }
             })
@@ -170,37 +181,78 @@ fn handle_tray_event(
             .detach();
         }
         TrayEvent::OpenApprovalSettings => {
-            controller.open_approval_settings();
+            open_or_focus_window(
+                WindowTarget::Alert(AlertKind::DaemonNeedsApproval),
+                None,
+                controller,
+                tray,
+                windows,
+                cx,
+            );
         }
         TrayEvent::ToggleEnabled => {
             let bg_ctrl = Arc::clone(controller);
             let bg_ctrl_task = Arc::clone(controller);
             let bg_tray = Rc::clone(tray);
             let bg_windows = Rc::clone(windows);
+            let (ready_tx, ready_rx) = async_channel::bounded::<()>(1);
+
+            // Stage 1: update tray icon & show HUD toast the instant local engine flips (~5ms).
+            let fast_ctrl = Arc::clone(controller);
+            let fast_tray = Rc::clone(tray);
+            cx.spawn(async move |cx| {
+                if ready_rx.recv().await.is_ok() {
+                    cx.update(|cx| {
+                        let snapshot = fast_ctrl.tray_snapshot();
+                        fast_tray.borrow_mut().update(&snapshot);
+                        let label = if snapshot.enabled {
+                            tr(snapshot.language, "ProxyTap 已开启", "ProxyTap Turned On")
+                        } else {
+                            tr(snapshot.language, "ProxyTap 已关闭", "ProxyTap Turned Off")
+                        };
+                        show_hud_toast(label, cx);
+                    });
+                }
+            })
+            .detach();
+
+            // Stage 2: complete system proxy XPC + optional transparent proxy in background.
             cx.spawn(async move |cx| {
                 let res = cx
                     .background_executor()
-                    .spawn(async move { bg_ctrl_task.toggle_enabled() })
+                    .spawn(async move {
+                        bg_ctrl_task.toggle_enabled_with_progress(move || {
+                            let _ = ready_tx.try_send(());
+                        })
+                    })
                     .await;
                 cx.update(|cx| {
                     let snapshot = bg_ctrl.tray_snapshot();
                     bg_tray.borrow_mut().update(&snapshot);
-                    match res {
-                        Ok(()) => {
-                            let label = if snapshot.enabled {
-                                "ProxyTap 已开启"
-                            } else {
-                                "ProxyTap 已关闭"
-                            };
-                            show_hud_toast(label, cx);
-                        }
-                        Err(err) => {
+                    if let Err(err) = res {
+                        let detail = format_controller_error(snapshot.language, &err);
+                        if matches!(err, ControllerError::NoServerSelected) {
                             open_or_focus_window(
                                 WindowTarget::Servers,
                                 Some(Banner {
-                                    text: err.to_string(),
+                                    text: detail,
                                     is_error: true,
                                 }),
+                                &bg_ctrl,
+                                &bg_tray,
+                                &bg_windows,
+                                cx,
+                            );
+                        } else {
+                            open_or_focus_window(
+                                WindowTarget::Alert(AlertKind::general_error(
+                                    "无法切换 ProxyTap 代理状态",
+                                    "Unable to Toggle ProxyTap",
+                                    "启动或停止本地代理服务时出现错误，请查看下方详情。",
+                                    "An error occurred while starting or stopping the local proxy.",
+                                    detail,
+                                )),
+                                None,
                                 &bg_ctrl,
                                 &bg_tray,
                                 &bg_windows,
@@ -217,35 +269,60 @@ fn handle_tray_event(
             let bg_ctrl_task = Arc::clone(controller);
             let bg_tray = Rc::clone(tray);
             let bg_windows = Rc::clone(windows);
+            let (ready_tx, ready_rx) = async_channel::bounded::<()>(1);
+
+            let fast_ctrl = Arc::clone(controller);
+            let fast_tray = Rc::clone(tray);
+            cx.spawn(async move |cx| {
+                if ready_rx.recv().await.is_ok() {
+                    cx.update(|cx| {
+                        let snapshot = fast_ctrl.tray_snapshot();
+                        fast_tray.borrow_mut().update(&snapshot);
+                        let lang = snapshot.language;
+                        let msg = match mode {
+                            ProxyMode::Pac => {
+                                tr(lang, "已切换到 PAC 自动模式", "Switched to PAC Auto Mode")
+                            }
+                            ProxyMode::Global => {
+                                tr(lang, "已切换到全局模式", "Switched to Global Mode")
+                            }
+                            ProxyMode::Manual => {
+                                tr(lang, "已切换到手动模式", "Switched to Manual Mode")
+                            }
+                        };
+                        show_hud_toast(msg, cx);
+                    });
+                }
+            })
+            .detach();
+
             cx.spawn(async move |cx| {
                 let res = cx
                     .background_executor()
-                    .spawn(async move { bg_ctrl_task.set_mode(mode) })
+                    .spawn(async move {
+                        bg_ctrl_task.set_mode_with_progress(mode, move || {
+                            let _ = ready_tx.try_send(());
+                        })
+                    })
                     .await;
                 cx.update(|cx| {
-                    bg_tray.borrow_mut().update(&bg_ctrl.tray_snapshot());
-                    match res {
-                        Ok(()) => {
-                            let msg = match mode {
-                                ProxyMode::Pac => "已切换到 PAC 自动模式",
-                                ProxyMode::Global => "已切换到全局模式",
-                                ProxyMode::Manual => "已切换到手动模式",
-                            };
-                            show_hud_toast(msg, cx);
-                        }
-                        Err(err) => {
-                            open_or_focus_window(
-                                WindowTarget::Preferences(PrefsTab::General),
-                                Some(Banner {
-                                    text: err.to_string(),
-                                    is_error: true,
-                                }),
-                                &bg_ctrl,
-                                &bg_tray,
-                                &bg_windows,
-                                cx,
-                            );
-                        }
+                    let snapshot = bg_ctrl.tray_snapshot();
+                    bg_tray.borrow_mut().update(&snapshot);
+                    if let Err(err) = res {
+                        open_or_focus_window(
+                            WindowTarget::Alert(AlertKind::general_error(
+                                "切换代理模式失败",
+                                "Failed to Switch Proxy Mode",
+                                "保存或应用代理模式时发生错误，详情如下。",
+                                "An error occurred while saving or applying the proxy mode.",
+                                format_controller_error(snapshot.language, &err),
+                            )),
+                            None,
+                            &bg_ctrl,
+                            &bg_tray,
+                            &bg_windows,
+                            cx,
+                        );
                     }
                 });
             })
@@ -262,50 +339,95 @@ fn handle_tray_event(
                     .spawn(async move { bg_ctrl_task.select_server(&id) })
                     .await;
                 cx.update(|cx| {
-                    bg_tray.borrow_mut().update(&bg_ctrl.tray_snapshot());
-                    if let Err(err) = res {
-                        open_or_focus_window(
-                            WindowTarget::Servers,
-                            Some(Banner {
-                                text: err.to_string(),
-                                is_error: true,
-                            }),
-                            &bg_ctrl,
-                            &bg_tray,
-                            &bg_windows,
-                            cx,
-                        );
+                    let snapshot = bg_ctrl.tray_snapshot();
+                    bg_tray.borrow_mut().update(&snapshot);
+                    match res {
+                        Ok(()) => {
+                            if let Some(label) = snapshot.selected_server_label.as_deref() {
+                                let msg = match snapshot.language {
+                                    AppLanguage::Zh => format!("已切换服务器：{label}"),
+                                    AppLanguage::En => format!("Switched to {label}"),
+                                };
+                                show_hud_toast(&msg, cx);
+                            }
+                        }
+                        Err(err) => {
+                            open_or_focus_window(
+                                WindowTarget::Alert(AlertKind::general_error(
+                                    "切换服务器失败",
+                                    "Failed to Switch Server",
+                                    "无法热切换 Shadowsocks 节点，详情如下。",
+                                    "Unable to switch Shadowsocks server endpoint.",
+                                    format_controller_error(snapshot.language, &err),
+                                )),
+                                None,
+                                &bg_ctrl,
+                                &bg_tray,
+                                &bg_windows,
+                                cx,
+                            );
+                        }
                     }
                 });
             })
             .detach();
         }
         TrayEvent::ImportFromClipboard => {
-            let banner = match read_clipboard() {
-                Some(raw) => match controller.import_ss_url(&raw) {
-                    Ok(srv) => Banner {
-                        text: format!("已导入服务器：{}", srv.display_label()),
-                        is_error: false,
-                    },
-                    Err(err) => Banner {
-                        text: err.to_string(),
-                        is_error: true,
-                    },
-                },
-                None => Banner {
-                    text: "剪贴板中没有文本内容".to_string(),
-                    is_error: true,
-                },
-            };
-            tray.borrow_mut().update(&controller.tray_snapshot());
-            open_or_focus_window(
-                WindowTarget::Servers,
-                Some(banner),
-                controller,
-                tray,
-                windows,
-                cx,
-            );
+            // Read clipboard on main thread, then parse & persist off-thread so `op_lock`
+            // can never block the AppKit main runloop.
+            let raw_opt = read_clipboard();
+            let bg_ctrl = Arc::clone(controller);
+            let bg_ctrl_task = Arc::clone(controller);
+            let bg_tray = Rc::clone(tray);
+            let bg_windows = Rc::clone(windows);
+            cx.spawn(async move |cx| {
+                let res = match raw_opt {
+                    Some(raw) => Some(
+                        cx.background_executor()
+                            .spawn(async move { bg_ctrl_task.import_ss_url(&raw) })
+                            .await,
+                    ),
+                    None => None,
+                };
+                cx.update(|cx| {
+                    let snapshot = bg_ctrl.tray_snapshot();
+                    let lang = snapshot.language;
+                    bg_tray.borrow_mut().update(&snapshot);
+                    let banner = match res {
+                        Some(Ok(srv)) => Banner {
+                            text: match lang {
+                                AppLanguage::Zh => format!("已导入服务器：{}", srv.display_label()),
+                                AppLanguage::En => {
+                                    format!("Imported server: {}", srv.display_label())
+                                }
+                            },
+                            is_error: false,
+                        },
+                        Some(Err(err)) => Banner {
+                            text: format_controller_error(lang, &err),
+                            is_error: true,
+                        },
+                        None => Banner {
+                            text: tr(
+                                lang,
+                                "剪贴板中没有文本内容",
+                                "Clipboard does not contain text",
+                            )
+                            .to_string(),
+                            is_error: true,
+                        },
+                    };
+                    open_or_focus_window(
+                        WindowTarget::Servers,
+                        Some(banner),
+                        &bg_ctrl,
+                        &bg_tray,
+                        &bg_windows,
+                        cx,
+                    );
+                });
+            })
+            .detach();
         }
         TrayEvent::UpdateGfwlist => {
             let bg_ctrl = Arc::clone(controller);
@@ -318,42 +440,207 @@ fn handle_tray_event(
                     .spawn(async move { bg_ctrl_task.update_gfwlist() })
                     .await;
                 cx.update(|cx| {
-                    let banner = match res {
-                        Ok((ts, count)) => Banner {
-                            text: format!("GFWList 已更新（{ts} · {count} 条规则）"),
-                            is_error: false,
-                        },
-                        Err(err) => Banner {
-                            text: err.to_string(),
-                            is_error: true,
-                        },
-                    };
-                    // Refresh open PAC window in place if still alive.
-                    if let Some((handle, weak_entity)) =
-                        bg_windows.borrow().get(&WindowId::Pac).cloned()
-                        && let Some(entity) = weak_entity.upgrade()
-                    {
-                        let _ = handle.update(cx, |_, window, cx| {
-                            entity.update(cx, |view, cx| {
-                                view.focus_target(WindowTarget::Pac(PacTab::Overview), window, cx);
-                            });
-                        });
+                    let lang = bg_ctrl.config().language;
+                    match res {
+                        Ok((ts, count)) => {
+                            // Refresh open PAC window in place if still alive.
+                            if let Some((handle, weak_entity)) =
+                                bg_windows.borrow().get(&WindowId::Pac).cloned()
+                                && let Some(entity) = weak_entity.upgrade()
+                            {
+                                let _ = handle.update(cx, |_, window, cx| {
+                                    entity.update(cx, |view, cx| {
+                                        view.focus_target(
+                                            WindowTarget::Pac(PacTab::Overview),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                });
+                            }
+                            let msg = match lang {
+                                AppLanguage::Zh => {
+                                    format!("GFWList 已更新（{ts} · {count} 条规则）")
+                                }
+                                AppLanguage::En => {
+                                    format!("GFWList updated ({ts} · {count} rules)")
+                                }
+                            };
+                            show_hud_toast(&msg, cx);
+                        }
+                        Err(err) => {
+                            open_or_focus_window(
+                                WindowTarget::Alert(AlertKind::general_error(
+                                    "更新 GFWList 失败",
+                                    "Failed to Update GFWList",
+                                    "下载或解析 GFWList 规则时发生错误，详情如下。",
+                                    "An error occurred while downloading or parsing GFWList.",
+                                    format_controller_error(lang, &err),
+                                )),
+                                None,
+                                &bg_ctrl,
+                                &bg_tray,
+                                &bg_windows,
+                                cx,
+                            );
+                        }
                     }
-                    open_or_focus_window(
-                        WindowTarget::Preferences(PrefsTab::Pac),
-                        Some(banner),
-                        &bg_ctrl,
-                        &bg_tray,
-                        &bg_windows,
-                        cx,
-                    );
+                });
+            })
+            .detach();
+        }
+        TrayEvent::ToggleTransparentProxy => {
+            let snap = controller.tray_snapshot();
+            let target_enabled = if matches!(
+                snap.transparent_status,
+                TransparentStatus::NeedsApproval
+                    | TransparentStatus::NotInApplications
+                    | TransparentStatus::NotInstalled
+                    | TransparentStatus::Error(_)
+            ) {
+                // Extension is disabled in System Settings or not yet authorized:
+                // clicking should re-enable and open the guidance wizard instead of toggling off.
+                true
+            } else {
+                !snap.transparent_enabled
+            };
+            let bg_ctrl = Arc::clone(controller);
+            let bg_ctrl_task = Arc::clone(controller);
+            let bg_tray = Rc::clone(tray);
+            let bg_windows = Rc::clone(windows);
+            cx.spawn(async move |cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { bg_ctrl_task.set_transparent_enabled(target_enabled) })
+                    .await;
+                cx.update(|cx| {
+                    let snapshot = bg_ctrl.tray_snapshot();
+                    let lang = snapshot.language;
+                    bg_tray.borrow_mut().update(&snapshot);
+                    match res {
+                        Ok(TransparentStatus::NeedsApproval) => {
+                            open_or_focus_window(
+                                WindowTarget::Alert(AlertKind::ExtensionNeedsApproval),
+                                None,
+                                &bg_ctrl,
+                                &bg_tray,
+                                &bg_windows,
+                                cx,
+                            );
+                        }
+                        Ok(TransparentStatus::NotInApplications) => {
+                            open_or_focus_window(
+                                WindowTarget::Alert(AlertKind::NotInApplications),
+                                None,
+                                &bg_ctrl,
+                                &bg_tray,
+                                &bg_windows,
+                                cx,
+                            );
+                        }
+                        Ok(TransparentStatus::Error(err_msg)) => {
+                            open_or_focus_window(
+                                WindowTarget::Alert(AlertKind::transparent_error(
+                                    format_transparent_detail(lang, &err_msg),
+                                )),
+                                None,
+                                &bg_ctrl,
+                                &bg_tray,
+                                &bg_windows,
+                                cx,
+                            );
+                        }
+                        Ok(_) => {
+                            let toast = if !target_enabled {
+                                tr(lang, "透明代理已关闭", "Transparent Proxy Turned Off")
+                            } else if !snapshot.enabled {
+                                tr(
+                                    lang,
+                                    "透明代理已开启（开启代理主开关后自动生效）",
+                                    "Transparent Proxy armed (activates when ProxyTap turns on)",
+                                )
+                            } else {
+                                tr(lang, "透明代理已开启", "Transparent Proxy Turned On")
+                            };
+                            show_hud_toast(toast, cx);
+                        }
+                        Err(err) => {
+                            open_or_focus_window(
+                                WindowTarget::Alert(AlertKind::transparent_error(
+                                    format_controller_error(lang, &err),
+                                )),
+                                None,
+                                &bg_ctrl,
+                                &bg_tray,
+                                &bg_windows,
+                                cx,
+                            );
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
+        TrayEvent::ToggleMitm => {
+            let target_enabled = !controller.config().transparent.mitm_enabled;
+            let bg_ctrl = Arc::clone(controller);
+            let bg_ctrl_task = Arc::clone(controller);
+            let bg_tray = Rc::clone(tray);
+            let bg_windows = Rc::clone(windows);
+            cx.spawn(async move |cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { bg_ctrl_task.set_mitm_enabled(target_enabled) })
+                    .await;
+                cx.update(|cx| {
+                    let snapshot = bg_ctrl.tray_snapshot();
+                    let lang = snapshot.language;
+                    bg_tray.borrow_mut().update(&snapshot);
+                    match res {
+                        Ok(()) => {
+                            let toast = if target_enabled {
+                                tr(
+                                    lang,
+                                    "中间人 (MITM) 预留开关已开启（暂不执行 TLS 劫持）",
+                                    "MITM placeholder enabled (no TLS interception yet)",
+                                )
+                            } else {
+                                tr(
+                                    lang,
+                                    "中间人 (MITM) 预留开关已关闭",
+                                    "MITM placeholder disabled",
+                                )
+                            };
+                            show_hud_toast(toast, cx);
+                        }
+                        Err(err) => {
+                            open_or_focus_window(
+                                WindowTarget::Alert(AlertKind::general_error(
+                                    "保存 MITM 开关失败",
+                                    "Failed to Save MITM Setting",
+                                    "写入配置时发生错误，详情如下。",
+                                    "An error occurred while saving the MITM preference.",
+                                    format_controller_error(lang, &err),
+                                )),
+                                None,
+                                &bg_ctrl,
+                                &bg_tray,
+                                &bg_windows,
+                                cx,
+                            );
+                        }
+                    }
                 });
             })
             .detach();
         }
         TrayEvent::CopyShellCommand => {
+            let lang = controller.config().language;
             write_clipboard(&controller.shell_export_command());
-            show_hud_toast("已复制终端代理命令", cx);
+            show_hud_toast(
+                tr(lang, "已复制终端代理命令", "Copied terminal proxy command"),
+                cx,
+            );
         }
         TrayEvent::OpenTrafficPanel => {
             open_or_focus_window(WindowTarget::Traffic, None, controller, tray, windows, cx);
@@ -417,7 +704,7 @@ fn open_or_focus_window(
         if let Some(entity) = weak_entity.upgrade() {
             let updated = handle.update(cx, |_, window, cx| {
                 entity.update(cx, |view, cx| {
-                    view.focus_target(target, window, cx);
+                    view.focus_target(target.clone(), window, cx);
                     view.set_banner(banner.clone(), cx);
                 });
                 window.activate_window();
@@ -430,28 +717,55 @@ fn open_or_focus_window(
         windows.borrow_mut().remove(&win_id);
     }
 
+    let lang = controller.config().language;
+    let initial_title = match &target {
+        WindowTarget::Alert(kind) => kind.window_title(lang),
+        _ => win_id.title(lang),
+    };
     let bounds = Bounds::centered(None, win_id.default_size(), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {
-            title: Some(win_id.title().into()),
+            title: Some(initial_title.into()),
             ..TitlebarOptions::default()
         }),
+        // Keep hidden until GPUI finishes `a11y_init` so `accesskit_macos` subclasses
+        // `contentView` before `makeKeyAndOrderFront:` triggers Touch Bar KVO observation.
+        show: false,
+        focus: false,
         ..WindowOptions::default()
     };
 
     let sync_ctrl = Arc::clone(controller);
     let sync_tray = Rc::clone(tray);
-    let on_tray_sync: Rc<dyn Fn(&mut App)> = Rc::new(move |_cx| {
+    let sync_windows = Rc::clone(windows);
+    let on_tray_sync: Rc<dyn Fn(&mut App)> = Rc::new(move |cx| {
         sync_tray.borrow_mut().update(&sync_ctrl.tray_snapshot());
+        sync_all_open_windows(&sync_windows, cx);
+    });
+
+    let logs_ctrl = Arc::clone(controller);
+    let logs_tray = Rc::clone(tray);
+    let logs_windows = Rc::clone(windows);
+    let on_open_logs: OpenLogsCallback = Rc::new(move |cx| {
+        open_or_focus_window(
+            WindowTarget::Logs,
+            None,
+            &logs_ctrl,
+            &logs_tray,
+            &logs_windows,
+            cx,
+        );
     });
 
     let ctrl_clone = Arc::clone(controller);
     match gpui_kit::open_window(options, cx, |window, cx| {
-        let entity = cx.new(|cx| WindowShell::new(ctrl_clone, target, on_tray_sync, window, cx));
+        let entity = cx
+            .new(|cx| WindowShell::new(ctrl_clone, target, on_tray_sync, on_open_logs, window, cx));
         if let Some(b) = banner {
             entity.update(cx, |view, cx| view.set_banner(Some(b), cx));
         }
+        window.activate_window();
         entity
     }) {
         Ok((handle, entity)) => {
@@ -463,6 +777,20 @@ fn open_or_focus_window(
         Err(err) => {
             let entry = LoggerEntry::new().with_error(err);
             error!(entry = entry, "failed to open window");
+        }
+    }
+}
+
+fn sync_all_open_windows(windows: &WindowMap, cx: &mut App) {
+    let entries: Vec<(AnyWindowHandle, WeakEntity<WindowShell>)> =
+        windows.borrow().values().cloned().collect();
+    for (handle, weak_entity) in entries {
+        if let Some(entity) = weak_entity.upgrade() {
+            let _ = handle.update(cx, |_, window, cx| {
+                entity.update(cx, |view, cx| {
+                    view.sync_language(window, cx);
+                });
+            });
         }
     }
 }

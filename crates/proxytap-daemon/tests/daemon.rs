@@ -145,3 +145,42 @@ fn daemon_status_query_does_not_panic_in_unsigned_test_process() {
     let client = SysProxyClient::new();
     let _ = client.daemon_status();
 }
+
+#[test]
+fn crash_recovery_ownership_matches_only_proxytap_written_settings() {
+    use proxytap_daemon::mutation::{AppliedProxyOwnership, map_matches_ownership};
+
+    let pac_req = DaemonRequest::Apply {
+        mode: DaemonMode::Pac,
+        pac_url: Some("http://127.0.0.1:1089/proxy.pac?t=99".to_string()),
+        http_host: "127.0.0.1".to_string(),
+        http_port: 1087,
+    };
+    let pac_owner = AppliedProxyOwnership::from_request(&pac_req).unwrap();
+    let mut dict = BTreeMap::new();
+    apply_patch_to_map(&mut dict, &build_patch(&pac_req).unwrap());
+    assert!(map_matches_ownership(&dict, &pac_owner));
+
+    // If user switched to another PAC tool before crash, ownership no longer matches.
+    dict.insert(
+        "ProxyAutoConfigURLString".to_string(),
+        ProxyValue::String("http://127.0.0.1:7890/other.pac".to_string()),
+    );
+    assert!(!map_matches_ownership(&dict, &pac_owner));
+
+    // Global ownership check
+    let global_req = DaemonRequest::Apply {
+        mode: DaemonMode::Global,
+        pac_url: None,
+        http_host: "0.0.0.0".to_string(),
+        http_port: 1087,
+    };
+    let global_owner = AppliedProxyOwnership::from_request(&global_req).unwrap();
+    let mut gdict = BTreeMap::new();
+    apply_patch_to_map(&mut gdict, &build_patch(&global_req).unwrap());
+    assert!(map_matches_ownership(&gdict, &global_owner));
+
+    gdict.insert("HTTPPort".to_string(), ProxyValue::Int(7890));
+    gdict.insert("HTTPSPort".to_string(), ProxyValue::Int(7890));
+    assert!(!map_matches_ownership(&gdict, &global_owner));
+}

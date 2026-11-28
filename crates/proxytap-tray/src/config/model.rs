@@ -11,6 +11,14 @@ pub const DEFAULT_LOG_MAX_SIZE_MB: u64 = 10;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+pub enum AppLanguage {
+    #[default]
+    Zh,
+    En,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ProxyMode {
     #[default]
     Pac,
@@ -113,6 +121,8 @@ pub struct Config {
     #[serde(default)]
     pub mode: ProxyMode,
     #[serde(default)]
+    pub language: AppLanguage,
+    #[serde(default)]
     pub selected_server: Option<String>,
     #[serde(default)]
     pub servers: Vec<ServerConfig>,
@@ -135,6 +145,7 @@ impl Default for Config {
         Self {
             enabled: false,
             mode: ProxyMode::Pac,
+            language: AppLanguage::Zh,
             selected_server: None,
             servers: Vec::new(),
             http: HttpConfig::default(),
@@ -157,12 +168,16 @@ impl Config {
         effective_connect_host(&self.http.listen_addr)
     }
 
-    pub fn shell_export_command(&self) -> String {
-        let host = self.effective_http_connect_host();
-        let port = self.http.port;
+    pub fn http_proxy_url(&self) -> String {
         format!(
-            "export http_proxy=http://{host}:{port} https_proxy=http://{host}:{port} all_proxy=http://{host}:{port}"
+            "http://{}",
+            format_host_port(self.effective_http_connect_host(), self.http.port)
         )
+    }
+
+    pub fn shell_export_command(&self) -> String {
+        let url = self.http_proxy_url();
+        format!("export http_proxy={url} https_proxy={url} all_proxy={url}")
     }
 
     pub fn log_max_size_bytes(&self) -> u64 {
@@ -188,4 +203,22 @@ fn default_gfwlist_url() -> String {
 
 fn default_log_max_size_mb() -> u64 {
     DEFAULT_LOG_MAX_SIZE_MB
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv6_listen_addr_brackets_host_in_proxy_url_and_shell_export() {
+        let mut cfg = Config::default();
+        cfg.http.listen_addr = "::1".to_string();
+        cfg.http.port = 1087;
+
+        assert_eq!(cfg.http_proxy_url(), "http://[::1]:1087");
+        assert_eq!(
+            cfg.shell_export_command(),
+            "export http_proxy=http://[::1]:1087 https_proxy=http://[::1]:1087 all_proxy=http://[::1]:1087"
+        );
+    }
 }

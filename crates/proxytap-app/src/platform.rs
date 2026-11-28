@@ -1,8 +1,100 @@
 use std::cell::RefCell;
+use std::ffi::{c_char, c_int, c_void};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct Rlimit {
+    rlim_cur: u64,
+    rlim_max: u64,
+}
+
+#[cfg(target_os = "macos")]
+const RLIMIT_NOFILE: c_int = 8;
+#[cfg(target_os = "macos")]
+const RLIM_INFINITY: u64 = 0x7fff_ffff_ffff_ffff;
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn getrlimit(resource: c_int, rlp: *mut Rlimit) -> c_int;
+    fn setrlimit(resource: c_int, rlp: *const Rlimit) -> c_int;
+    fn sysctlbyname(
+        name: *const c_char,
+        oldp: *mut c_void,
+        oldlenp: *mut usize,
+        newp: *const c_void,
+        newlen: usize,
+    ) -> c_int;
+}
+
+/// Raises the soft `RLIMIT_NOFILE` limit above macOS `launchd`'s 256-FD GUI default so the local
+/// Shadowsocks HTTP proxy and PAC server never hit `EMFILE (os error 24)` under normal browser load.
+/// Returns `Some((before, after))` when `getrlimit` succeeds.
+#[cfg(target_os = "macos")]
+pub fn raise_nofile_limit() -> Option<(u64, u64)> {
+    const TARGET_NOFILE: u64 = 65_536;
+
+    let mut rl = Rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { getrlimit(RLIMIT_NOFILE, &mut rl) } != 0 {
+        return None;
+    }
+    let before = rl.rlim_cur;
+    if before >= TARGET_NOFILE {
+        return Some((before, before));
+    }
+
+    let mut max_per_proc: c_int = 0;
+    let mut size = std::mem::size_of::<c_int>();
+    let sysctl_ok = unsafe {
+        sysctlbyname(
+            c"kern.maxfilesperproc".as_ptr(),
+            (&mut max_per_proc as *mut c_int).cast::<c_void>(),
+            &mut size,
+            std::ptr::null(),
+            0,
+        )
+    } == 0;
+    let kernel_cap = if sysctl_ok && max_per_proc > 0 {
+        max_per_proc as u64
+    } else {
+        10_240
+    };
+
+    let hard_cap = if rl.rlim_max == RLIM_INFINITY {
+        kernel_cap
+    } else {
+        rl.rlim_max.min(kernel_cap)
+    };
+
+    // Try descending limits because macOS x86_64 non-POSIX `setrlimit` may cap at OPEN_MAX (10240).
+    let candidates = [TARGET_NOFILE.min(hard_cap), 16_384, 10_240, 4_096];
+    for candidate in candidates {
+        let desired = candidate.min(hard_cap);
+        if desired <= before {
+            continue;
+        }
+        let next = Rlimit {
+            rlim_cur: desired,
+            rlim_max: rl.rlim_max,
+        };
+        if unsafe { setrlimit(RLIMIT_NOFILE, &next) } == 0 {
+            return Some((before, desired));
+        }
+    }
+
+    Some((before, before))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn raise_nofile_limit() -> Option<(u64, u64)> {
+    None
+}
 
 use gpui_kit::App;
 use objc2::rc::Retained;
@@ -27,6 +119,17 @@ pub fn write_clipboard(text: &str) {
     pb.clearContents();
     let ns_text = NSString::from_str(text);
     pb.setString_forType(&ns_text, unsafe { NSPasteboardTypeString });
+}
+
+pub fn current_app_bundle_path() -> String {
+    let bundle = objc2_foundation::NSBundle::mainBundle();
+    bundle.bundlePath().to_string()
+}
+
+pub fn open_applications_folder() {
+    let _ = std::process::Command::new("open")
+        .arg("/Applications")
+        .spawn();
 }
 
 struct ActiveHud {
@@ -210,6 +313,15 @@ pub fn format_byte_size(bytes: u64) -> String {
 
 const MAX_IN_MEMORY_LOG_BYTES: usize = 512 * 1024;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogPollOutcome {
+    Unchanged,
+    /// Only newly appended bytes since the previous poll (buffer was not truncated/reset).
+    Appended(String),
+    /// Buffer was initialized, reset, truncated, or jumped past a >512 KB burst; reload from `content()`.
+    Replaced,
+}
+
 #[derive(Default)]
 pub struct LogTailer {
     path: Option<PathBuf>,
@@ -228,71 +340,120 @@ impl LogTailer {
         self.content.clear();
     }
 
-    /// Incrementally reads only newly appended bytes from `path`.
-    /// Resets cleanly when `path` changes or the file was truncated (`len < offset`).
+    #[cfg(test)]
     pub fn poll(&mut self, path: &Path) -> bool {
-        let mut changed = false;
+        !matches!(self.poll_delta(path), LogPollOutcome::Unchanged)
+    }
+
+    pub fn poll_delta(&mut self, path: &Path) -> LogPollOutcome {
+        let mut replaced = false;
         if self.path.as_deref() != Some(path) {
             self.path = Some(path.to_path_buf());
             self.offset = 0;
             self.content.clear();
-            changed = true;
+            replaced = true;
         }
 
         let Ok(meta) = fs::metadata(path) else {
             if !self.content.is_empty() || self.offset > 0 {
                 self.offset = 0;
                 self.content.clear();
-                return true;
+                return LogPollOutcome::Replaced;
             }
-            return changed;
+            return if replaced {
+                LogPollOutcome::Replaced
+            } else {
+                LogPollOutcome::Unchanged
+            };
         };
 
         let len = meta.len();
         if len < self.offset {
             self.offset = 0;
             self.content.clear();
-            changed = true;
+            replaced = true;
         }
 
         if len == self.offset {
-            return changed;
+            return if replaced {
+                LogPollOutcome::Replaced
+            } else {
+                LogPollOutcome::Unchanged
+            };
         }
 
         let Ok(mut file) = File::open(path) else {
-            return changed;
+            return if replaced {
+                LogPollOutcome::Replaced
+            } else {
+                LogPollOutcome::Unchanged
+            };
         };
-        let start = if self.offset == 0 && len > MAX_IN_MEMORY_LOG_BYTES as u64 {
-            len - MAX_IN_MEMORY_LOG_BYTES as u64
+
+        let unread = len.saturating_sub(self.offset);
+        let max_bytes = MAX_IN_MEMORY_LOG_BYTES as u64;
+        let jumped_to_tail = unread > max_bytes || (self.offset == 0 && len > max_bytes);
+        let start = if jumped_to_tail {
+            self.content.clear();
+            replaced = true;
+            len - max_bytes
         } else {
             self.offset
         };
+
         if file.seek(SeekFrom::Start(start)).is_err() {
-            return changed;
+            return if replaced {
+                LogPollOutcome::Replaced
+            } else {
+                LogPollOutcome::Unchanged
+            };
         }
 
-        let mut delta = Vec::new();
-        if file.read_to_end(&mut delta).is_err() {
-            return changed;
+        // Bound every single read strictly so concurrent log bursts never allocate unbounded RAM.
+        let mut delta = Vec::with_capacity((len.saturating_sub(start).min(max_bytes)) as usize);
+        if file.take(max_bytes).read_to_end(&mut delta).is_err() {
+            return if replaced {
+                LogPollOutcome::Replaced
+            } else {
+                LogPollOutcome::Unchanged
+            };
         }
 
         self.offset = start.saturating_add(delta.len() as u64);
-        if !delta.is_empty() {
-            self.content.push_str(&String::from_utf8_lossy(&delta));
-            if self.content.len() > MAX_IN_MEMORY_LOG_BYTES {
-                let mut trim_at = self.content.len() - MAX_IN_MEMORY_LOG_BYTES;
-                while trim_at < self.content.len() && !self.content.is_char_boundary(trim_at) {
-                    trim_at += 1;
-                }
-                if let Some(nl) = self.content[trim_at..].find('\n') {
-                    trim_at += nl + 1;
-                }
-                self.content.drain(..trim_at);
-            }
-            return true;
+        if delta.is_empty() {
+            return if replaced {
+                LogPollOutcome::Replaced
+            } else {
+                LogPollOutcome::Unchanged
+            };
         }
 
-        changed
+        let mut chunk = String::from_utf8_lossy(&delta).into_owned();
+        if jumped_to_tail
+            && start > 0
+            && let Some(nl) = chunk.find('\n')
+        {
+            chunk.drain(..=nl);
+        }
+
+        self.content.push_str(&chunk);
+        if self.content.len() > MAX_IN_MEMORY_LOG_BYTES {
+            let mut trim_at = self.content.len() - MAX_IN_MEMORY_LOG_BYTES;
+            while trim_at < self.content.len() && !self.content.is_char_boundary(trim_at) {
+                trim_at += 1;
+            }
+            if let Some(nl) = self.content[trim_at..].find('\n') {
+                trim_at += nl + 1;
+            }
+            self.content.drain(..trim_at);
+            replaced = true;
+        }
+
+        if replaced {
+            LogPollOutcome::Replaced
+        } else {
+            LogPollOutcome::Appended(chunk)
+        }
     }
 }
 
@@ -338,6 +499,28 @@ mod tests {
         assert!(tailer.poll(&f2));
         assert_eq!(tailer.content(), "alt\n");
 
+        // Multi-megabyte burst triggers bounded tail jump without exceeding MAX_IN_MEMORY_LOG_BYTES.
+        let big_line = format!("{{\"msg\":\"{}\"}}\n", "x".repeat(1000));
+        let mut big = String::new();
+        for _ in 0..800 {
+            big.push_str(&big_line);
+        }
+        std::fs::write(&f2, big.as_bytes()).unwrap();
+        assert_eq!(tailer.poll_delta(&f2), LogPollOutcome::Replaced);
+        assert!(tailer.content().len() <= MAX_IN_MEMORY_LOG_BYTES);
+        assert!(tailer.content().starts_with("{\"msg\":"));
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn raise_nofile_limit_keeps_or_raises_soft_limit_above_launchd_default() {
+        let (before, after) = raise_nofile_limit().expect("getrlimit(RLIMIT_NOFILE) succeeds");
+        assert!(after >= before);
+        assert!(
+            after >= 4_096,
+            "expected raised RLIMIT_NOFILE >= 4096, got {after}"
+        );
     }
 }

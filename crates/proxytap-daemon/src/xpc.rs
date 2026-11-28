@@ -1,14 +1,14 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, mpsc};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 use block2::{Block, RcBlock};
 use proxytap_logger::{LoggerEntry, error, info, warn};
 
-use crate::mutation::build_patch;
-use crate::sc_prefs::apply_patch_to_system;
+use crate::mutation::{AppliedProxyOwnership, build_patch};
+use crate::sc_prefs::{apply_patch_to_system, clear_owned_proxy_from_system};
 use crate::{
     APP_BUNDLE_ID, DAEMON_LABEL, DAEMON_VERSION, DaemonRequest, DaemonResponse, SysProxyError,
     TEAM_ID,
@@ -18,25 +18,44 @@ type XpcObject = *mut c_void;
 type XpcConnection = *mut c_void;
 type XpcType = *const c_void;
 type DispatchQueue = *mut c_void;
+type DispatchSource = *mut c_void;
 
 const XPC_CONNECTION_MACH_SERVICE_LISTENER: u64 = 1 << 0;
 const XPC_CONNECTION_MACH_SERVICE_PRIVILEGED: u64 = 1 << 1;
+const DISPATCH_PROC_EXIT: usize = 0x8000_0000;
+const ESRCH_ERRNO: i32 = 3;
 const PAYLOAD_KEY: &[u8] = b"payload\0";
 const XPC_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 
 static REQUEST_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+struct HostWatchdog {
+    watched_pid: i32,
+    source_addr: Option<usize>,
+    ownership: Option<AppliedProxyOwnership>,
+    applied_gen: u64,
+}
+
+static HOST_WATCHDOG: OnceLock<Mutex<HostWatchdog>> = OnceLock::new();
+
+fn watchdog_state() -> &'static Mutex<HostWatchdog> {
+    HOST_WATCHDOG.get_or_init(|| Mutex::new(HostWatchdog::default()))
+}
 
 #[link(name = "System", kind = "dylib")]
 unsafe extern "C" {
     static _xpc_type_connection: c_void;
     static _xpc_type_dictionary: c_void;
     static _xpc_type_error: c_void;
+    static _dispatch_source_type_proc: c_void;
 
     fn xpc_connection_create_mach_service(
         name: *const c_char,
         targetq: DispatchQueue,
         flags: u64,
     ) -> XpcConnection;
+    fn xpc_connection_get_pid(connection: XpcConnection) -> i32;
     fn xpc_connection_set_event_handler(
         connection: XpcConnection,
         handler: &Block<dyn Fn(XpcObject)>,
@@ -66,6 +85,22 @@ unsafe extern "C" {
     fn xpc_dictionary_get_string(xdict: XpcObject, key: *const c_char) -> *const c_char;
     fn xpc_get_type(object: XpcObject) -> XpcType;
     fn xpc_release(object: XpcObject);
+
+    fn dispatch_get_global_queue(identifier: isize, flags: usize) -> DispatchQueue;
+    fn dispatch_source_create(
+        source_type: *const c_void,
+        handle: usize,
+        mask: usize,
+        queue: DispatchQueue,
+    ) -> DispatchSource;
+    fn dispatch_source_set_event_handler_f(
+        source: DispatchSource,
+        handler: extern "C" fn(*mut c_void),
+    );
+    fn dispatch_source_cancel(source: DispatchSource);
+    fn dispatch_resume(object: *mut c_void);
+    fn dispatch_release(object: *mut c_void);
+    fn kill(pid: i32, sig: c_int) -> c_int;
 
     fn dispatch_main() -> !;
 }
@@ -214,7 +249,8 @@ pub fn run_daemon_server() -> ! {
                     return;
                 }
                 let req_gen = REQUEST_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-                let (response, exit_after_reply) = handle_message(msg);
+                let peer_pid = xpc_connection_get_pid(peer);
+                let (response, exit_after_reply) = handle_message(msg, peer_pid, req_gen);
                 let reply = xpc_dictionary_create_reply(msg);
                 if reply.is_null() {
                     return;
@@ -267,7 +303,117 @@ fn should_exit_for_generation(expected_gen: u64, current_gen: u64) -> bool {
     expected_gen == current_gen
 }
 
-unsafe fn handle_message(msg: XpcObject) -> (DaemonResponse, bool) {
+unsafe fn cancel_watchdog_source_locked(state: &mut HostWatchdog) {
+    if let Some(addr) = state.source_addr.take() {
+        let src = addr as DispatchSource;
+        unsafe {
+            dispatch_source_cancel(src);
+            dispatch_release(src);
+        }
+    }
+    state.watched_pid = 0;
+}
+
+fn is_pid_exited(pid: i32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    unsafe {
+        if kill(pid, 0) == 0 {
+            return false;
+        }
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(ESRCH_ERRNO)
+}
+
+fn disarm_host_watchdog() {
+    if let Ok(mut state) = watchdog_state().lock() {
+        state.ownership = None;
+        state.applied_gen = 0;
+        unsafe { cancel_watchdog_source_locked(&mut state) };
+    }
+}
+
+fn arm_host_watchdog(peer_pid: i32, ownership: AppliedProxyOwnership, req_gen: u64) {
+    if peer_pid <= 1 {
+        return;
+    }
+    let already_exited = {
+        let Ok(mut state) = watchdog_state().lock() else {
+            return;
+        };
+        state.ownership = Some(ownership);
+        state.applied_gen = req_gen;
+
+        if state.watched_pid != peer_pid || state.source_addr.is_none() {
+            unsafe {
+                cancel_watchdog_source_locked(&mut state);
+                let queue = dispatch_get_global_queue(0, 0);
+                let src = dispatch_source_create(
+                    ptr::addr_of!(_dispatch_source_type_proc),
+                    peer_pid as usize,
+                    DISPATCH_PROC_EXIT,
+                    queue,
+                );
+                if !src.is_null() {
+                    dispatch_source_set_event_handler_f(src, on_host_process_exit);
+                    state.watched_pid = peer_pid;
+                    state.source_addr = Some(src as usize);
+                    dispatch_resume(src);
+                }
+            }
+        }
+        is_pid_exited(peer_pid)
+    };
+
+    if already_exited {
+        recover_after_host_exit();
+    }
+}
+
+extern "C" fn on_host_process_exit(_ctx: *mut c_void) {
+    recover_after_host_exit();
+}
+
+fn recover_after_host_exit() {
+    let recovered = {
+        let Ok(mut state) = watchdog_state().lock() else {
+            return;
+        };
+        let pid = state.watched_pid;
+        if pid <= 1 || !is_pid_exited(pid) {
+            return;
+        }
+        let ownership = state.ownership.take();
+        let applied_gen = state.applied_gen;
+        unsafe { cancel_watchdog_source_locked(&mut state) };
+        ownership.map(|o| (pid, o, applied_gen))
+    };
+
+    let Some((pid, ownership, applied_gen)) = recovered else {
+        return;
+    };
+
+    let entry = LoggerEntry::new().with_entry("host_pid", pid);
+    warn!(
+        entry = entry,
+        "host ProxyTap exited unexpectedly; restoring ProxyTap-owned system proxy settings"
+    );
+    if let Err(err) = clear_owned_proxy_from_system(&ownership) {
+        let entry = LoggerEntry::new().with_error(&err);
+        error!(
+            entry = entry,
+            "failed to clear ProxyTap-owned system proxy after host crash"
+        );
+    }
+
+    if should_exit_for_generation(applied_gen, REQUEST_GENERATION.load(Ordering::SeqCst)) {
+        info!("proxytap-daemon exiting cleanly after crash recovery");
+        std::process::exit(0);
+    }
+}
+
+unsafe fn handle_message(msg: XpcObject, peer_pid: i32, req_gen: u64) -> (DaemonResponse, bool) {
     let raw = unsafe { xpc_dictionary_get_string(msg, PAYLOAD_KEY.as_ptr().cast()) };
     if raw.is_null() {
         return (DaemonResponse::err("缺少 payload 字段"), false);
@@ -284,6 +430,11 @@ unsafe fn handle_message(msg: XpcObject) -> (DaemonResponse, bool) {
         DaemonRequest::Version => (DaemonResponse::ok_with_version(DAEMON_VERSION), false),
         other => match build_patch(other).and_then(|patch| apply_patch_to_system(&patch)) {
             Ok(_) => {
+                if let Some(ownership) = AppliedProxyOwnership::from_request(&req) {
+                    arm_host_watchdog(peer_pid, ownership, req_gen);
+                } else if matches!(req, DaemonRequest::Clear) {
+                    disarm_host_watchdog();
+                }
                 let exit = should_exit_after_request(&req, true);
                 (DaemonResponse::ok(), exit)
             }

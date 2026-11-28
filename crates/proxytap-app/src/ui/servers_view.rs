@@ -6,10 +6,11 @@ use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, IndexPath};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use proxytap_tray::config::{CipherMethod, ServerConfig};
+use proxytap_tray::config::{AppLanguage, CipherMethod, ServerConfig};
 use uuid::Uuid;
 
-use super::theme::card_surface_bg;
+use super::i18n::{format_controller_error, tr};
+use super::theme::{active_tab_bg, hover_tab_bg};
 use super::window_shell::close_window_deferred;
 use super::{NoticeCallback, SharedController};
 
@@ -35,11 +36,11 @@ impl ServerDraft {
         }
     }
 
-    fn display_label(&self) -> String {
+    fn display_label(&self, lang: AppLanguage) -> String {
         let trimmed = self.remark.trim();
         if trimmed.is_empty() {
             if self.host.is_empty() {
-                "未命名服务器".to_string()
+                tr(lang, "未命名服务器", "Untitled Server").to_string()
             } else {
                 format!("{}:{}", self.host, self.port_text)
             }
@@ -48,14 +49,45 @@ impl ServerDraft {
         }
     }
 
-    fn into_server_config(self) -> Result<ServerConfig, &'static str> {
+    fn endpoint_summary(&self, lang: AppLanguage) -> String {
+        if self.host.is_empty() {
+            format!(
+                "{} · {}",
+                tr(lang, "未填写地址", "Address not set"),
+                self.method.as_str()
+            )
+        } else {
+            format!(
+                "{}:{} · {}",
+                self.host,
+                self.port_text,
+                self.method.as_str()
+            )
+        }
+    }
+
+    fn into_server_config(self, lang: AppLanguage) -> Result<ServerConfig, &'static str> {
         let host = self.host.trim().to_string();
         if host.is_empty() {
-            return Err("请填写所有服务器的地址");
+            return Err(tr(
+                lang,
+                "请填写所有服务器的地址",
+                "Please enter an address for every server",
+            ));
         }
-        let port = parse_port_field(&self.port_text)?;
+        let port = parse_port_field(&self.port_text).map_err(|_| {
+            tr(
+                lang,
+                "服务器端口必须在 1-65535 之间",
+                "Server port must be between 1 and 65535",
+            )
+        })?;
         if self.password.is_empty() {
-            return Err("请填写所有服务器的密码");
+            return Err(tr(
+                lang,
+                "请填写所有服务器的密码",
+                "Please enter a password for every server",
+            ));
         }
         Ok(ServerConfig {
             id: self.id,
@@ -113,8 +145,14 @@ impl ServersView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let host_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("例如 jp1.example.com"));
+        let lang = controller.config().language;
+        let host_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                lang,
+                "例如 jp1.example.com",
+                "e.g. jp1.example.com",
+            ))
+        });
         let port_input = cx.new(|cx| InputState::new(window, cx).placeholder("8388"));
         let cipher_select = cx.new(|cx| {
             SelectState::new(
@@ -126,10 +164,12 @@ impl ServersView {
         });
         let password_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("服务器密码")
+                .placeholder(tr(lang, "服务器密码", "Server password"))
                 .masked(true)
         });
-        let remark_input = cx.new(|cx| InputState::new(window, cx).placeholder("例如 东京 01"));
+        let remark_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(lang, "例如 东京 01", "e.g. Tokyo 01"))
+        });
 
         let cipher_sub = cx.subscribe_in(
             &cipher_select,
@@ -247,10 +287,15 @@ impl ServersView {
 
     fn add_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.flush_inputs_into_selected(cx);
+        let lang = self.controller.config().language;
         let next_num = self.drafts.len() + 1;
+        let remark = match lang {
+            AppLanguage::Zh => format!("服务器 {next_num}"),
+            AppLanguage::En => format!("Server {next_num}"),
+        };
         self.drafts.push(ServerDraft {
             id: Uuid::new_v4().to_string(),
-            remark: format!("服务器 {next_num}"),
+            remark,
             host: String::new(),
             port_text: "8388".to_string(),
             method: CipherMethod::Aes256Gcm2022,
@@ -282,9 +327,10 @@ impl ServersView {
             return;
         }
         self.flush_inputs_into_selected(cx);
+        let lang = self.controller.config().language;
         let mut validated = Vec::with_capacity(self.drafts.len());
         for draft in self.drafts.clone() {
-            match draft.into_server_config() {
+            match draft.into_server_config(lang) {
                 Ok(cfg) => validated.push(cfg),
                 Err(msg) => {
                     (self.on_saved)(Some(msg.to_string()), true, cx);
@@ -316,7 +362,7 @@ impl ServersView {
                             close_window_deferred(window, cx);
                         }
                         Err(err) => {
-                            (this.on_saved)(Some(err.to_string()), true, cx);
+                            (this.on_saved)(Some(format_controller_error(lang, &err)), true, cx);
                             cx.notify();
                         }
                     }
@@ -336,7 +382,20 @@ impl Render for ServersView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let is_dark = theme.is_dark();
-        let has_selected = self.selected_idx.is_some();
+        let lang = self.controller.config().language;
+        let selected_draft = self.selected_idx.and_then(|i| self.drafts.get(i)).cloned();
+        let has_selected = selected_draft.is_some();
+        let server_count = self.drafts.len();
+        let count_text = match lang {
+            AppLanguage::Zh => format!("{server_count} 项"),
+            AppLanguage::En => {
+                if server_count == 1 {
+                    "1 item".to_string()
+                } else {
+                    format!("{server_count} items")
+                }
+            }
+        };
 
         div()
             .flex()
@@ -349,9 +408,9 @@ impl Render for ServersView {
                     .flex_1()
                     .min_h(px(0.))
                     .child(
-                        // Left server list column (ShadowsocksX-NG style)
+                        // Left sidebar: inset macOS rounded pills
                         div()
-                            .w(px(230.))
+                            .w(px(232.))
                             .h_full()
                             .border_r_1()
                             .border_color(theme.border)
@@ -363,33 +422,40 @@ impl Render for ServersView {
                                     .id("srv-list-scroll")
                                     .flex_1()
                                     .overflow_y_scroll()
-                                    .py_1p5()
+                                    .p_2()
                                     .flex()
                                     .flex_col()
+                                    .gap_1()
                                     .children(self.drafts.iter().enumerate().map(
                                         |(idx, draft)| {
                                             let is_sel = self.selected_idx == Some(idx);
-                                            let label = draft.display_label();
+                                            let label = draft.display_label(lang);
                                             let addr = if draft.host.is_empty() {
-                                                "未填写地址".to_string()
+                                                tr(lang, "未填写地址", "Address not set")
+                                                    .to_string()
                                             } else {
                                                 format!("{}:{}", draft.host, draft.port_text)
                                             };
                                             div()
                                                 .id(("srv-item", idx))
-                                                .px_3p5()
+                                                .px_3()
                                                 .py_2()
-                                                .cursor_pointer()
-                                                .bg(if is_sel {
-                                                    theme.primary
+                                                .rounded(px(7.))
+                                                .border_1()
+                                                .border_color(if is_sel {
+                                                    theme.border
                                                 } else {
                                                     gpui_kit::transparent_black()
                                                 })
-                                                .text_color(if is_sel {
-                                                    theme.primary_foreground
+                                                .bg(if is_sel {
+                                                    active_tab_bg(is_dark)
                                                 } else {
-                                                    theme.foreground
+                                                    gpui_kit::transparent_black()
                                                 })
+                                                .when(!is_sel, |el| {
+                                                    el.hover(|s| s.bg(hover_tab_bg(is_dark)))
+                                                })
+                                                .cursor_pointer()
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
                                                         this.select_index(idx, window, cx);
@@ -397,146 +463,215 @@ impl Render for ServersView {
                                                 ))
                                                 .child(
                                                     div()
-                                                        .text_sm()
-                                                        .font_weight(if is_sel {
-                                                            FontWeight::MEDIUM
-                                                        } else {
-                                                            FontWeight::NORMAL
-                                                        })
-                                                        .child(label),
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .w(px(6.))
+                                                                .h(px(6.))
+                                                                .rounded_full()
+                                                                .flex_shrink_0()
+                                                                .bg(if is_sel {
+                                                                    theme.primary
+                                                                } else {
+                                                                    theme
+                                                                        .muted_foreground
+                                                                        .opacity(0.35)
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_sm()
+                                                                .font_weight(if is_sel {
+                                                                    FontWeight::SEMIBOLD
+                                                                } else {
+                                                                    FontWeight::NORMAL
+                                                                })
+                                                                .text_color(theme.foreground)
+                                                                .overflow_hidden()
+                                                                .whitespace_nowrap()
+                                                                .child(label),
+                                                        ),
                                                 )
                                                 .child(
                                                     div()
+                                                        .pl(px(14.))
+                                                        .mt_0p5()
+                                                        .font_family("Menlo")
                                                         .text_xs()
-                                                        .text_color(if is_sel {
-                                                            theme.primary_foreground.opacity(0.85)
-                                                        } else {
-                                                            theme.muted_foreground
-                                                        })
+                                                        .text_color(theme.muted_foreground)
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
                                                         .child(addr),
                                                 )
                                         },
                                     )),
                             )
                             .child(
-                                // Bottom +/- bar matching ShadowsocksX-NG
+                                // Bottom +/- toolbar
                                 div()
                                     .border_t_1()
                                     .border_color(theme.border)
                                     .h(px(36.))
+                                    .px_1p5()
                                     .flex()
                                     .items_center()
+                                    .justify_between()
                                     .child(
                                         div()
-                                            .id("srv-add")
-                                            .w(px(38.))
-                                            .h_full()
-                                            .border_r_1()
-                                            .border_color(theme.border)
                                             .flex()
                                             .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .text_color(theme.foreground)
-                                            .hover(|s| s.bg(theme.accent))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.add_server(window, cx);
-                                            }))
-                                            .child(Icon::new(IconName::Plus).size(px(15.))),
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .id("srv-add")
+                                                    .w(px(28.))
+                                                    .h(px(26.))
+                                                    .rounded(px(5.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .text_color(theme.foreground)
+                                                    .hover(|s| s.bg(hover_tab_bg(is_dark)))
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.add_server(window, cx);
+                                                    }))
+                                                    .child(Icon::new(IconName::Plus).size(px(14.))),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("srv-del")
+                                                    .w(px(28.))
+                                                    .h(px(26.))
+                                                    .rounded(px(5.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .when(has_selected, |el| {
+                                                        el.cursor_pointer()
+                                                            .text_color(theme.foreground)
+                                                            .hover(|s| s.bg(hover_tab_bg(is_dark)))
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.remove_selected(
+                                                                        window, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                    })
+                                                    .when(!has_selected, |el| {
+                                                        el.text_color(
+                                                            theme.muted_foreground.opacity(0.4),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        Icon::new(IconName::Minus).size(px(14.)),
+                                                    ),
+                                            ),
                                     )
                                     .child(
                                         div()
-                                            .id("srv-del")
-                                            .w(px(38.))
-                                            .h_full()
-                                            .border_r_1()
-                                            .border_color(theme.border)
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .when(has_selected, |el| {
-                                                el.cursor_pointer()
-                                                    .text_color(theme.foreground)
-                                                    .hover(|s| s.bg(theme.accent))
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.remove_selected(window, cx);
-                                                    }))
-                                            })
-                                            .when(!has_selected, |el| {
-                                                el.text_color(theme.muted_foreground.opacity(0.45))
-                                            })
-                                            .child(Icon::new(IconName::Minus).size(px(15.))),
+                                            .pr_2()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(count_text),
                                     ),
                             ),
                     )
                     .child(
-                        // Right ShadowsocksX-NG style grouped box
+                        // Right detail pane: clean top-aligned native macOS Settings form
                         div()
                             .flex_1()
-                            .p_5()
+                            .h_full()
                             .flex()
                             .flex_col()
-                            .justify_center()
-                            .when(!has_selected, |el| {
-                                el.items_center().child(
-                                    div().text_sm().text_color(theme.muted_foreground).child(
-                                        "点击左下角「＋」添加服务器，或从托盘菜单导入 ss:// 链接",
-                                    ),
-                                )
+                            .when_none(&selected_draft, |el| {
+                                el.items_center()
+                                    .justify_center()
+                                    .gap_2()
+                                    .p_8()
+                                    .child(
+                                        Icon::new(IconName::Network)
+                                            .size(px(32.))
+                                            .text_color(theme.muted_foreground.opacity(0.5)),
+                                    )
+                                    .child(
+                                        div().text_sm().text_color(theme.muted_foreground).child(
+                                            tr(
+                                                lang,
+                                                "点击左下角「＋」添加服务器，或从菜单栏导入 ss:// 链接",
+                                                "Click '+' below to add a server, or import an ss:// URL from the menu bar",
+                                            ),
+                                        ),
+                                    )
                             })
-                            .when(has_selected, |el| {
+                            .when_some(selected_draft, |el, draft| {
                                 el.child(
+                                    // Top summary header
                                     div()
-                                        .w_full()
-                                        .p_5()
-                                        .rounded(px(8.))
-                                        .border_1()
+                                        .px_6()
+                                        .py_4()
+                                        .border_b_1()
                                         .border_color(theme.border)
-                                        .bg(card_surface_bg(is_dark))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_base()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.foreground)
+                                                .child(draft.display_label(lang)),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family("Menlo")
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(draft.endpoint_summary(lang)),
+                                        ),
+                                )
+                                .child(
+                                    // Clean full-bleed form body
+                                    div()
+                                        .flex_1()
+                                        .px_6()
+                                        .py_5()
                                         .flex()
                                         .flex_col()
                                         .gap_4()
-                                        .child(form_row(
-                                            "地址",
-                                            &theme,
+                                        .child(
                                             div()
                                                 .flex()
-                                                .flex_1()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .child(Input::new(&self.host_input)),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .text_color(theme.muted_foreground)
-                                                        .child(":"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .w(px(90.))
-                                                        .child(Input::new(&self.port_input)),
-                                                ),
-                                        ))
-                                        .child(form_row(
-                                            "加密方法",
+                                                .items_start()
+                                                .gap_3()
+                                                .child(div().flex_1().child(field_block(
+                                                    tr(lang, "服务器地址", "Server Address"),
+                                                    &theme,
+                                                    Input::new(&self.host_input),
+                                                )))
+                                                .child(div().w(px(110.)).child(field_block(
+                                                    tr(lang, "端口", "Port"),
+                                                    &theme,
+                                                    Input::new(&self.port_input),
+                                                ))),
+                                        )
+                                        .child(field_block(
+                                            tr(lang, "加密方法", "Encryption"),
                                             &theme,
-                                            div().flex_1().child(Select::new(&self.cipher_select)),
+                                            Select::new(&self.cipher_select),
                                         ))
-                                        .child(form_row(
-                                            "密码",
+                                        .child(field_block(
+                                            tr(lang, "密码", "Password"),
                                             &theme,
-                                            div().flex_1().child(
-                                                Input::new(&self.password_input).mask_toggle(),
-                                            ),
+                                            Input::new(&self.password_input).mask_toggle(),
                                         ))
-                                        .child(form_row(
-                                            "备注",
+                                        .child(field_block(
+                                            tr(lang, "备注", "Remarks"),
                                             &theme,
-                                            div().flex_1().child(Input::new(&self.remark_input)),
+                                            Input::new(&self.remark_input),
                                         )),
                                 )
                             }),
@@ -546,6 +681,7 @@ impl Render for ServersView {
                 div()
                     .border_t_1()
                     .border_color(theme.border)
+                    .bg(theme.sidebar)
                     .px_5()
                     .py_3()
                     .flex()
@@ -553,8 +689,8 @@ impl Render for ServersView {
                     .gap_2p5()
                     .child(
                         Button::new("srv-cancel")
-                            .min_w(px(88.))
-                            .label("取消")
+                            .min_w(px(84.))
+                            .label(tr(lang, "取消", "Cancel"))
                             .disabled(self.saving)
                             .on_click(cx.listener(|_this, _, window, cx| {
                                 close_window_deferred(window, cx);
@@ -562,12 +698,12 @@ impl Render for ServersView {
                     )
                     .child(
                         Button::new("srv-save")
-                            .min_w(px(88.))
+                            .min_w(px(84.))
                             .primary()
                             .label(if self.saving {
-                                "保存中…"
+                                tr(lang, "保存中…", "Saving…")
                             } else {
-                                "确定"
+                                tr(lang, "确定", "OK")
                             })
                             .disabled(self.saving)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -578,25 +714,23 @@ impl Render for ServersView {
     }
 }
 
-fn form_row(
+fn field_block(
     label: &'static str,
     theme: &gpui_kit::component::Theme,
-    content: impl IntoElement,
+    control: impl IntoElement,
 ) -> Div {
     div()
         .flex()
-        .items_center()
-        .gap_3p5()
+        .flex_col()
+        .gap_1p5()
         .child(
             div()
-                .w(px(76.))
-                .flex()
-                .justify_end()
-                .text_sm()
-                .text_color(theme.foreground)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.muted_foreground)
                 .child(label),
         )
-        .child(content)
+        .child(control)
 }
 
 #[cfg(test)]

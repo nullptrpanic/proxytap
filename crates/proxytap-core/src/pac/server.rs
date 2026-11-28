@@ -1,9 +1,10 @@
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
-use hyper::header::CONTENT_TYPE;
+use hyper::header::{CONNECTION, CONTENT_TYPE};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -16,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 use super::PacError;
 
 const PAC_CONTENT_TYPE: &str = "application/x-ns-proxy-autoconfig";
+const PAC_CONN_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct PacServer {
     local_addr: SocketAddr,
@@ -48,13 +50,23 @@ impl PacServer {
                                         let script_clone = Arc::clone(&script_clone);
                                         async move { handle_request(req, &script_clone) }
                                     });
-                                    let conn = http1::Builder::new().serve_connection(io, svc);
+                                    // Disable HTTP/1.1 keep-alive and enforce a bounded timeout so
+                                    // system PAC fetchers never leave idle sockets open in `proxytap-app`.
+                                    let conn = http1::Builder::new()
+                                        .keep_alive(false)
+                                        .serve_connection(io, svc);
                                     tokio::select! {
                                         _ = conn_cancel.cancelled() => {}
-                                        res = conn => {
-                                            if let Err(err) = res {
-                                                let entry = LoggerEntry::new().with_error(err);
-                                                debug!(entry = entry, "pac connection error");
+                                        timed = tokio::time::timeout(PAC_CONN_TIMEOUT, conn) => {
+                                            match timed {
+                                                Ok(Ok(())) => {}
+                                                Ok(Err(err)) => {
+                                                    let entry = LoggerEntry::new().with_error(err);
+                                                    debug!(entry = entry, "pac connection error");
+                                                }
+                                                Err(_) => {
+                                                    debug!("pac connection timed out");
+                                                }
                                             }
                                         }
                                     }
@@ -63,6 +75,7 @@ impl PacServer {
                             Err(err) => {
                                 let entry = LoggerEntry::new().with_error(err);
                                 warn!(entry = entry, "pac accept error");
+                                tokio::time::sleep(Duration::from_millis(100)).await;
                             }
                         }
                     }
@@ -109,9 +122,11 @@ fn handle_request(
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, PAC_CONTENT_TYPE)
             .header("Cache-Control", "no-store")
+            .header(CONNECTION, "close")
             .body(Full::new(Bytes::from(body)));
     }
     Response::builder()
         .status(StatusCode::NOT_FOUND)
+        .header(CONNECTION, "close")
         .body(Full::new(Bytes::from_static(b"Not Found")))
 }

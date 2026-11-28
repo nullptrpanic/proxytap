@@ -129,6 +129,73 @@ pub fn build_patch(req: &DaemonRequest) -> Result<ProxyPatch, SysProxyError> {
     Ok(patch)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppliedProxyOwnership {
+    Pac { pac_url: String },
+    Global { http_host: String, http_port: u16 },
+}
+
+impl AppliedProxyOwnership {
+    pub fn from_request(req: &DaemonRequest) -> Option<Self> {
+        match req {
+            DaemonRequest::Apply {
+                mode: DaemonMode::Pac,
+                pac_url,
+                ..
+            } => {
+                let url = pac_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                Some(Self::Pac {
+                    pac_url: url.to_string(),
+                })
+            }
+            DaemonRequest::Apply {
+                mode: DaemonMode::Global,
+                http_host,
+                http_port,
+                ..
+            } if *http_port > 0 => Some(Self::Global {
+                http_host: normalize_connect_host(http_host),
+                http_port: *http_port,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Returns `true` only when a network service's current proxy configuration still matches
+/// the exact settings ProxyTap itself wrote, so crash recovery never clobbers another proxy tool.
+pub fn map_matches_ownership(
+    map: &BTreeMap<String, ProxyValue>,
+    ownership: &AppliedProxyOwnership,
+) -> bool {
+    match ownership {
+        AppliedProxyOwnership::Pac { pac_url } => {
+            map.get("ProxyAutoConfigEnable") == Some(&ProxyValue::Int(1))
+                && map.get("ProxyAutoConfigURLString") == Some(&ProxyValue::String(pac_url.clone()))
+        }
+        AppliedProxyOwnership::Global {
+            http_host,
+            http_port,
+        } => {
+            let port = i32::from(*http_port);
+            let http_matches = map.get("HTTPEnable") == Some(&ProxyValue::Int(1))
+                && map.get("HTTPProxy") == Some(&ProxyValue::String(http_host.clone()))
+                && map.get("HTTPPort") == Some(&ProxyValue::Int(port));
+            let https_matches = map.get("HTTPSEnable") == Some(&ProxyValue::Int(1))
+                && map.get("HTTPSProxy") == Some(&ProxyValue::String(http_host.clone()))
+                && map.get("HTTPSPort") == Some(&ProxyValue::Int(port));
+            http_matches || https_matches
+        }
+    }
+}
+
+pub fn clear_patch() -> ProxyPatch {
+    build_patch(&DaemonRequest::Clear).expect("clear patch is always valid")
+}
+
 pub fn apply_patch_to_map(map: &mut BTreeMap<String, ProxyValue>, patch: &ProxyPatch) {
     for key in &patch.remove {
         map.remove(key);

@@ -1,20 +1,29 @@
 use std::fmt;
+use std::future::Future;
+use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
 
-use proxytap_logger::{LoggerEntry, error, info};
+use proxytap_logger::{LoggerEntry, debug, info, warn};
 use serde::{Deserialize, Serialize};
 use shadowsocks::ServerConfig as SsServerConfig;
 use shadowsocks::config::{Mode, ServerAddr};
 use shadowsocks::crypto::CipherKind;
+use shadowsocks::net::ConnectOpts;
 use shadowsocks_service::config::ServerInstanceConfig;
 use shadowsocks_service::local::context::ServiceContext;
-use shadowsocks_service::local::http::HttpBuilder;
+use shadowsocks_service::local::http::HttpConnectionHandler;
+use shadowsocks_service::local::http::config::HttpAuthConfig;
 use shadowsocks_service::local::loadbalancing::PingBalancerBuilder;
 use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, lookup_host};
 use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ShadowsocksCipher {
@@ -107,9 +116,159 @@ pub enum ShadowsocksError {
     Io(#[from] std::io::Error),
 }
 
+const HALF_CLOSE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Wraps an accepted client TCP stream so:
+/// 1. Cancelling `conn_cancel` immediately wakes and aborts both plain HTTP connections and
+///    upgraded `CONNECT` tunnels spawned inside `shadowsocks-service`'s `HttpConnectionHandler`.
+/// 2. Once one direction enters half-close (`read_eof != write_shutdown`), a bounded idle timer
+///    reclaims zombie half-closed tunnels that would otherwise hold FDs indefinitely while leaving
+///    active half-closed transfers and open bidirectional long-lived streams untouched.
+struct CancellableStream<S> {
+    inner: S,
+    cancel: CancellationToken,
+    cancelled: Pin<Box<WaitForCancellationFutureOwned>>,
+    half_close_timeout: Duration,
+    read_eof: bool,
+    write_shutdown: bool,
+    half_close_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S> CancellableStream<S> {
+    fn new(inner: S, cancel: CancellationToken) -> Self {
+        Self::with_half_close_timeout(inner, cancel, HALF_CLOSE_IDLE_TIMEOUT)
+    }
+
+    fn with_half_close_timeout(
+        inner: S,
+        cancel: CancellationToken,
+        half_close_timeout: Duration,
+    ) -> Self {
+        let cancelled = Box::pin(cancel.clone().cancelled_owned());
+        Self {
+            inner,
+            cancel,
+            cancelled,
+            half_close_timeout,
+            read_eof: false,
+            write_shutdown: false,
+            half_close_sleep: None,
+        }
+    }
+
+    fn arm_or_reset_half_close_timer(&mut self) {
+        if self.read_eof != self.write_shutdown {
+            self.half_close_sleep = Some(Box::pin(tokio::time::sleep(self.half_close_timeout)));
+        } else {
+            self.half_close_sleep = None;
+        }
+    }
+
+    fn check_cancelled(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        if self.cancel.is_cancelled() || self.cancelled.as_mut().poll(cx).is_ready() {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "local proxy stopped",
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_half_close_timeout(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        if self.read_eof != self.write_shutdown
+            && let Some(sleep) = self.half_close_sleep.as_mut()
+            && sleep.as_mut().poll(cx).is_ready()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "half-closed tunnel idle timeout",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for CancellableStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if let Err(err) = self.check_cancelled(cx) {
+            return Poll::Ready(Err(err));
+        }
+        if let Err(err) = self.check_half_close_timeout(cx) {
+            return Poll::Ready(Err(err));
+        }
+        let before_len = buf.filled().len();
+        let had_capacity = buf.remaining() > 0;
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &res {
+            let read_bytes = buf.filled().len().saturating_sub(before_len);
+            if had_capacity && read_bytes == 0 {
+                if !self.read_eof {
+                    self.read_eof = true;
+                    self.arm_or_reset_half_close_timer();
+                }
+            } else if read_bytes > 0 && self.write_shutdown {
+                self.arm_or_reset_half_close_timer();
+            }
+        }
+        res
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for CancellableStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if let Err(err) = self.check_cancelled(cx) {
+            return Poll::Ready(Err(err));
+        }
+        if let Err(err) = self.check_half_close_timeout(cx) {
+            return Poll::Ready(Err(err));
+        }
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &res
+            && *n > 0
+            && self.read_eof
+        {
+            self.arm_or_reset_half_close_timer();
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Err(err) = self.check_cancelled(cx) {
+            return Poll::Ready(Err(err));
+        }
+        if let Err(err) = self.check_half_close_timeout(cx) {
+            return Poll::Ready(Err(err));
+        }
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Err(err) = self.check_cancelled(cx) {
+            return Poll::Ready(Err(err));
+        }
+        let res = Pin::new(&mut self.inner).poll_shutdown(cx);
+        if let Poll::Ready(Ok(())) = &res
+            && !self.write_shutdown
+        {
+            self.write_shutdown = true;
+            self.arm_or_reset_half_close_timer();
+        }
+        res
+    }
+}
+
 pub struct ShadowsocksHttpServer {
     local_addr: SocketAddr,
-    cancel: CancellationToken,
+    accept_cancel: CancellationToken,
+    conn_cancel: CancellationToken,
     task: JoinHandle<()>,
 }
 
@@ -119,7 +278,16 @@ impl ShadowsocksHttpServer {
         port: u16,
         endpoint: &EndpointConfig,
     ) -> Result<Self, ShadowsocksError> {
-        let listen_ip = parse_listen_addr(listen_addr, port)?;
+        Self::start_with_conn_cancel(listen_addr, port, endpoint, CancellationToken::new()).await
+    }
+
+    pub async fn start_with_conn_cancel(
+        listen_addr: &str,
+        port: u16,
+        endpoint: &EndpointConfig,
+        conn_cancel: CancellationToken,
+    ) -> Result<Self, ShadowsocksError> {
+        let bind_addr = resolve_bind_addr(listen_addr, port).await?;
         let remote = build_server_addr(&endpoint.host, endpoint.port)?;
         let mut ss_cfg = SsServerConfig::new(
             remote,
@@ -129,25 +297,59 @@ impl ShadowsocksHttpServer {
         .map_err(|e| ShadowsocksError::InvalidServerConfig(e.to_string()))?;
         ss_cfg.set_mode(Mode::TcpOnly);
 
-        let context = Arc::new(ServiceContext::new());
+        let mut connect_opts = ConnectOpts::default();
+        connect_opts.tcp.nodelay = true;
+        connect_opts.tcp.keepalive = Some(Duration::from_secs(30));
+
+        let mut service_ctx = ServiceContext::new();
+        service_ctx.set_connect_opts(connect_opts);
+        let context = Arc::new(service_ctx);
         let mut balancer_builder = PingBalancerBuilder::new(Arc::clone(&context), Mode::TcpOnly);
         balancer_builder.add_server(ServerInstanceConfig::with_server_config(ss_cfg));
         let balancer = balancer_builder.build().await?;
 
-        let http = HttpBuilder::with_context(context, listen_ip, balancer)
-            .build()
-            .await?;
-        let local_addr = http.local_addr()?;
+        let listener = TcpListener::bind(bind_addr).await?;
+        let local_addr = listener.local_addr()?;
+        let handler =
+            HttpConnectionHandler::new(context, balancer, Arc::new(HttpAuthConfig::default()));
 
-        let cancel = CancellationToken::new();
-        let child_cancel = cancel.clone();
+        let accept_cancel = CancellationToken::new();
+        let loop_accept_cancel = accept_cancel.clone();
+        let loop_conn_cancel = conn_cancel.clone();
+
         let task = tokio::spawn(async move {
-            tokio::select! {
-                _ = child_cancel.cancelled() => {}
-                res = http.run() => {
-                    if let Err(err) = res {
-                        let entry = LoggerEntry::new().with_error(err);
-                        error!(entry = entry, "local http proxy exited with error");
+            loop {
+                tokio::select! {
+                    _ = loop_accept_cancel.cancelled() => break,
+                    accepted = listener.accept() => {
+                        match accepted {
+                            Ok((stream, peer_addr)) => {
+                                let _ = stream.set_nodelay(true);
+                                let conn_handler = handler.clone();
+                                let per_conn_cancel = loop_conn_cancel.clone();
+                                tokio::spawn(async move {
+                                    let wrapped = CancellableStream::new(stream, per_conn_cancel.clone());
+                                    if let Err(err) =
+                                        conn_handler.serve_connection(wrapped, peer_addr).await
+                                        && !per_conn_cancel.is_cancelled()
+                                        && !is_benign_http_disconnect(&err)
+                                    {
+                                        let entry = LoggerEntry::new()
+                                            .with_entry("peer", peer_addr.to_string())
+                                            .with_error(err);
+                                        debug!(
+                                            entry = entry,
+                                            "local http client connection closed with error"
+                                        );
+                                    }
+                                });
+                            }
+                            Err(err) => {
+                                let entry = LoggerEntry::new().with_error(err);
+                                warn!(entry = entry, "local http accept error");
+                                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            }
+                        }
                     }
                 }
             }
@@ -160,7 +362,8 @@ impl ShadowsocksHttpServer {
 
         Ok(Self {
             local_addr,
-            cancel,
+            accept_cancel,
+            conn_cancel,
             task,
         })
     }
@@ -169,28 +372,48 @@ impl ShadowsocksHttpServer {
         self.local_addr
     }
 
+    /// Stops accepting new connections AND aborts all active HTTP / `CONNECT` tunnels immediately.
     pub async fn shutdown(self) {
-        self.cancel.cancel();
+        self.accept_cancel.cancel();
+        self.conn_cancel.cancel();
         let _ = self.task.await;
         let entry = LoggerEntry::new().with_entry("addr", self.local_addr.to_string());
         info!(entry = entry, "local http proxy stopped");
     }
+
+    /// Stops only the listener socket (freeing the port for an immediate node hot-swap) while
+    /// allowing existing in-flight tunnels bound to the shared session token to continue until
+    /// they complete or the proxy session is explicitly stopped.
+    pub async fn shutdown_listener_only(self) {
+        self.accept_cancel.cancel();
+        let _ = self.task.await;
+    }
 }
 
-fn parse_listen_addr(host: &str, port: u16) -> Result<ServerAddr, ShadowsocksError> {
-    let trimmed = host.trim();
+fn is_benign_http_disconnect(err: &hyper::Error) -> bool {
+    let text = err.to_string().to_ascii_lowercase();
+    text.contains("connection closed before message completed")
+        || text.contains("broken pipe")
+        || text.contains("connection reset by peer")
+        || text.contains("unexpected end of file")
+        || text.contains("local proxy stopped")
+        || text.contains("half-closed tunnel idle timeout")
+}
+
+async fn resolve_bind_addr(host: &str, port: u16) -> Result<SocketAddr, ShadowsocksError> {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
     if trimmed.is_empty() {
         return Err(ShadowsocksError::InvalidListenAddr(host.to_string()));
     }
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        return Ok(ServerAddr::SocketAddr(SocketAddr::new(ip, port)));
+        return Ok(SocketAddr::new(ip, port));
     }
-    let formatted = if trimmed.contains(':') && !trimmed.starts_with('[') {
-        format!("[{trimmed}]:{port}")
-    } else {
-        format!("{trimmed}:{port}")
-    };
-    ServerAddr::from_str(&formatted).map_err(|_| ShadowsocksError::InvalidListenAddr(formatted))
+    let formatted = format!("{trimmed}:{port}");
+    let first = lookup_host(&formatted)
+        .await
+        .map_err(|_| ShadowsocksError::InvalidListenAddr(formatted.clone()))?
+        .next();
+    first.ok_or(ShadowsocksError::InvalidListenAddr(formatted))
 }
 
 fn build_server_addr(host: &str, port: u16) -> Result<ServerAddr, ShadowsocksError> {
@@ -204,4 +427,66 @@ fn build_server_addr(host: &str, port: u16) -> Result<ServerAddr, ShadowsocksErr
         return Ok(ServerAddr::SocketAddr(SocketAddr::new(ip, port)));
     }
     Ok(ServerAddr::DomainName(trimmed.to_string(), port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn cancellable_stream_reaps_idle_half_closed_socket() {
+        let (server_end, _client_end) = tokio::io::duplex(256);
+        let mut wrapped = CancellableStream::with_half_close_timeout(
+            server_end,
+            CancellationToken::new(),
+            Duration::from_millis(60),
+        );
+
+        // Simulate remote FIN -> shutdown write half toward client, while client keeps write open.
+        wrapped.shutdown().await.expect("shutdown write half");
+        let mut buf = [0u8; 32];
+        let err = tokio::time::timeout(Duration::from_secs(1), wrapped.read(&mut buf))
+            .await
+            .expect("half-close timeout should fire promptly")
+            .expect_err("idle half-closed read must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn cancellable_stream_preserves_active_half_close_upload_and_open_idle_streams() {
+        let (server_end, mut client_end) = tokio::io::duplex(256);
+        let mut wrapped = CancellableStream::with_half_close_timeout(
+            server_end,
+            CancellationToken::new(),
+            Duration::from_millis(120),
+        );
+
+        // 1. Open bidirectional stream (neither side closed) must NOT time out even past 120ms.
+        let mut buf = [0u8; 32];
+        let pending =
+            tokio::time::timeout(Duration::from_millis(180), wrapped.read(&mut buf)).await;
+        assert!(
+            pending.is_err(),
+            "open bidirectional stream must not be reaped by half-close timer"
+        );
+
+        // 2. After write shutdown (half-closed), active client uploads keep resetting the timer.
+        wrapped.shutdown().await.expect("shutdown write half");
+        let writer = tokio::spawn(async move {
+            for chunk in [b"part1", b"part2", b"part3"] {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                client_end.write_all(chunk).await.unwrap();
+            }
+            drop(client_end);
+        });
+
+        let mut received = Vec::new();
+        wrapped
+            .read_to_end(&mut received)
+            .await
+            .expect("active half-close upload must complete cleanly");
+        writer.await.unwrap();
+        assert_eq!(received, b"part1part2part3");
+    }
 }
