@@ -18,11 +18,56 @@ use super::theme::sync_macos_theme;
 use super::traffic_view::TrafficView;
 use super::{Banner, NoticeCallback, SharedController, WindowId};
 
-/// Closes a GPUI window safely outside the synchronous `mouseUp:` event stack:
+/// Brings a GPUI window back to the foreground after an external macOS modal dialog
+/// (`SecurityAgent` admin password prompt, `NSOpenPanel`, etc.) closes. Because ProxyTap
+/// runs as `ActivationPolicy::Accessory` (no Dock icon), macOS otherwise activates the
+/// previous Regular app and buries the Preferences window behind it.
+pub fn restore_window_focus(window: &mut Window, cx: &mut App) {
+    let handle = window.window_handle();
+    bring_window_front_now(window, cx);
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(Duration::from_millis(90))
+            .await;
+        cx.update(|cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                bring_window_front_now(window, cx);
+            });
+        });
+    })
+    .detach();
+}
+
+fn bring_window_front_now(window: &mut Window, cx: &mut App) {
+    cx.activate(true);
+    window.activate_window();
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(rwh) = raw_window_handle::HasWindowHandle::window_handle(window)
+            && let raw_window_handle::RawWindowHandle::AppKit(appkit) = rwh.as_raw()
+        {
+            unsafe {
+                let ns_view: *mut objc2::runtime::AnyObject = appkit.ns_view.as_ptr().cast();
+                if !ns_view.is_null() {
+                    let ns_window: *mut objc2::runtime::AnyObject =
+                        objc2::msg_send![ns_view, window];
+                    if !ns_window.is_null() {
+                        let _: () = objc2::msg_send![
+                            ns_window,
+                            makeKeyAndOrderFront: std::ptr::null_mut::<objc2::runtime::AnyObject>()
+                        ];
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Closes a GPUI window safely outside the synchronous `mouseUp:` / `performClose:` stack:
 /// 1. Next runloop tick: calls `-[NSWindow orderOut:]` so the window hides instantaneously
 ///    and AppKit delivers `windowDidResignKey:` while GPUI still owns the window handle
 ///    (preventing `"handling active status change: window not found"` errors).
-/// 2. 60ms later (invisible to the user): verifies the GPUI window handle is still alive and
+/// 2. 120ms later (invisible to the user): verifies the GPUI window handle is still alive and
 ///    invokes `-[NSWindow close]` to tear down `MacWindow` cleanly.
 pub fn close_window_deferred(window: &mut Window, cx: &mut App) {
     // End any active text input / IME composition cleanly before closing.
@@ -45,11 +90,14 @@ pub fn close_window_deferred(window: &mut Window, cx: &mut App) {
                                 let ns_window: *mut objc2::runtime::AnyObject =
                                     objc2::msg_send![ns_view, window];
                                 if !ns_window.is_null() {
-                                    let _: () = objc2::msg_send![
-                                        ns_window,
-                                        orderOut: std::ptr::null_mut::<objc2::runtime::AnyObject>()
-                                    ];
-                                    addr = Some(ns_window as usize);
+                                    let is_visible: bool = objc2::msg_send![ns_window, isVisible];
+                                    if is_visible {
+                                        let _: () = objc2::msg_send![
+                                            ns_window,
+                                            orderOut: std::ptr::null_mut::<objc2::runtime::AnyObject>()
+                                        ];
+                                        addr = Some(ns_window as usize);
+                                    }
                                 }
                             }
                         }
@@ -60,12 +108,12 @@ pub fn close_window_deferred(window: &mut Window, cx: &mut App) {
 
             if let Some(addr) = ns_window_addr {
                 cx.background_executor()
-                    .timer(Duration::from_millis(60))
+                    .timer(Duration::from_millis(120))
                     .await;
                 cx.update(|cx| {
                     let _ = handle.update(cx, |_, _window, _| unsafe {
                         let ns_window = addr as *mut objc2::runtime::AnyObject;
-                        // Skip closing if the user re-opened and re-showed this window during the 60ms delay.
+                        // Skip closing if the user re-opened and re-showed this window during the delay.
                         let is_visible: bool = objc2::msg_send![ns_window, isVisible];
                         if !is_visible {
                             let _: () = objc2::msg_send![ns_window, close];
@@ -99,6 +147,7 @@ enum WindowContent {
 pub enum WindowTarget {
     Servers,
     Preferences(PrefsTab),
+    PreferencesMitmCa,
     Pac(PacTab),
     Logs,
     Traffic,
@@ -110,7 +159,7 @@ impl WindowTarget {
     pub const fn window_id(&self) -> WindowId {
         match self {
             WindowTarget::Servers => WindowId::Servers,
-            WindowTarget::Preferences(_) => WindowId::Preferences,
+            WindowTarget::Preferences(_) | WindowTarget::PreferencesMitmCa => WindowId::Preferences,
             WindowTarget::Pac(_) => WindowId::Pac,
             WindowTarget::Logs => WindowId::Logs,
             WindowTarget::Traffic => WindowId::Traffic,
@@ -140,6 +189,12 @@ impl WindowShell {
         cx: &mut Context<Self>,
     ) -> Self {
         let win_id = target.window_id();
+        // Intercept native macOS red-button close and Cmd+W so they go through `orderOut:`
+        // before `-[NSWindow close]` tears down GPUI's window handle (avoids `window not found`).
+        window.on_window_should_close(cx, |window, cx| {
+            close_window_deferred(window, cx);
+            false
+        });
         // Sync appearance once on window open (fast atomic no-op if already matched)
         // and observe subsequent Light/Dark transitions without re-entrant refreshes.
         let init_handle = window.window_handle();
@@ -174,6 +229,12 @@ impl WindowShell {
             WindowTarget::Preferences(tab) => WindowContent::Preferences(
                 cx.new(|cx| PrefsView::new(controller.clone(), notice_cb, tab, window, cx)),
             ),
+            WindowTarget::PreferencesMitmCa => WindowContent::Preferences(cx.new(|cx| {
+                let mut v =
+                    PrefsView::new(controller.clone(), notice_cb, PrefsTab::Mitm, window, cx);
+                v.focus_mitm_ca(window, cx);
+                v
+            })),
             WindowTarget::Pac(tab) => WindowContent::Pac(
                 cx.new(|cx| PacRulesView::new(controller.clone(), notice_cb, tab, window, cx)),
             ),
@@ -221,8 +282,14 @@ impl WindowShell {
             }
             (WindowContent::Preferences(view), WindowTarget::Preferences(tab)) => {
                 view.update(cx, |v, cx| {
-                    v.select_tab(tab, cx);
+                    v.select_tab(tab, window, cx);
                     v.reload_from_controller(window, cx);
+                });
+            }
+            (WindowContent::Preferences(view), WindowTarget::PreferencesMitmCa) => {
+                view.update(cx, |v, cx| {
+                    v.reload_from_controller(window, cx);
+                    v.focus_mitm_ca(window, cx);
                 });
             }
             (WindowContent::Preferences(view), _) => {
@@ -268,7 +335,9 @@ impl WindowShell {
         }
         match &self.content {
             WindowContent::Servers(view) => view.update(cx, |_v, cx| cx.notify()),
-            WindowContent::Preferences(view) => view.update(cx, |_v, cx| cx.notify()),
+            WindowContent::Preferences(view) => {
+                view.update(cx, |v, cx| v.sync_language(window, cx))
+            }
             WindowContent::Pac(view) => view.update(cx, |v, cx| v.sync_language(lang, cx)),
             WindowContent::Logs(view) => view.update(cx, |v, cx| v.sync_language(lang, cx)),
             WindowContent::Traffic(view) => view.update(cx, |_v, cx| cx.notify()),

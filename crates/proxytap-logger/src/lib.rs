@@ -118,7 +118,9 @@ impl<W: Send + Write> log::Log for JLogger<W> {
         if !self.enabled(record.metadata()) {
             return;
         }
-        if self.max_level < LevelFilter::Debug && is_benign_local_disconnect(record) {
+        if self.max_level < LevelFilter::Debug
+            && (is_benign_local_disconnect(record) || is_benign_gpui_window_close_race(record))
+        {
             return;
         }
 
@@ -163,6 +165,16 @@ fn is_benign_local_disconnect(record: &log::Record) -> bool {
         || lower.contains("broken pipe")
         || lower.contains("connection reset by peer")
         || lower.contains("unexpected end of file")
+}
+
+/// Upstream `gpui-pre-macos` removes its window handle before calling `-[NSWindow close]`,
+/// which can emit a trailing `windowDidResignKey:` callback for the already-closed window.
+fn is_benign_gpui_window_close_race(record: &log::Record) -> bool {
+    if !record.target().starts_with("gpui") {
+        return false;
+    }
+    let msg = record.args().to_string();
+    msg.contains("handling active status change for window ") && msg.contains("window not found")
 }
 
 pub fn init(writer: impl Write + Send + 'static, level: LevelFilter) -> io::Result<()> {
@@ -303,6 +315,37 @@ mod tests {
             String::from_utf8(debug_buf.lock().unwrap().clone())
                 .unwrap()
                 .contains("connection closed before message completed")
+        );
+    }
+
+    #[test]
+    fn benign_gpui_post_close_active_status_race_is_filtered_at_info_level() {
+        let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let info_logger = JLogger {
+            writer: Arc::clone(&buf),
+            max_level: LevelFilter::Info,
+        };
+
+        let gpui_race = log::Record::builder()
+            .args(format_args!(
+                "handling active status change for window WindowId(2v5): window not found"
+            ))
+            .level(Level::Error)
+            .target("gpui::window")
+            .build();
+        info_logger.log(&gpui_race);
+        assert!(buf.lock().unwrap().is_empty());
+
+        let debug_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let debug_logger = JLogger {
+            writer: Arc::clone(&debug_buf),
+            max_level: LevelFilter::Debug,
+        };
+        debug_logger.log(&gpui_race);
+        assert!(
+            String::from_utf8(debug_buf.lock().unwrap().clone())
+                .unwrap()
+                .contains("window not found")
         );
     }
 }

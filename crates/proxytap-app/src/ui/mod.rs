@@ -3,8 +3,11 @@ pub mod alert_view;
 pub mod i18n;
 pub mod logs_view;
 pub mod pac_rules_view;
+pub mod prefs_mitm;
+pub mod prefs_transparent;
 pub mod prefs_view;
 pub mod servers_view;
+pub mod tag_input;
 pub mod theme;
 pub mod traffic_view;
 pub mod window_shell;
@@ -50,7 +53,7 @@ impl WindowId {
     pub fn default_size(self) -> Size<Pixels> {
         match self {
             WindowId::Servers => size(px(740.), px(450.)),
-            WindowId::Preferences => size(px(620.), px(410.)),
+            WindowId::Preferences => size(px(1000.), px(680.)),
             WindowId::Pac => size(px(860.), px(560.)),
             WindowId::Logs => size(px(980.), px(540.)),
             WindowId::Traffic => size(px(520.), px(300.)),

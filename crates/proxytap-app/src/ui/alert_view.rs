@@ -529,13 +529,26 @@ impl AlertView {
                             .gap_2()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w(px(0.))
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(div().w(px(7.)).h(px(7.)).rounded_full().bg(dot_color))
                                     .child(
-                                        div().text_xs().text_color(theme.muted_foreground).child(
-                                            if self.checking {
+                                        div()
+                                            .flex_shrink_0()
+                                            .w(px(7.))
+                                            .h(px(7.))
+                                            .rounded_full()
+                                            .bg(dot_color),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(if self.checking {
                                                 tr(
                                                     lang,
                                                     "正在启用扩展…若弹出「添加代理配置」请点击「允许」",
@@ -545,12 +558,12 @@ impl AlertView {
                                                 tr(lang, "已检测到批准，正在启动…", "Approved! Starting…")
                                             } else {
                                                 tr(lang, "等待在系统设置中批准…", "Waiting for approval…")
-                                            },
-                                        ),
+                                            }),
                                     ),
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_xs()
                                     .text_color(theme.muted_foreground.opacity(0.8))
                                     .child(tr(lang, "每 2 秒自动检测", "Auto-checking every 2s")),

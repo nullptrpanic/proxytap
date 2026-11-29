@@ -40,32 +40,133 @@ struct RuleConfig: Codable, Equatable {
     }
 }
 
+enum MitmScope: String, Codable, Equatable {
+    case whitelist
+    case allExcept = "all_except"
+}
+
+enum MitmRuleAction: String, Codable, Equatable {
+    case decrypt
+    case bypass
+}
+
+struct MitmRuleConfig: Codable, Equatable {
+    let id: String
+    let name: String
+    let enabled: Bool
+    let apps: [String]
+    let hosts: [String]
+    let action: MitmRuleAction
+}
+
+struct MitmSnapshotConfig: Codable, Equatable {
+    let enabled: Bool
+    let scope: MitmScope
+    let rules: [MitmRuleConfig]
+
+    static let disabled = MitmSnapshotConfig(enabled: false, scope: .whitelist, rules: [])
+
+    init(enabled: Bool, scope: MitmScope = .whitelist, rules: [MitmRuleConfig]) {
+        self.enabled = enabled
+        self.scope = scope
+        self.rules = rules
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        scope = try c.decodeIfPresent(MitmScope.self, forKey: .scope) ?? .whitelist
+        rules = try c.decodeIfPresent([MitmRuleConfig].self, forKey: .rules) ?? []
+    }
+}
+
 struct RuntimeSnapshot: Codable, Equatable {
     let cmd: String
     let proxyActive: Bool
     let mode: ProxyMode
     let localHttpHost: String
     let localHttpPort: UInt16
+    let defaultAction: RuleAction
     let defaultProxyId: String?
     let proxies: [ProxyServerConfig]
     let hostPid: UInt32
     let ssServerHost: String?
     let ssServerPort: UInt16
     let rules: [RuleConfig]
+    let mitm: MitmSnapshotConfig
+    let mitmInternalToken: String?
     let pacProxyDomains: [String]?
     let pacDirectDomains: [String]?
 
     enum CodingKeys: String, CodingKey {
-        case cmd, mode, proxies, rules
+        case cmd, mode, proxies, rules, mitm
         case proxyActive = "proxy_active"
         case localHttpHost = "local_http_host"
         case localHttpPort = "local_http_port"
+        case defaultAction = "default_action"
         case defaultProxyId = "default_proxy_id"
         case hostPid = "host_pid"
         case ssServerHost = "ss_server_host"
         case ssServerPort = "ss_server_port"
+        case mitmInternalToken = "mitm_internal_token"
         case pacProxyDomains = "pac_proxy_domains"
         case pacDirectDomains = "pac_direct_domains"
+    }
+
+    init(
+        cmd: String,
+        proxyActive: Bool,
+        mode: ProxyMode,
+        localHttpHost: String,
+        localHttpPort: UInt16,
+        defaultAction: RuleAction = .proxy,
+        defaultProxyId: String?,
+        proxies: [ProxyServerConfig],
+        hostPid: UInt32,
+        ssServerHost: String?,
+        ssServerPort: UInt16,
+        rules: [RuleConfig],
+        mitm: MitmSnapshotConfig = .disabled,
+        mitmInternalToken: String? = nil,
+        pacProxyDomains: [String]?,
+        pacDirectDomains: [String]?
+    ) {
+        self.cmd = cmd
+        self.proxyActive = proxyActive
+        self.mode = mode
+        self.localHttpHost = localHttpHost
+        self.localHttpPort = localHttpPort
+        self.defaultAction = defaultAction
+        self.defaultProxyId = defaultProxyId
+        self.proxies = proxies
+        self.hostPid = hostPid
+        self.ssServerHost = ssServerHost
+        self.ssServerPort = ssServerPort
+        self.rules = rules
+        self.mitm = mitm
+        self.mitmInternalToken = mitmInternalToken
+        self.pacProxyDomains = pacProxyDomains
+        self.pacDirectDomains = pacDirectDomains
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        cmd = try c.decode(String.self, forKey: .cmd)
+        proxyActive = try c.decode(Bool.self, forKey: .proxyActive)
+        mode = try c.decode(ProxyMode.self, forKey: .mode)
+        localHttpHost = try c.decode(String.self, forKey: .localHttpHost)
+        localHttpPort = try c.decode(UInt16.self, forKey: .localHttpPort)
+        defaultAction = try c.decodeIfPresent(RuleAction.self, forKey: .defaultAction) ?? .proxy
+        defaultProxyId = try c.decodeIfPresent(String.self, forKey: .defaultProxyId)
+        proxies = try c.decodeIfPresent([ProxyServerConfig].self, forKey: .proxies) ?? []
+        hostPid = try c.decode(UInt32.self, forKey: .hostPid)
+        ssServerHost = try c.decodeIfPresent(String.self, forKey: .ssServerHost)
+        ssServerPort = try c.decodeIfPresent(UInt16.self, forKey: .ssServerPort) ?? 0
+        rules = try c.decodeIfPresent([RuleConfig].self, forKey: .rules) ?? []
+        mitm = try c.decodeIfPresent(MitmSnapshotConfig.self, forKey: .mitm) ?? .disabled
+        mitmInternalToken = try c.decodeIfPresent(String.self, forKey: .mitmInternalToken)
+        pacProxyDomains = try c.decodeIfPresent([String].self, forKey: .pacProxyDomains)
+        pacDirectDomains = try c.decodeIfPresent([String].self, forKey: .pacDirectDomains)
     }
 
     static let empty = RuntimeSnapshot(
@@ -74,12 +175,15 @@ struct RuntimeSnapshot: Codable, Equatable {
         mode: .pac,
         localHttpHost: "127.0.0.1",
         localHttpPort: 0,
+        defaultAction: .proxy,
         defaultProxyId: nil,
         proxies: [],
         hostPid: 0,
         ssServerHost: nil,
         ssServerPort: 0,
         rules: [],
+        mitm: .disabled,
+        mitmInternalToken: nil,
         pacProxyDomains: nil,
         pacDirectDomains: nil
     )
@@ -151,6 +255,70 @@ enum IPAddressUtil {
 
     static func isIPLiteral(_ raw: String) -> Bool {
         parseIPv4(raw) != nil || parseIPv6(raw) != nil
+    }
+
+    private static func ipv4OrMapped(_ raw: String) -> UInt32? {
+        if let v4 = parseIPv4(raw) {
+            return v4
+        }
+        if let v6 = parseIPv6(raw),
+           v6[0..<10].allSatisfy({ $0 == 0 }) && v6[10] == 0xFF && v6[11] == 0xFF {
+            return (UInt32(v6[12]) << 24)
+                | (UInt32(v6[13]) << 16)
+                | (UInt32(v6[14]) << 8)
+                | UInt32(v6[15])
+        }
+        return nil
+    }
+
+    private static func compareIPv6(_ a: [UInt8], _ b: [UInt8]) -> Int {
+        for i in 0..<16 {
+            if a[i] < b[i] { return -1 }
+            if a[i] > b[i] { return 1 }
+        }
+        return 0
+    }
+
+    static func ipEquals(_ a: String, _ b: String) -> Bool {
+        if let v4a = ipv4OrMapped(a), let v4b = ipv4OrMapped(b) {
+            return v4a == v4b
+        }
+        if let v6a = parseIPv6(a), let v6b = parseIPv6(b) {
+            return v6a == v6b
+        }
+        return false
+    }
+
+    static func isIPRange(_ raw: String) -> Bool {
+        let parts = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return false }
+        let lhs = String(parts[0])
+        let rhs = String(parts[1])
+        if let s = parseIPv4(lhs), let e = parseIPv4(rhs) {
+            return s <= e
+        }
+        if let s = parseIPv6(lhs), let e = parseIPv6(rhs) {
+            return compareIPv6(s, e) <= 0
+        }
+        return false
+    }
+
+    static func ipRangeContains(_ raw: String, ipString: String) -> Bool {
+        let parts = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return false }
+        let lhs = String(parts[0])
+        let rhs = String(parts[1])
+        if let s = parseIPv4(lhs), let e = parseIPv4(rhs), s <= e {
+            guard let t = ipv4OrMapped(ipString) else { return false }
+            return t >= s && t <= e
+        }
+        if let s = parseIPv6(lhs), let e = parseIPv6(rhs), compareIPv6(s, e) <= 0 {
+            guard let t = parseIPv6(ipString) else { return false }
+            return compareIPv6(t, s) >= 0 && compareIPv6(t, e) <= 0
+        }
+        return false
     }
 
     static func isBuiltinBypassHost(_ raw: String) -> Bool {
@@ -290,23 +458,28 @@ final class RuleEngine {
         }
 
         // Fast path: if macOS already gave us a non-IP `remoteHostname`, evaluate full rules now.
+        let mitmActive = snap.mitm.enabled && isValidProxy(localBuiltinProxy(for: snap))
         if let rawHost = flow.hostname {
             let norm = IPAddressUtil.normalize(rawHost)
             if !norm.isEmpty && !IPAddressUtil.isIPLiteral(norm) {
+                let resolvedFlow = FlowInput(
+                    pid: flow.pid,
+                    appIdentities: flow.appIdentities,
+                    hostname: norm,
+                    remoteIP: flow.remoteIP,
+                    remotePort: flow.remotePort
+                )
                 let decision = evaluateUnlocked(
                     snap: snap,
                     proxySet: proxySet,
                     directSet: directSet,
-                    flow: FlowInput(
-                        pid: flow.pid,
-                        appIdentities: flow.appIdentities,
-                        hostname: norm,
-                        remoteIP: flow.remoteIP,
-                        remotePort: flow.remotePort
-                    )
+                    flow: resolvedFlow
                 )
                 switch decision {
                 case .direct:
+                    if mitmActive && shouldMitmDecryptUnlocked(snap: snap, flow: resolvedFlow) {
+                        return .needsPeek
+                    }
                     return .direct
                 case .block:
                     return .block
@@ -318,6 +491,7 @@ final class RuleEngine {
 
         // Raw-IP flow: check if an explicit Direct or Block rule above any domain-dependent rule
         // already settles the flow without peeking.
+        let mitmNeedsPeek = mitmActive && mitmMightDecryptRawIP(snap: snap, flow: flow)
         for rule in snap.rules where rule.enabled {
             guard matchesApps(rule.apps, identities: flow.appIdentities),
                   matchesPorts(rule.ports, port: flow.remotePort) else {
@@ -327,14 +501,14 @@ final class RuleEngine {
             switch hostKind {
             case .any:
                 switch rule.action {
-                case .direct: return .direct
+                case .direct: return mitmNeedsPeek ? .needsPeek : .direct
                 case .block: return .block
                 case .proxy: return .needsPeek // still peek to extract SNI / HTTP Host for CONNECT
                 }
             case .ipOrCidrOnly:
                 if matchesHosts(rule.hosts, hostname: nil, remoteIP: flow.remoteIP) {
                     switch rule.action {
-                    case .direct: return .direct
+                    case .direct: return mitmNeedsPeek ? .needsPeek : .direct
                     case .block: return .block
                     case .proxy: return .needsPeek
                     }
@@ -345,7 +519,86 @@ final class RuleEngine {
             }
         }
 
+        // No custom domain rule blocked settlement: if Default action is Direct, settle immediately
+        // unless MITM might decrypt TLS on this flow.
+        if snap.defaultAction == .direct {
+            return mitmNeedsPeek ? .needsPeek : .direct
+        }
+        if snap.defaultAction == .block {
+            return .block
+        }
+
         return .needsPeek
+    }
+
+    func shouldMitmDecrypt(_ flow: FlowInput) -> Bool {
+        lock.lock()
+        let snap = snapshot
+        lock.unlock()
+        return shouldMitmDecryptUnlocked(snap: snap, flow: flow)
+    }
+
+    func localBuiltinProxy() -> ResolvedProxy? {
+        lock.lock()
+        let snap = snapshot
+        lock.unlock()
+        let proxy = localBuiltinProxy(for: snap)
+        return isValidProxy(proxy) ? proxy : nil
+    }
+
+    func mitmInternalToken() -> String? {
+        lock.lock()
+        let token = snapshot.mitmInternalToken
+        lock.unlock()
+        guard let token, !token.isEmpty else { return nil }
+        return token
+    }
+
+    private func localBuiltinProxy(for snap: RuntimeSnapshot) -> ResolvedProxy {
+        ResolvedProxy(
+            host: snap.localHttpHost.trimmingCharacters(in: .whitespaces),
+            port: snap.localHttpPort,
+            username: nil,
+            password: nil,
+            isLocalBuiltin: true
+        )
+    }
+
+    private func shouldMitmDecryptUnlocked(snap: RuntimeSnapshot, flow: FlowInput) -> Bool {
+        guard snap.proxyActive, snap.mitm.enabled else { return false }
+        if isSelfProcess(flow: flow, hostPid: snap.hostPid) {
+            return false
+        }
+        for rule in snap.mitm.rules where rule.enabled {
+            if matchesApps(rule.apps, identities: flow.appIdentities)
+                && matchesHosts(rule.hosts, hostname: flow.hostname, remoteIP: flow.remoteIP) {
+                return rule.action == .decrypt
+            }
+        }
+        return false
+    }
+
+    private func mitmMightDecryptRawIP(snap: RuntimeSnapshot, flow: FlowInput) -> Bool {
+        guard snap.proxyActive, snap.mitm.enabled else { return false }
+        if isSelfProcess(flow: flow, hostPid: snap.hostPid) {
+            return false
+        }
+        for rule in snap.mitm.rules where rule.enabled {
+            guard matchesApps(rule.apps, identities: flow.appIdentities) else { continue }
+            switch classifyHostPatterns(rule.hosts) {
+            case .any:
+                return rule.action == .decrypt
+            case .ipOrCidrOnly:
+                if matchesHosts(rule.hosts, hostname: nil, remoteIP: flow.remoteIP) {
+                    return rule.action == .decrypt
+                }
+            case .containsDomain:
+                if rule.action == .decrypt {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     func evaluateFull(_ flow: FlowInput) -> RuleDecision {
@@ -388,21 +641,18 @@ final class RuleEngine {
                 }
             }
         }
-        // 4. Lowest-priority default fallback rule.
-        let defaultTarget = resolveProxy(snap: snap, proxyId: nil)
-        guard isValidProxy(defaultTarget) else {
+        // 4. Lowest-priority default fallback rule (decoupled from system proxy PAC/Global/Manual mode).
+        switch snap.defaultAction {
+        case .direct:
             return .direct
-        }
-        switch snap.mode {
-        case .global, .manual:
-            return .proxy(defaultTarget)
-        case .pac:
-            guard let host = flow.hostname else {
+        case .block:
+            return .block
+        case .proxy:
+            let defaultTarget = resolveProxy(snap: snap, proxyId: nil)
+            guard isValidProxy(defaultTarget) else {
                 return .direct
             }
-            return pacShouldProxy(host: host, proxySet: proxySet, directSet: directSet)
-                ? .proxy(defaultTarget)
-                : .direct
+            return .proxy(defaultTarget)
         }
     }
 
@@ -431,7 +681,7 @@ final class RuleEngine {
         !proxy.host.isEmpty && proxy.port > 0
     }
 
-    private func isBuiltinBypass(flow: FlowInput, hostPid: UInt32) -> Bool {
+    private func isSelfProcess(flow: FlowInput, hostPid: UInt32) -> Bool {
         if hostPid > 0, let pid = flow.pid, pid == pid_t(hostPid) {
             return true
         }
@@ -445,6 +695,13 @@ final class RuleEngine {
                     return true
                 }
             }
+        }
+        return false
+    }
+
+    private func isBuiltinBypass(flow: FlowInput, hostPid: UInt32) -> Bool {
+        if isSelfProcess(flow: flow, hostPid: hostPid) {
+            return true
         }
         if let ip = flow.remoteIP, IPAddressUtil.isBuiltinBypassHost(ip) {
             return true
@@ -469,8 +726,8 @@ final class RuleEngine {
             return .any
         }
         for raw in patterns {
-            let pat = IPAddressUtil.normalize(raw)
-            if pat.contains("/") || IPAddressUtil.isIPLiteral(pat) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.contains("/") || IPAddressUtil.isIPLiteral(trimmed) || IPAddressUtil.isIPRange(trimmed) {
                 continue
             }
             return .containsDomain
@@ -539,31 +796,29 @@ final class RuleEngine {
         }
 
         for raw in patterns {
-            let pat = IPAddressUtil.normalize(raw)
-            if pat.isEmpty || pat == "*" { return true }
-            if pat.contains("/") {
-                if let ip = ipCandidate, IPAddressUtil.cidrContains(pat, ipString: ip) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed == "*" { return true }
+            if trimmed.contains("/") {
+                if let ip = ipCandidate, IPAddressUtil.cidrContains(trimmed, ipString: ip) {
                     return true
                 }
                 continue
             }
-            if IPAddressUtil.isIPLiteral(pat) {
-                if let ip = ipCandidate, ip == pat {
+            if IPAddressUtil.isIPRange(trimmed) {
+                if let ip = ipCandidate, IPAddressUtil.ipRangeContains(trimmed, ipString: ip) {
                     return true
                 }
                 continue
             }
+            if IPAddressUtil.isIPLiteral(trimmed) {
+                if let ip = ipCandidate, IPAddressUtil.ipEquals(trimmed, ip) {
+                    return true
+                }
+                continue
+            }
+            let pat = IPAddressUtil.normalize(trimmed)
             if let host = normHost {
-                if pat.hasPrefix("*.") {
-                    let suffix = String(pat.dropFirst(2))
-                    if host == suffix || host.hasSuffix("." + suffix) {
-                        return true
-                    }
-                } else if pat.contains("*") {
-                    if wildcardMatch(pattern: pat, text: host) {
-                        return true
-                    }
-                } else if host == pat || host.hasSuffix("." + pat) {
+                if wildcardMatch(pattern: pat, text: host) {
                     return true
                 }
             }
@@ -571,7 +826,7 @@ final class RuleEngine {
         return false
     }
 
-    private func pacShouldProxy(host: String, proxySet: Set<String>, directSet: Set<String>) -> Bool {
+    func pacShouldProxy(host: String, proxySet: Set<String>, directSet: Set<String>) -> Bool {
         let h = IPAddressUtil.normalize(host)
         if h.isEmpty || !h.contains(".") || IPAddressUtil.isBuiltinBypassHost(h) || IPAddressUtil.isIPLiteral(h) {
             return false

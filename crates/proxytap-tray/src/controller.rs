@@ -8,17 +8,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chrono::Local;
 use proxytap_core::pac::{
     CompiledRules, CompiledRulesDetailed, compile_rules, compile_rules_detailed, decode_gfwlist,
-    generate_pac,
+    generate_pac_with_mitm,
 };
-use proxytap_core::{CoreError, EngineStartSpec, EngineStatus, ProxyEngine};
+use proxytap_core::{
+    CoreError, EngineStartSpec, EngineStatus, MitmPacRoutePolicy, MitmRuntime, ProxyEngine,
+};
 use proxytap_daemon::{DaemonStatus, SysProxyClient, SysProxyError};
 use proxytap_logger::{
     FileLogHandle, LOG_FILE_NAME, LoggerEntry, error, info, resolve_log_dir, warn,
 };
+use proxytap_mitm::{CaError, MitmCaManager, MitmConfig, MitmRuleAction};
 use proxytap_transparent::{
-    NoopTransparentProxyBackend, ResolvedProxyEndpoint, TransparentError, TransparentMode,
-    TransparentProxyBackend, TransparentProxyServer, TransparentRule, TransparentRuntimeSnapshot,
-    TransparentStatus,
+    NoopTransparentProxyBackend, ResolvedProxyEndpoint, TransparentAction, TransparentError,
+    TransparentMode, TransparentProxyBackend, TransparentProxyServer, TransparentRule,
+    TransparentRuntimeSnapshot, TransparentStatus,
 };
 use thiserror::Error;
 
@@ -44,6 +47,8 @@ pub enum ControllerError {
     SysProxy(#[from] SysProxyError),
     #[error("{0}")]
     Transparent(#[from] TransparentError),
+    #[error("{0}")]
+    MitmCa(#[from] CaError),
     #[error("读取或清理日志失败：{0}")]
     LogIo(#[from] std::io::Error),
     #[error("控制器状态锁异常")]
@@ -107,6 +112,7 @@ impl SysProxyBackend for RealSysProxyBackend {
 struct CachedPac {
     listen_addr: String,
     http_port: u16,
+    mitm_hash: u64,
     pac_script: String,
     proxy_domains: Vec<String>,
     direct_domains: Vec<String>,
@@ -177,6 +183,8 @@ pub struct TrayAppController<
     engine: Arc<E>,
     sysproxy: Arc<B>,
     transparent: Arc<T>,
+    mitm_ca: Arc<MitmCaManager>,
+    mitm_internal_token: String,
     log_handle: Option<FileLogHandle>,
     /// Set once `shutdown()` begins; prevents any in-flight or subsequent background task
     /// from re-enabling the proxy engine, system proxy, or transparent proxy extension.
@@ -216,18 +224,27 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         log_handle: Option<FileLogHandle>,
     ) -> Result<Self, ControllerError> {
         let mut config = store.load()?;
+        let mitm_ca = Arc::new(MitmCaManager::new(store.app_support_dir().clone()));
+        let mitm_internal_token = uuid::Uuid::new_v4().simple().to_string();
         let mut cached_pac = None;
         if config.pac.rule_count == 0
             && let Ok(text) = decode_gfwlist(&store.read_gfwlist_b64())
         {
             let compiled = compile_rules(&text, &store.read_user_rules());
-            let pac_script = generate_pac(&compiled, &config.http.listen_addr, config.http.port);
+            let pac_script = generate_pac_with_mitm(
+                &compiled,
+                Some(&config.mitm),
+                &config.http.listen_addr,
+                config.http.port,
+            );
             let rule_count = compiled.rule_count();
             let pac_rev = hash_compiled_pac(&compiled);
+            let mitm_hash = hash_mitm_config(&config.mitm);
             config.pac.rule_count = rule_count;
             cached_pac = Some(CachedPac {
                 listen_addr: config.http.listen_addr.clone(),
                 http_port: config.http.port,
+                mitm_hash,
                 pac_script,
                 proxy_domains: compiled.proxy_domains.into_iter().collect(),
                 direct_domains: compiled.direct_domains.into_iter().collect(),
@@ -240,6 +257,8 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             engine,
             sysproxy,
             transparent,
+            mitm_ca,
+            mitm_internal_token,
             log_handle,
             shutting_down: AtomicBool::new(false),
             op_lock: Mutex::new(()),
@@ -290,6 +309,39 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         self.engine.status()
     }
 
+    pub fn mitm_ca(&self) -> Arc<MitmCaManager> {
+        Arc::clone(&self.mitm_ca)
+    }
+
+    pub fn create_mitm_runtime(&self) -> Arc<MitmRuntime> {
+        let cfg = self.config();
+        let rt = MitmRuntime::new(
+            Arc::clone(&self.mitm_ca),
+            cfg.mitm.clone(),
+            self.mitm_internal_token.clone(),
+        );
+        rt.update_pac_policy(self.build_mitm_pac_policy(&cfg));
+        rt
+    }
+
+    fn build_mitm_pac_policy(&self, cfg: &Config) -> MitmPacRoutePolicy {
+        if cfg.mode == ProxyMode::Pac && cfg.uses_system_proxy() {
+            let cached = self.get_or_compile_pac(cfg);
+            MitmPacRoutePolicy::PacSplit {
+                proxy_domains: cached.proxy_domains.into_iter().collect(),
+                direct_domains: cached.direct_domains.into_iter().collect(),
+            }
+        } else {
+            MitmPacRoutePolicy::AlwaysProxy
+        }
+    }
+
+    fn sync_engine_mitm_state(&self, cfg: &Config) {
+        self.engine.update_mitm_config(cfg.mitm.clone());
+        self.engine
+            .update_mitm_pac_policy(self.build_mitm_pac_policy(cfg));
+    }
+
     pub fn tray_snapshot(&self) -> TraySnapshot {
         let Ok(guard) = self.state.lock() else {
             return TraySnapshot::default();
@@ -306,16 +358,16 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             })
             .collect();
         let selected_server_label = cfg.selected().map(ServerConfig::display_label);
+        let uses_sysproxy = cfg.uses_system_proxy();
         TraySnapshot {
             enabled: cfg.enabled,
             mode: cfg.mode,
+            system_proxy_enabled: uses_sysproxy,
             language: cfg.language,
-            helper_needs_approval: cfg.enabled
-                && cfg.mode != ProxyMode::Manual
-                && guard.helper_needs_approval,
+            helper_needs_approval: cfg.enabled && uses_sysproxy && guard.helper_needs_approval,
             transparent_enabled: cfg.transparent.enabled,
             transparent_status: guard.transparent_status.clone(),
-            mitm_enabled: cfg.transparent.mitm_enabled,
+            mitm_enabled: cfg.mitm.enabled,
             servers,
             selected_server_label,
             http_listen_addr: cfg.http.listen_addr.clone(),
@@ -545,6 +597,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                 },
             )?;
             let epoch = self.state.lock().map(|g| g.transparent_epoch).unwrap_or(0);
+            self.sync_engine_mitm_state(&cfg);
             on_local_ready();
 
             if cfg.enabled && !self.is_shutting_down() {
@@ -553,7 +606,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                     if let Ok(mut guard) = self.state.lock() {
                         guard.sysproxy_applied = false;
                     }
-                } else {
+                } else if cfg.uses_system_proxy() {
                     self.apply_system_proxy_for_mode(mode, &cfg);
                     if self.is_shutting_down() {
                         let _ = self.sysproxy.clear_if_approved();
@@ -574,6 +627,60 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             }
         };
         self.run_transparent_follow_up(tp_follow_up);
+        Ok(())
+    }
+
+    pub fn set_system_proxy_enabled(&self, enabled: bool) -> Result<(), ControllerError> {
+        self.set_system_proxy_enabled_with_progress(enabled, || {})
+    }
+
+    pub fn set_system_proxy_enabled_with_progress<F: FnOnce()>(
+        &self,
+        enabled: bool,
+        on_local_ready: F,
+    ) -> Result<(), ControllerError> {
+        if self.is_shutting_down() {
+            return Ok(());
+        }
+        let _op = self
+            .op_lock
+            .lock()
+            .map_err(|_| ControllerError::LockPoisoned)?;
+        if self.is_shutting_down() {
+            return Ok(());
+        }
+        let (cfg, _) = self.save_and_commit(
+            |cfg| {
+                cfg.system_proxy_enabled = enabled;
+                if enabled && cfg.mode == ProxyMode::Manual {
+                    cfg.mode = ProxyMode::Pac;
+                }
+                Ok(())
+            },
+            |guard, _| {
+                if !enabled {
+                    guard.helper_needs_approval = false;
+                }
+            },
+        )?;
+        self.sync_engine_mitm_state(&cfg);
+        on_local_ready();
+
+        if cfg.enabled && !self.is_shutting_down() {
+            if cfg.uses_system_proxy() {
+                self.apply_system_proxy_for_mode(cfg.mode, &cfg);
+                if self.is_shutting_down() {
+                    let _ = self.sysproxy.clear_if_approved();
+                    return Ok(());
+                }
+            } else {
+                let _ = self.sysproxy.clear_if_approved();
+                if let Ok(mut guard) = self.state.lock() {
+                    guard.sysproxy_applied = false;
+                    guard.helper_needs_approval = false;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -755,7 +862,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                 prev_cfg.http != next_cfg.http || prev_cfg.pac.port != next_cfg.pac.port;
             if next_cfg.enabled && network_changed && !self.is_shutting_down() {
                 self.start_engine_or_rollback(&next_cfg)?;
-                if next_cfg.mode != ProxyMode::Manual && !self.is_shutting_down() {
+                if next_cfg.uses_system_proxy() && !self.is_shutting_down() {
                     self.apply_system_proxy_for_mode(next_cfg.mode, &next_cfg);
                     if self.is_shutting_down() {
                         let _ = self.sysproxy.clear_if_approved();
@@ -780,6 +887,124 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_all_preferences(
+        &self,
+        language: AppLanguage,
+        http: HttpConfig,
+        pac: PacConfig,
+        log_dir: Option<String>,
+        log_max_size_mb: u64,
+        launch_at_login: bool,
+        default_action: TransparentAction,
+        default_proxy_id: Option<String>,
+        proxies: Vec<TransparentProxyServer>,
+        mut rules: Vec<TransparentRule>,
+        mitm: MitmConfig,
+    ) -> Result<(), ControllerError> {
+        if self.is_shutting_down() {
+            return Ok(());
+        }
+        let tp_follow_up = {
+            let _op = self
+                .op_lock
+                .lock()
+                .map_err(|_| ControllerError::LockPoisoned)?;
+            if self.is_shutting_down() {
+                return Ok(());
+            }
+            let normalized_log_dir = log_dir
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            let valid_proxy =
+                |id: &str| !id.is_empty() && id != "local" && proxies.iter().any(|p| p.id == id);
+            let sanitized_default = default_proxy_id.filter(|id| valid_proxy(id));
+            for rule in &mut rules {
+                rule.proxy_id = rule.proxy_id.take().filter(|id| valid_proxy(id));
+            }
+
+            let (next_cfg, (prev_cfg, http_changed, mitm_changed)) = self.save_and_commit(
+                |cfg| {
+                    let prev = cfg.clone();
+                    let http_changed = prev.http != http;
+                    let mitm_changed = prev.mitm != mitm;
+                    cfg.language = language;
+                    cfg.http = http;
+                    cfg.pac.port = pac.port;
+                    cfg.pac.gfwlist_url = pac.gfwlist_url;
+                    cfg.log_dir = normalized_log_dir;
+                    cfg.log_max_size_mb = log_max_size_mb;
+                    cfg.launch_at_login = launch_at_login;
+                    cfg.transparent.default_action = default_action;
+                    cfg.transparent.default_proxy_id = sanitized_default;
+                    cfg.transparent.proxies = proxies;
+                    cfg.transparent.rules = rules;
+                    cfg.transparent.mitm_enabled = mitm.enabled;
+                    cfg.mitm = mitm;
+                    Ok((prev, http_changed, mitm_changed))
+                },
+                |guard, &(_, http_changed, mitm_changed)| {
+                    if http_changed || mitm_changed {
+                        guard.cached_pac = None;
+                    }
+                },
+            )?;
+            let _ = http_changed;
+            let epoch = self.state.lock().map(|g| g.transparent_epoch).unwrap_or(0);
+
+            if prev_cfg.launch_at_login != next_cfg.launch_at_login
+                && let Err(err) = self.sysproxy.set_login_item(next_cfg.launch_at_login)
+            {
+                let entry = LoggerEntry::new().with_error(&err);
+                warn!(entry = entry, "failed to update login item");
+            }
+
+            if let Some(handle) = &self.log_handle {
+                let dir = resolve_log_dir(next_cfg.log_dir.as_deref());
+                handle.set_config(dir, next_cfg.log_max_size_bytes())?;
+            }
+
+            let network_changed =
+                prev_cfg.http != next_cfg.http || prev_cfg.pac.port != next_cfg.pac.port;
+            let transparent_changed = prev_cfg.transparent != next_cfg.transparent;
+
+            if mitm_changed {
+                self.engine.update_mitm_config(next_cfg.mitm.clone());
+            }
+
+            if next_cfg.enabled && network_changed && !self.is_shutting_down() {
+                self.start_engine_or_rollback(&next_cfg)?;
+                if next_cfg.uses_system_proxy() && !self.is_shutting_down() {
+                    self.apply_system_proxy_for_mode(next_cfg.mode, &next_cfg);
+                    if self.is_shutting_down() {
+                        let _ = self.sysproxy.clear_if_approved();
+                        self.engine.stop();
+                        return Ok(());
+                    }
+                }
+            } else if next_cfg.enabled && mitm_changed && !self.is_shutting_down() {
+                self.hot_reload_pac_for_mitm_locked(&next_cfg);
+            }
+
+            if next_cfg.enabled
+                && next_cfg.transparent.enabled
+                && (network_changed || transparent_changed || mitm_changed)
+                && !self.is_shutting_down()
+            {
+                TransparentFollowUp::Sync {
+                    cfg: Box::new(next_cfg),
+                    force_pac: false,
+                    epoch,
+                }
+            } else {
+                TransparentFollowUp::None
+            }
+        };
+        self.run_transparent_follow_up(tp_follow_up);
+        Ok(())
+    }
+
     pub fn get_user_rules(&self) -> String {
         self.store.read_user_rules()
     }
@@ -789,7 +1014,12 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         let gfwlist_text = decode_gfwlist(&self.store.read_gfwlist_b64()).unwrap_or_default();
         let user_rules = self.store.read_user_rules();
         let detailed = compile_rules_detailed(&gfwlist_text, &user_rules);
-        let pac_js = generate_pac(&detailed.compiled, &cfg.http.listen_addr, cfg.http.port);
+        let pac_js = generate_pac_with_mitm(
+            &detailed.compiled,
+            Some(&cfg.mitm),
+            &cfg.http.listen_addr,
+            cfg.http.port,
+        );
         let pac_url = format!("http://127.0.0.1:{}/proxy.pac", cfg.pac.port);
         (detailed, pac_js, pac_url)
     }
@@ -836,8 +1066,12 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         &self,
         updated_timestamp: Option<String>,
     ) -> Result<(usize, TransparentFollowUp), ControllerError> {
-        let cfg_http = self.config().http;
-        let fresh = self.compile_pac_fresh(&cfg_http.listen_addr, cfg_http.port);
+        let cfg_snap = self.config();
+        let fresh = self.compile_pac_fresh(
+            &cfg_snap.http.listen_addr,
+            cfg_snap.http.port,
+            &cfg_snap.mitm,
+        );
         let pac_js = fresh.pac_script.clone();
         let rule_count = fresh.rule_count;
 
@@ -856,7 +1090,9 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         let epoch = self.state.lock().map(|g| g.transparent_epoch).unwrap_or(0);
 
         self.engine.update_pac_script(pac_js);
+        self.sync_engine_mitm_state(&updated_cfg);
         if updated_cfg.enabled
+            && updated_cfg.uses_system_proxy()
             && updated_cfg.mode == ProxyMode::Pac
             && !self.is_shutting_down()
             && self.sysproxy.daemon_status() == DaemonStatus::Enabled
@@ -879,19 +1115,39 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         Ok((rule_count, tp))
     }
 
+    fn hot_reload_pac_for_mitm_locked(&self, cfg: &Config) {
+        let fresh = self.compile_pac_fresh(&cfg.http.listen_addr, cfg.http.port, &cfg.mitm);
+        let pac_js = fresh.pac_script.clone();
+        if let Ok(mut guard) = self.state.lock() {
+            guard.cached_pac = Some(fresh);
+        }
+        self.engine.update_pac_script(pac_js);
+        self.sync_engine_mitm_state(cfg);
+        if cfg.enabled
+            && cfg.uses_system_proxy()
+            && cfg.mode == ProxyMode::Pac
+            && !self.is_shutting_down()
+            && self.sysproxy.daemon_status() == DaemonStatus::Enabled
+        {
+            let _ = self
+                .sysproxy
+                .apply_pac(&pac_url_with_timestamp(cfg.pac.port));
+        }
+    }
+
     /// Refreshes helper approval status (and transparent status only when relevant) WITHOUT
     /// holding `op_lock`, so opening the menu never stalls a subsequent toggle or server switch.
     pub fn refresh_helper_status(&self) {
         if self.is_shutting_down() {
             return;
         }
-        let (enabled, mode, was_pending, query_tp) = {
+        let (enabled, uses_sysproxy, was_pending, query_tp) = {
             let Ok(guard) = self.state.lock() else {
                 return;
             };
             (
                 guard.config.enabled,
-                guard.config.mode,
+                guard.config.uses_system_proxy(),
                 guard.helper_needs_approval,
                 should_query_transparent(
                     guard.config.transparent.enabled,
@@ -922,7 +1178,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             return;
         }
 
-        if !enabled || mode == ProxyMode::Manual {
+        if !enabled || !uses_sysproxy {
             if let Ok(mut guard) = self.state.lock() {
                 guard.helper_needs_approval = false;
             }
@@ -945,7 +1201,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                         return;
                     };
                     if !guard.config.enabled
-                        || guard.config.mode == ProxyMode::Manual
+                        || !guard.config.uses_system_proxy()
                         || !guard.helper_needs_approval
                     {
                         return;
@@ -1145,22 +1401,66 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
     }
 
     pub fn set_mitm_enabled(&self, enabled: bool) -> Result<(), ControllerError> {
-        let _op = self
-            .op_lock
-            .lock()
-            .map_err(|_| ControllerError::LockPoisoned)?;
-        self.save_and_commit(
-            |cfg| {
-                cfg.transparent.mitm_enabled = enabled;
-                Ok(())
-            },
-            |_, _| {},
-        )?;
+        if self.is_shutting_down() {
+            return Ok(());
+        }
+        let tp_follow_up = {
+            let _op = self
+                .op_lock
+                .lock()
+                .map_err(|_| ControllerError::LockPoisoned)?;
+            if self.is_shutting_down() {
+                return Ok(());
+            }
+            let (next_cfg, _) = self.save_and_commit(
+                |cfg| {
+                    cfg.mitm.enabled = enabled;
+                    cfg.transparent.mitm_enabled = enabled;
+                    Ok(())
+                },
+                |guard, _| {
+                    guard.cached_pac = None;
+                },
+            )?;
+            let epoch = self.state.lock().map(|g| g.transparent_epoch).unwrap_or(0);
+            self.engine.update_mitm_config(next_cfg.mitm.clone());
+            if next_cfg.enabled && !self.is_shutting_down() {
+                self.hot_reload_pac_for_mitm_locked(&next_cfg);
+                if next_cfg.transparent.enabled {
+                    TransparentFollowUp::Sync {
+                        cfg: Box::new(next_cfg),
+                        force_pac: false,
+                        epoch,
+                    }
+                } else {
+                    TransparentFollowUp::None
+                }
+            } else {
+                TransparentFollowUp::None
+            }
+        };
+        self.run_transparent_follow_up(tp_follow_up);
         Ok(())
+    }
+
+    /// Detects the corner case where MITM is currently enabled but the Root CA was deleted
+    /// from Keychain Access / disk or had its trust revoked. When detected, automatically
+    /// disables MITM across config, live engine, PAC, and Transparent Proxy and returns `true`.
+    pub fn verify_mitm_ca_or_disable(&self) -> bool {
+        if self.is_shutting_down() || !self.config().mitm.enabled {
+            return false;
+        }
+        if self.mitm_ca.check_trust_status() == proxytap_mitm::CaTrustStatus::Trusted {
+            return false;
+        }
+        warn!("MITM root CA was removed or untrusted; automatically disabling MITM decryption");
+        let _ = self.set_mitm_enabled(false);
+        true
     }
 
     pub fn save_transparent_config(
         &self,
+        default_action: TransparentAction,
         default_proxy_id: Option<String>,
         proxies: Vec<TransparentProxyServer>,
         mut rules: Vec<TransparentRule>,
@@ -1186,6 +1486,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
 
             let (next_cfg, _) = self.save_and_commit(
                 |cfg| {
+                    cfg.transparent.default_action = default_action;
                     cfg.transparent.default_proxy_id = sanitized_default;
                     cfg.transparent.proxies = proxies;
                     cfg.transparent.rules = rules;
@@ -1258,8 +1559,8 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             .lock()
             .map(|guard| {
                 let clear_sys = guard.sysproxy_applied
-                    || (guard.config.enabled && guard.config.mode != ProxyMode::Manual)
-                    || (engine_running && guard.config.mode != ProxyMode::Manual);
+                    || (guard.config.enabled && guard.config.uses_system_proxy())
+                    || (engine_running && guard.config.uses_system_proxy());
                 let stop_tp = should_stop_transparent(
                     guard.config.transparent.enabled,
                     &guard.transparent_status,
@@ -1294,6 +1595,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
     }
 
     fn start_engine_or_rollback(&self, cfg: &Config) -> Result<(), ControllerError> {
+        self.sync_engine_mitm_state(cfg);
         let spec = self.build_start_spec(cfg)?;
         if let Err(err) = self.engine.start(&spec) {
             return Err(self.rollback_after_engine_failure(err)?);
@@ -1364,30 +1666,34 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
     }
 
     fn get_or_compile_pac(&self, cfg: &Config) -> CachedPac {
+        let mitm_hash = hash_mitm_config(&cfg.mitm);
         if let Ok(guard) = self.state.lock()
             && let Some(cached) = &guard.cached_pac
             && cached.listen_addr == cfg.http.listen_addr
             && cached.http_port == cfg.http.port
+            && cached.mitm_hash == mitm_hash
         {
             return cached.clone();
         }
-        let compiled = self.compile_pac_fresh(&cfg.http.listen_addr, cfg.http.port);
+        let compiled = self.compile_pac_fresh(&cfg.http.listen_addr, cfg.http.port, &cfg.mitm);
         if let Ok(mut guard) = self.state.lock() {
             guard.cached_pac = Some(compiled.clone());
         }
         compiled
     }
 
-    fn compile_pac_fresh(&self, listen_addr: &str, http_port: u16) -> CachedPac {
+    fn compile_pac_fresh(&self, listen_addr: &str, http_port: u16, mitm: &MitmConfig) -> CachedPac {
         let gfwlist_text = decode_gfwlist(&self.store.read_gfwlist_b64()).unwrap_or_default();
         let user_rules = self.store.read_user_rules();
         let compiled = compile_rules(&gfwlist_text, &user_rules);
-        let pac_script = generate_pac(&compiled, listen_addr, http_port);
+        let pac_script = generate_pac_with_mitm(&compiled, Some(mitm), listen_addr, http_port);
         let rule_count = compiled.rule_count();
         let pac_rev = hash_compiled_pac(&compiled);
+        let mitm_hash = hash_mitm_config(mitm);
         CachedPac {
             listen_addr: listen_addr.to_string(),
             http_port,
+            mitm_hash,
             pac_script,
             proxy_domains: compiled.proxy_domains.into_iter().collect(),
             direct_domains: compiled.direct_domains.into_iter().collect(),
@@ -1400,7 +1706,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         if self.is_shutting_down() {
             return;
         }
-        if mode == ProxyMode::Manual {
+        if !cfg.uses_system_proxy() || mode == ProxyMode::Manual {
             if let Ok(mut guard) = self.state.lock() {
                 guard.helper_needs_approval = false;
             }
@@ -1585,18 +1891,39 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             mode: TransparentMode::from(cfg.mode),
             local_http_host: cfg.effective_http_connect_host().to_string(),
             local_http_port: cfg.http.port,
+            default_action: cfg.transparent.default_action,
             default_proxy_id: cfg.transparent.default_proxy_id.clone(),
             proxies: cfg.transparent.proxies.clone(),
             host_pid: std::process::id(),
             ss_server_host,
             ss_server_port,
             rules: cfg.transparent.rules.clone(),
+            mitm: cfg.mitm.clone(),
+            mitm_internal_token: Some(self.mitm_internal_token.clone()),
             pac_proxy_domains: include_pac.then_some(cached.proxy_domains),
             pac_direct_domains: include_pac.then_some(cached.direct_domains),
         };
 
         (snapshot, pac_rev)
     }
+}
+
+fn hash_mitm_config(mitm: &MitmConfig) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    mitm.enabled.hash(&mut hasher);
+    mitm.rules.len().hash(&mut hasher);
+    for r in &mitm.rules {
+        r.id.hash(&mut hasher);
+        r.enabled.hash(&mut hasher);
+        r.apps.hash(&mut hasher);
+        r.hosts.hash(&mut hasher);
+        let act_tag: u8 = match r.action {
+            MitmRuleAction::Decrypt => 0,
+            MitmRuleAction::Bypass => 1,
+        };
+        act_tag.hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 fn hash_compiled_pac(compiled: &CompiledRules) -> u64 {

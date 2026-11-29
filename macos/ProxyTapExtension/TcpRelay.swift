@@ -58,7 +58,12 @@ final class RelayRegistry {
 /// `flow.readData` calls.
 final class RelaySession {
     enum Mode {
-        case fastPathProxy(target: ResolvedProxy, targetHost: String)
+        case fastPathProxy(
+            target: ResolvedProxy,
+            targetHost: String,
+            appIdentities: [String],
+            internalToken: String?
+        )
         case peekAndRoute(baseInput: FlowInput, ruleEngine: RuleEngine)
     }
 
@@ -144,9 +149,15 @@ final class RelaySession {
                     return
                 }
                 switch self.mode {
-                case .fastPathProxy(let target, let targetHost):
+                case .fastPathProxy(let target, let targetHost, let appIdentities, let internalToken):
                     self.routeResolved = true
-                    self.connectViaHttpProxy(target: target, connectHost: targetHost)
+                    self.connectViaHttpProxy(
+                        target: target,
+                        connectHost: targetHost,
+                        appIdentities: appIdentities,
+                        internalToken: internalToken,
+                        internalRoute: "proxy"
+                    )
                 case .peekAndRoute:
                     self.startPeekPhase()
                 }
@@ -276,16 +287,43 @@ final class RelaySession {
         case .block:
             teardown(error: NSError(domain: NEAppProxyErrorDomain, code: NEAppProxyFlowError.refused.rawValue))
         case .direct:
-            connectDirect()
+            let looksLikeTls = peekBuffer.count >= 2 && peekBuffer[0] == 0x16 && peekBuffer[1] == 0x03
+            if looksLikeTls,
+               ruleEngine.shouldMitmDecrypt(fullInput),
+               let localProxy = ruleEngine.localBuiltinProxy(),
+               let token = ruleEngine.mitmInternalToken() {
+                let connectHost = resolvedHost ?? remoteIP
+                connectViaHttpProxy(
+                    target: localProxy,
+                    connectHost: connectHost,
+                    appIdentities: baseInput.appIdentities,
+                    internalToken: token,
+                    internalRoute: "direct"
+                )
+            } else {
+                connectDirect()
+            }
         case .proxy(let target):
             let connectHost = extractedHost ?? remoteIP
-            connectViaHttpProxy(target: target, connectHost: connectHost)
+            connectViaHttpProxy(
+                target: target,
+                connectHost: connectHost,
+                appIdentities: baseInput.appIdentities,
+                internalToken: target.isLocalBuiltin ? ruleEngine.mitmInternalToken() : nil,
+                internalRoute: "proxy"
+            )
         }
     }
 
     // MARK: - Outbound Connections (HTTP CONNECT or Direct)
 
-    private func connectViaHttpProxy(target: ResolvedProxy, connectHost: String) {
+    private func connectViaHttpProxy(
+        target: ResolvedProxy,
+        connectHost: String,
+        appIdentities: [String],
+        internalToken: String?,
+        internalRoute: String
+    ) {
         activeTargetDesc = "proxy(\(target.host):\(target.port))->\(connectHost):\(remotePort)"
         guard let nwPort = Network.NWEndpoint.Port(rawValue: target.port) else {
             teardown(error: NSError(domain: NEAppProxyErrorDomain, code: NEAppProxyFlowError.invalidArgument.rawValue))
@@ -303,7 +341,13 @@ final class RelaySession {
             guard let self = self else { return }
             switch state {
             case .ready:
-                self.sendHttpConnectHandshake(target: target, connectHost: connectHost)
+                self.sendHttpConnectHandshake(
+                    target: target,
+                    connectHost: connectHost,
+                    appIdentities: appIdentities,
+                    internalToken: internalToken,
+                    internalRoute: internalRoute
+                )
             case .waiting(let err):
                 if Self.isFastFailWaitingError(err) {
                     Self.logger.warning("proxy connect fast-failed (\(self.activeTargetDesc, privacy: .public)): \(err.localizedDescription, privacy: .public)")
@@ -321,7 +365,13 @@ final class RelaySession {
         conn.start(queue: queue)
     }
 
-    private func sendHttpConnectHandshake(target: ResolvedProxy, connectHost: String) {
+    private func sendHttpConnectHandshake(
+        target: ResolvedProxy,
+        connectHost: String,
+        appIdentities: [String],
+        internalToken: String?,
+        internalRoute: String
+    ) {
         guard let conn = connection, !closed else { return }
         let formattedHost = connectHost.contains(":") && !connectHost.hasPrefix("[")
             ? "[\(connectHost)]"
@@ -333,6 +383,14 @@ final class RelaySession {
             let creds = "\(user):\(pass)"
             if let credData = creds.data(using: .utf8) {
                 req += "Proxy-Authorization: Basic \(credData.base64EncodedString())\r\n"
+            }
+        }
+        if target.isLocalBuiltin, let token = internalToken, !token.isEmpty {
+            req += "X-ProxyTap-Token: \(token)\r\n"
+            req += "X-ProxyTap-Route: \(internalRoute)\r\n"
+            let sanitizedApps = Self.sanitizeHeaderAppList(appIdentities)
+            if !sanitizedApps.isEmpty {
+                req += "X-ProxyTap-App: \(sanitizedApps)\r\n"
             }
         }
         req += "\r\n"
@@ -399,6 +457,25 @@ final class RelaySession {
         let parts = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
         guard parts.count >= 2 else { return false }
         return parts[0].hasPrefix("HTTP/") && parts[1] == "200"
+    }
+
+    private static func sanitizeHeaderAppList(_ identities: [String]) -> String {
+        var cleaned: [String] = []
+        var totalLen = 0
+        for raw in identities {
+            let trimmed = raw
+                .replacingOccurrences(of: "\r", with: "")
+                .replacingOccurrences(of: "\n", with: "")
+                .replacingOccurrences(of: "|", with: "_")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            if totalLen + trimmed.count + 1 > 512 || cleaned.count >= 16 {
+                break
+            }
+            cleaned.append(trimmed)
+            totalLen += trimmed.count + 1
+        }
+        return cleaned.joined(separator: "|")
     }
 
     private func connectDirect() {

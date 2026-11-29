@@ -1,13 +1,13 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, Hsla, Window, WindowAppearance, px, rgb};
+use gpui_kit::{App, Hsla, Window, WindowAppearance, px, rgb, rgba};
 
 // 0 = uninitialized, 1 = light applied, 2 = dark applied
 static APPLIED_MODE: AtomicU8 = AtomicU8::new(0);
 
 /// Synchronizes GPUI theme with macOS Light/Dark appearance and applies
-/// ShadowsocksX-NG / native macOS colors and comfortable typography.
+/// native macOS Sequoia colors, refined soft borders, and crisp compact typography.
 /// No-ops if the resolved mode is already applied to avoid redundant window refreshes.
 pub fn sync_macos_theme(window: Option<&mut Window>, cx: &mut App) {
     let appearance = window
@@ -30,10 +30,9 @@ pub fn sync_macos_theme(window: Option<&mut Window>, cx: &mut App) {
     };
     Theme::change(target_mode, window, cx);
     Theme::update(cx, |theme| {
-        // Keep GPUI's standard 16px rem scale so `.text_sm()` is a crisp 14px,
-        // `.text_xs()` is 12px, and Medium buttons/inputs match native macOS controls.
-        theme.font_size = px(16.);
-        theme.mono_font_size = px(13.);
+        // Native macOS desktop control typography (13–14px controls, crisp 12px captions).
+        theme.font_size = px(14.);
+        theme.mono_font_size = px(12.5);
         theme.radius = px(6.);
         theme.radius_lg = px(8.);
 
@@ -43,19 +42,19 @@ pub fn sync_macos_theme(window: Option<&mut Window>, cx: &mut App) {
             let blue_active: Hsla = rgb(0x006CE0).into();
             let white: Hsla = rgb(0xFFFFFF).into();
 
-            theme.colors.background = rgb(0x1E1E22).into();
+            theme.colors.background = rgb(0x1C1C20).into();
             theme.colors.foreground = rgb(0xF5F5F7).into();
-            theme.colors.sidebar = rgb(0x26262C).into();
+            theme.colors.sidebar = rgb(0x232329).into();
             theme.colors.sidebar_foreground = rgb(0xF5F5F7).into();
-            theme.colors.border = rgb(0x3C3C46).into();
-            theme.colors.input = rgb(0x3C3C46).into();
-            theme.colors.popover = rgb(0x2A2A31).into();
+            theme.colors.border = rgb(0x34343E).into();
+            theme.colors.input = rgb(0x3D3D49).into();
+            theme.colors.popover = rgb(0x282830).into();
             theme.colors.popover_foreground = rgb(0xF5F5F7).into();
-            theme.colors.secondary = rgb(0x34343D).into();
+            theme.colors.secondary = rgb(0x32323C).into();
             theme.colors.secondary_foreground = rgb(0xF5F5F7).into();
-            theme.colors.muted = rgb(0x2C2C34).into();
-            theme.colors.muted_foreground = rgb(0xA1A1AE).into();
-            theme.colors.accent = rgb(0x3A3A46).into();
+            theme.colors.muted = rgb(0x2A2A32).into();
+            theme.colors.muted_foreground = rgb(0x9A9AA6).into();
+            theme.colors.accent = rgb(0x383844).into();
             theme.colors.accent_foreground = rgb(0xFFFFFF).into();
 
             theme.colors.primary = blue;
@@ -69,14 +68,14 @@ pub fn sync_macos_theme(window: Option<&mut Window>, cx: &mut App) {
             theme.colors.ring = blue;
 
             // Sleek borderless macOS table palette (soft hairlines, subtle zebra rows).
-            theme.colors.table = rgb(0x1E1E22).into();
-            theme.colors.table_head = rgb(0x25252B).into();
-            theme.colors.table_head_foreground = rgb(0xA1A1AE).into();
-            theme.colors.table_even = rgb(0x232329).into();
-            theme.colors.table_hover = rgb(0x2E2E37).into();
+            theme.colors.table = rgb(0x1C1C20).into();
+            theme.colors.table_head = rgb(0x232329).into();
+            theme.colors.table_head_foreground = rgb(0x9A9AA6).into();
+            theme.colors.table_even = rgb(0x212127).into();
+            theme.colors.table_hover = rgb(0x2C2C35).into();
             theme.colors.table_active = rgb(0x173152).into();
             theme.colors.table_active_border = blue;
-            theme.colors.table_row_border = rgb(0x2B2B33).into();
+            theme.colors.table_row_border = rgb(0x2A2A32).into();
         } else {
             let blue: Hsla = rgb(0x007AFF).into();
             let blue_hover: Hsla = rgb(0x0066D6).into();
@@ -85,17 +84,17 @@ pub fn sync_macos_theme(window: Option<&mut Window>, cx: &mut App) {
 
             theme.colors.background = rgb(0xFFFFFF).into();
             theme.colors.foreground = rgb(0x1D1D1F).into();
-            theme.colors.sidebar = rgb(0xF2F2F7).into();
+            theme.colors.sidebar = rgb(0xF5F5F7).into();
             theme.colors.sidebar_foreground = rgb(0x1D1D1F).into();
-            theme.colors.border = rgb(0xD2D2D7).into();
-            theme.colors.input = rgb(0xC6C6CC).into();
+            theme.colors.border = rgb(0xE2E2E8).into();
+            theme.colors.input = rgb(0xD4D4DC).into();
             theme.colors.popover = rgb(0xFFFFFF).into();
             theme.colors.popover_foreground = rgb(0x1D1D1F).into();
-            theme.colors.secondary = rgb(0xE8E8ED).into();
+            theme.colors.secondary = rgb(0xECECF1).into();
             theme.colors.secondary_foreground = rgb(0x1D1D1F).into();
-            theme.colors.muted = rgb(0xF2F2F7).into();
-            theme.colors.muted_foreground = rgb(0x636366).into();
-            theme.colors.accent = rgb(0xDFDFE7).into();
+            theme.colors.muted = rgb(0xF3F3F6).into();
+            theme.colors.muted_foreground = rgb(0x6E6E73).into();
+            theme.colors.accent = rgb(0xE5E5EC).into();
             theme.colors.accent_foreground = rgb(0x1D1D1F).into();
 
             theme.colors.primary = blue;
@@ -110,12 +109,12 @@ pub fn sync_macos_theme(window: Option<&mut Window>, cx: &mut App) {
 
             theme.colors.table = rgb(0xFFFFFF).into();
             theme.colors.table_head = rgb(0xF5F5F7).into();
-            theme.colors.table_head_foreground = rgb(0x636366).into();
+            theme.colors.table_head_foreground = rgb(0x6E6E73).into();
             theme.colors.table_even = rgb(0xFAFAFC).into();
             theme.colors.table_hover = rgb(0xEFEFF5).into();
             theme.colors.table_active = rgb(0xE6F1FF).into();
             theme.colors.table_active_border = blue;
-            theme.colors.table_row_border = rgb(0xECECF0).into();
+            theme.colors.table_row_border = rgb(0xEFEFF3).into();
         }
     });
     APPLIED_MODE.store(mode_tag, Ordering::Relaxed);
@@ -149,11 +148,10 @@ pub fn json_syntax_colors(is_dark: bool) -> JsonSyntaxColors {
     }
 }
 
-/// Elevated pill background color for selected tabs so active tabs pop cleanly
-/// against `theme.sidebar` in both Light and Dark appearances.
+/// Elevated pill background for selected top-level Preferences tabs.
 pub fn active_tab_bg(is_dark: bool) -> Hsla {
     if is_dark {
-        rgb(0x3D3D49).into()
+        rgb(0x363642).into()
     } else {
         rgb(0xFFFFFF).into()
     }
@@ -162,8 +160,78 @@ pub fn active_tab_bg(is_dark: bool) -> Hsla {
 /// Subtle hover background for unselected tabs.
 pub fn hover_tab_bg(is_dark: bool) -> Hsla {
     if is_dark {
-        rgb(0x31313B).into()
+        rgb(0x2D2D37).into()
     } else {
-        rgb(0xE5E5EC).into()
+        rgb(0xEAEAF0).into()
+    }
+}
+
+/// Soft inset track background for macOS-style segmented controls.
+pub fn segmented_track_bg(is_dark: bool) -> Hsla {
+    if is_dark {
+        rgb(0x18181D).into()
+    } else {
+        rgb(0xEBEBF0).into()
+    }
+}
+
+/// Elevated thumb background inside a segmented control (paired with `.shadow_xs()`).
+pub fn segmented_active_bg(is_dark: bool) -> Hsla {
+    if is_dark {
+        rgb(0x383845).into()
+    } else {
+        rgb(0xFFFFFF).into()
+    }
+}
+
+/// Subtle recessed section card background on the main detail canvas.
+pub fn section_card_bg(is_dark: bool) -> Hsla {
+    if is_dark {
+        rgb(0x23232A).into()
+    } else {
+        rgb(0xF8F8FA).into()
+    }
+}
+
+/// Elevated list/detail card surface (pure white in Light, lifted charcoal in Dark).
+pub fn elevated_card_bg(is_dark: bool) -> Hsla {
+    if is_dark {
+        rgb(0x282830).into()
+    } else {
+        rgb(0xFFFFFF).into()
+    }
+}
+
+/// Ultra-subtle hairline border for cards & chips without harsh wireframe lines.
+pub fn soft_border(is_dark: bool) -> Hsla {
+    if is_dark {
+        rgba(0xFFFFFF18).into()
+    } else {
+        rgba(0x00000014).into()
+    }
+}
+
+/// Soft neutral pill background (borderless chips & tags).
+pub fn soft_pill_bg(is_dark: bool) -> Hsla {
+    if is_dark {
+        rgba(0xFFFFFF14).into()
+    } else {
+        rgba(0x0000000C).into()
+    }
+}
+
+pub fn success_color(is_dark: bool) -> Hsla {
+    if is_dark {
+        rgb(0x30D158).into()
+    } else {
+        rgb(0x248A3D).into()
+    }
+}
+
+pub fn warning_color(is_dark: bool) -> Hsla {
+    if is_dark {
+        rgb(0xFF9F0A).into()
+    } else {
+        rgb(0xC26600).into()
     }
 }

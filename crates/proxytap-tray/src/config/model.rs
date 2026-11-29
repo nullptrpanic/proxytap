@@ -1,5 +1,6 @@
 use proxytap_core::pac::effective_connect_host;
 use proxytap_core::{EndpointConfig, ShadowsocksCipher};
+use proxytap_mitm::MitmConfig;
 use proxytap_transparent::{TransparentConfig, TransparentMode};
 use serde::{Deserialize, Serialize};
 
@@ -120,6 +121,10 @@ pub struct Config {
     pub enabled: bool,
     #[serde(default)]
     pub mode: ProxyMode,
+    /// Independent toggle controlling whether ProxyTap applies PAC / Global mode to macOS System Proxy.
+    /// Can coexist with Transparent Proxy, or both can be off to run only the local HTTP proxy port.
+    #[serde(default = "default_true")]
+    pub system_proxy_enabled: bool,
     #[serde(default)]
     pub language: AppLanguage,
     #[serde(default)]
@@ -138,6 +143,8 @@ pub struct Config {
     pub launch_at_login: bool,
     #[serde(default)]
     pub transparent: TransparentConfig,
+    #[serde(default)]
+    pub mitm: MitmConfig,
 }
 
 impl Default for Config {
@@ -145,6 +152,7 @@ impl Default for Config {
         Self {
             enabled: false,
             mode: ProxyMode::Pac,
+            system_proxy_enabled: true,
             language: AppLanguage::Zh,
             selected_server: None,
             servers: Vec::new(),
@@ -154,11 +162,16 @@ impl Default for Config {
             log_max_size_mb: default_log_max_size_mb(),
             launch_at_login: false,
             transparent: TransparentConfig::default(),
+            mitm: MitmConfig::default(),
         }
     }
 }
 
 impl Config {
+    pub fn uses_system_proxy(&self) -> bool {
+        self.system_proxy_enabled && self.mode != ProxyMode::Manual
+    }
+
     pub fn selected(&self) -> Option<&ServerConfig> {
         let id = self.selected_server.as_deref()?;
         self.servers.iter().find(|s| s.id == id)
@@ -199,6 +212,10 @@ fn default_pac_port() -> u16 {
 
 fn default_gfwlist_url() -> String {
     DEFAULT_GFWLIST_URL.to_string()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_log_max_size_mb() -> u64 {

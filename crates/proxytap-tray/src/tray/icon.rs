@@ -52,12 +52,16 @@ pub fn power_symbol(enabled: bool) -> Option<Retained<NSImage>> {
     })
 }
 
-pub fn transparent_proxy_symbol() -> Option<Retained<NSImage>> {
-    sf_symbol_template("network")
+pub fn proxy_mode_symbol() -> Option<Retained<NSImage>> {
+    sf_symbol_template("arrow.triangle.branch")
 }
 
-pub fn mitm_symbol() -> Option<Retained<NSImage>> {
-    sf_symbol_template("lock.shield")
+pub fn system_proxy_symbol() -> Option<Retained<NSImage>> {
+    sf_symbol_template("globe")
+}
+
+pub fn transparent_proxy_symbol() -> Option<Retained<NSImage>> {
+    sf_symbol_template("network")
 }
 
 pub fn traffic_panel_symbol() -> Option<Retained<NSImage>> {

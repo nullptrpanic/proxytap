@@ -7,8 +7,12 @@ pub use config::{
     SsUrlError, parse_ss_url,
 };
 pub use controller::{ControllerError, RealSysProxyBackend, SysProxyBackend, TrayAppController};
+pub use proxytap_mitm::{
+    CaError, CaInfo, CaTrustStatus, MitmCaManager, MitmConfig, MitmRule, MitmRuleAction, MitmScope,
+};
 pub use proxytap_transparent::{
     NoopTransparentProxyBackend, RealTransparentProxyBackend, ResolvedProxyEndpoint,
-    TransparentConfig, TransparentError, TransparentProxyBackend, TransparentStatus,
+    TransparentAction, TransparentConfig, TransparentError, TransparentProxyBackend,
+    TransparentStatus,
 };
 pub use tray::{TrayController, TrayEvent, TrayServerItem, TraySnapshot};

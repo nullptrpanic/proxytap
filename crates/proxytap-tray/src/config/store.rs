@@ -9,7 +9,7 @@ use proxytap_core::pac::BUNDLED_GFWLIST_B64;
 use proxytap_logger::{LoggerEntry, error};
 use thiserror::Error;
 
-use super::Config;
+use super::{Config, ProxyMode};
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -63,8 +63,34 @@ impl ConfigStore {
             return Ok(Config::default());
         }
         let raw = fs::read_to_string(&path)?;
+        let raw_obj = serde_json::from_str::<serde_json::Value>(&raw).ok();
         match serde_json::from_str::<Config>(&raw) {
-            Ok(cfg) => Ok(cfg),
+            Ok(mut cfg) => {
+                // Migrate legacy configs smoothly:
+                // 1) Older `"mode": "manual"` without `system_proxy_enabled` -> PAC mode with system proxy off.
+                let has_sysproxy_key = raw_obj
+                    .as_ref()
+                    .and_then(|v| v.get("system_proxy_enabled"))
+                    .is_some();
+                if cfg.mode == ProxyMode::Manual && !has_sysproxy_key {
+                    cfg.system_proxy_enabled = false;
+                    cfg.mode = ProxyMode::Pac;
+                }
+                // 2) Older `transparent.mitm_enabled` without top-level `mitm` -> migrate enabled flag.
+                let has_mitm_key = raw_obj.as_ref().and_then(|v| v.get("mitm")).is_some();
+                if !has_mitm_key && cfg.transparent.mitm_enabled {
+                    cfg.mitm.enabled = true;
+                }
+                // 3) Upgrade older configs that had empty MITM rules (before starter rules existed)
+                // once while respecting users who explicitly delete all rules (`rules_initialized`).
+                if !cfg.mitm.rules_initialized {
+                    if cfg.mitm.rules.is_empty() {
+                        cfg.mitm.rules = proxytap_mitm::MitmConfig::default_rules();
+                    }
+                    cfg.mitm.rules_initialized = true;
+                }
+                Ok(cfg)
+            }
             Err(err) => {
                 let ts = Local::now().format("%Y%m%d-%H%M%S");
                 let backup = self.app_support_dir.join(format!("config.json.bak-{ts}"));

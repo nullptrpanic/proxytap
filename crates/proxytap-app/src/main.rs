@@ -72,13 +72,20 @@ fn main() {
     let sysproxy = Arc::new(RealSysProxyBackend::new());
     let transparent = Arc::new(RealTransparentProxyBackend::new());
     let controller: SharedController = Arc::new(
-        TrayAppController::with_transparent(store, engine, sysproxy, transparent, log_handle)
-            .expect("init controller"),
+        TrayAppController::with_transparent(
+            store,
+            Arc::clone(&engine),
+            sysproxy,
+            transparent,
+            log_handle,
+        )
+        .expect("init controller"),
     );
+    engine.attach_mitm_runtime(controller.create_mitm_runtime());
 
     let app_controller = Arc::clone(&controller);
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             sync_macos_theme(None, cx);
@@ -98,21 +105,54 @@ fn main() {
             // Reconcile proxy state off the main thread on launch so startup is always instant.
             let launch_ctrl = Arc::clone(&app_controller);
             let launch_tray = Rc::clone(&tray);
+            let launch_windows = Rc::clone(&windows);
             cx.spawn(async move |cx| {
                 let task_ctrl = Arc::clone(&launch_ctrl);
-                let res = cx
+                let (res, ca_revoked) = cx
                     .background_executor()
-                    .spawn(async move { task_ctrl.reconcile_on_launch() })
+                    .spawn(async move {
+                        let res = task_ctrl.reconcile_on_launch();
+                        let revoked = task_ctrl.verify_mitm_ca_or_disable();
+                        (res, revoked)
+                    })
                     .await;
                 if let Err(err) = res {
                     let entry = LoggerEntry::new().with_error(err);
                     error!(entry = entry, "launch reconciliation failed");
                 }
-                cx.update(|_cx| {
+                cx.update(|cx| {
                     launch_tray
                         .borrow_mut()
                         .update(&launch_ctrl.tray_snapshot());
+                    if ca_revoked {
+                        notify_mitm_ca_revoked(&launch_ctrl, &launch_tray, &launch_windows, cx);
+                    }
                 });
+            })
+            .detach();
+
+            // Lightweight watchdog: only active while MITM is enabled; checks in-process (~1ms)
+            // whether the Root CA was removed or untrusted in Keychain Access and auto-disables MITM.
+            let watch_ctrl = Arc::clone(&app_controller);
+            let watch_tray = Rc::clone(&tray);
+            let watch_windows = Rc::clone(&windows);
+            cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(5)).await;
+                    if !watch_ctrl.config().mitm.enabled {
+                        continue;
+                    }
+                    let task_ctrl = Arc::clone(&watch_ctrl);
+                    let revoked = cx
+                        .background_executor()
+                        .spawn(async move { task_ctrl.verify_mitm_ca_or_disable() })
+                        .await;
+                    if revoked {
+                        cx.update(|cx| {
+                            notify_mitm_ca_revoked(&watch_ctrl, &watch_tray, &watch_windows, cx);
+                        });
+                    }
+                }
             })
             .detach();
 
@@ -489,6 +529,75 @@ fn handle_tray_event(
             })
             .detach();
         }
+        TrayEvent::ToggleSystemProxy => {
+            let target_enabled = !controller.tray_snapshot().system_proxy_enabled;
+            let bg_ctrl = Arc::clone(controller);
+            let bg_ctrl_task = Arc::clone(controller);
+            let bg_tray = Rc::clone(tray);
+            let bg_windows = Rc::clone(windows);
+            let (ready_tx, ready_rx) = async_channel::bounded::<()>(1);
+
+            let fast_ctrl = Arc::clone(controller);
+            let fast_tray = Rc::clone(tray);
+            cx.spawn(async move |cx| {
+                if ready_rx.recv().await.is_ok() {
+                    cx.update(|cx| {
+                        let snapshot = fast_ctrl.tray_snapshot();
+                        fast_tray.borrow_mut().update(&snapshot);
+                        let lang = snapshot.language;
+                        let toast = if !target_enabled {
+                            tr(lang, "系统代理已关闭", "System Proxy Turned Off")
+                        } else if !snapshot.enabled {
+                            tr(
+                                lang,
+                                "系统代理已开启（开启代理主开关后自动生效）",
+                                "System Proxy armed (activates when ProxyTap turns on)",
+                            )
+                        } else {
+                            tr(lang, "系统代理已开启", "System Proxy Turned On")
+                        };
+                        show_hud_toast(toast, cx);
+                    });
+                }
+            })
+            .detach();
+
+            cx.spawn(async move |cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        bg_ctrl_task.set_system_proxy_enabled_with_progress(
+                            target_enabled,
+                            move || {
+                                let _ = ready_tx.try_send(());
+                            },
+                        )
+                    })
+                    .await;
+                cx.update(|cx| {
+                    let snapshot = bg_ctrl.tray_snapshot();
+                    let lang = snapshot.language;
+                    bg_tray.borrow_mut().update(&snapshot);
+                    if let Err(err) = res {
+                        open_or_focus_window(
+                            WindowTarget::Alert(AlertKind::general_error(
+                                "切换系统代理状态失败",
+                                "Failed to Toggle System Proxy",
+                                "保存或应用系统代理状态时发生错误，详情如下。",
+                                "An error occurred while updating System Proxy state.",
+                                format_controller_error(lang, &err),
+                            )),
+                            None,
+                            &bg_ctrl,
+                            &bg_tray,
+                            &bg_windows,
+                            cx,
+                        );
+                    }
+                });
+            })
+            .detach();
+        }
         TrayEvent::ToggleTransparentProxy => {
             let snap = controller.tray_snapshot();
             let target_enabled = if matches!(
@@ -567,59 +676,6 @@ fn handle_tray_event(
                         Err(err) => {
                             open_or_focus_window(
                                 WindowTarget::Alert(AlertKind::transparent_error(
-                                    format_controller_error(lang, &err),
-                                )),
-                                None,
-                                &bg_ctrl,
-                                &bg_tray,
-                                &bg_windows,
-                                cx,
-                            );
-                        }
-                    }
-                });
-            })
-            .detach();
-        }
-        TrayEvent::ToggleMitm => {
-            let target_enabled = !controller.config().transparent.mitm_enabled;
-            let bg_ctrl = Arc::clone(controller);
-            let bg_ctrl_task = Arc::clone(controller);
-            let bg_tray = Rc::clone(tray);
-            let bg_windows = Rc::clone(windows);
-            cx.spawn(async move |cx| {
-                let res = cx
-                    .background_executor()
-                    .spawn(async move { bg_ctrl_task.set_mitm_enabled(target_enabled) })
-                    .await;
-                cx.update(|cx| {
-                    let snapshot = bg_ctrl.tray_snapshot();
-                    let lang = snapshot.language;
-                    bg_tray.borrow_mut().update(&snapshot);
-                    match res {
-                        Ok(()) => {
-                            let toast = if target_enabled {
-                                tr(
-                                    lang,
-                                    "中间人 (MITM) 预留开关已开启（暂不执行 TLS 劫持）",
-                                    "MITM placeholder enabled (no TLS interception yet)",
-                                )
-                            } else {
-                                tr(
-                                    lang,
-                                    "中间人 (MITM) 预留开关已关闭",
-                                    "MITM placeholder disabled",
-                                )
-                            };
-                            show_hud_toast(toast, cx);
-                        }
-                        Err(err) => {
-                            open_or_focus_window(
-                                WindowTarget::Alert(AlertKind::general_error(
-                                    "保存 MITM 开关失败",
-                                    "Failed to Save MITM Setting",
-                                    "写入配置时发生错误，详情如下。",
-                                    "An error occurred while saving the MITM preference.",
                                     format_controller_error(lang, &err),
                                 )),
                                 None,
@@ -741,7 +797,10 @@ fn open_or_focus_window(
     let sync_windows = Rc::clone(windows);
     let on_tray_sync: Rc<dyn Fn(&mut App)> = Rc::new(move |cx| {
         sync_tray.borrow_mut().update(&sync_ctrl.tray_snapshot());
-        sync_all_open_windows(&sync_windows, cx);
+        let windows_for_defer = Rc::clone(&sync_windows);
+        cx.defer(move |cx| {
+            sync_all_open_windows(&windows_for_defer, cx);
+        });
     });
 
     let logs_ctrl = Arc::clone(controller);
@@ -779,6 +838,41 @@ fn open_or_focus_window(
             error!(entry = entry, "failed to open window");
         }
     }
+}
+
+fn notify_mitm_ca_revoked(
+    controller: &SharedController,
+    tray: &Rc<RefCell<TrayController>>,
+    windows: &WindowMap,
+    cx: &mut App,
+) {
+    let snapshot = controller.tray_snapshot();
+    let lang = snapshot.language;
+    tray.borrow_mut().update(&snapshot);
+    show_hud_toast(
+        tr(
+            lang,
+            "根证书已失效，中间人解密已自动关闭",
+            "Root CA removed — MITM turned off",
+        ),
+        cx,
+    );
+    open_or_focus_window(
+        WindowTarget::PreferencesMitmCa,
+        Some(Banner {
+            text: tr(
+                lang,
+                "检测到 ProxyTap 根证书已被删除或取消信任，中间人解密开关已自动关闭，请重新安装并信任根证书。",
+                "ProxyTap Root CA was removed or untrusted. MITM decryption has been automatically turned off — please reinstall and trust the Root CA.",
+            )
+            .to_string(),
+            is_error: true,
+        }),
+        controller,
+        tray,
+        windows,
+        cx,
+    );
 }
 
 fn sync_all_open_windows(windows: &WindowMap, cx: &mut App) {

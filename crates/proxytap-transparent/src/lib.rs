@@ -16,7 +16,11 @@ pub use backend::{
     NoopTransparentProxyBackend, RealTransparentProxyBackend, TransparentError,
     TransparentProxyBackend,
 };
-pub use matcher::{FlowContext, MatchDecision, evaluate_flow, is_builtin_bypass_host};
+pub use matcher::{
+    DetailedMatchResult, FlowContext, HostTokenError, HostTokenKind, MatchDecision,
+    RuleMatchOrigin, classify_host_token, evaluate_flow, evaluate_flow_detailed,
+    is_builtin_bypass_host, split_rule_tokens, validate_app_token,
+};
 pub use model::{
     ResolvedProxyEndpoint, TransparentAction, TransparentConfig, TransparentMode,
     TransparentProxyServer, TransparentRule, TransparentRuntimeSnapshot, TransparentStatus,

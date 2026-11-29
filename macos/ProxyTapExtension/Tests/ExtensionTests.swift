@@ -174,24 +174,65 @@ func runRuleEngineTests() {
         "Dangling proxy_id falls back to dynamic local HTTP proxy"
     )
 
-    // PAC fallback: google.com -> proxy, cn.google.com -> direct, baidu.com -> direct
+    // Default fallback is completely decoupled from system proxy mode (PAC/Global/Manual)
+    // and always routes unmatched traffic to the configured default proxy (local port 2087).
     assertEqual(
         engine.evaluateFull(FlowInput(pid: 123, appIdentities: ["curl"], hostname: "www.google.com", remoteIP: "142.250.1.1", remotePort: 443)),
         .proxy(ResolvedProxy(host: "127.0.0.1", port: 2087, username: nil, password: nil, isLocalBuiltin: true)),
-        "PAC proxy domain"
-    )
-    assertEqual(
-        engine.evaluateFull(FlowInput(pid: 123, appIdentities: ["curl"], hostname: "cn.google.com", remoteIP: "142.250.1.1", remotePort: 443)),
-        .direct,
-        "PAC direct exception beats proxy domain"
+        "Unmatched domain uses default proxy"
     )
     assertEqual(
         engine.evaluateFull(FlowInput(pid: 123, appIdentities: ["curl"], hostname: "baidu.com", remoteIP: "110.242.68.66", remotePort: 443)),
-        .direct,
-        "PAC unmatched domain goes direct"
+        .proxy(ResolvedProxy(host: "127.0.0.1", port: 2087, username: nil, password: nil, isLocalBuiltin: true)),
+        "Unmatched domain in PAC mode still uses default proxy (decoupled)"
     )
 
-    // Incremental update omitting PAC domains keeps cached PAC domains AND updates Manual mode
+    // Pre-peek fast path settles direct IP range rules without peeking
+    let rangeSnap = RuntimeSnapshot(
+        cmd: "update_config",
+        proxyActive: true,
+        mode: .pac,
+        localHttpHost: "127.0.0.1",
+        localHttpPort: 2087,
+        defaultAction: .direct,
+        defaultProxyId: nil,
+        proxies: [],
+        hostPid: 9999,
+        ssServerHost: nil,
+        ssServerPort: 0,
+        rules: [
+            RuleConfig(
+                id: "r-range-direct",
+                name: "Direct IP Range",
+                enabled: true,
+                apps: ["*"],
+                hosts: ["1.1.1.1-2.2.2.2"],
+                ports: [],
+                action: .direct,
+                proxyId: nil
+            )
+        ],
+        pacProxyDomains: nil,
+        pacDirectDomains: nil
+    )
+    engine.update(snapshot: rangeSnap)
+    assertEqual(
+        engine.evaluatePrePeek(FlowInput(pid: 123, appIdentities: ["curl"], hostname: nil, remoteIP: "1.2.3.4", remotePort: 443)),
+        .direct,
+        "Pre-peek settles direct IP range without peeking"
+    )
+    assertEqual(
+        engine.evaluatePrePeek(FlowInput(pid: 123, appIdentities: ["curl"], hostname: nil, remoteIP: "8.8.8.8", remotePort: 443)),
+        .direct,
+        "Pre-peek settles Direct default action immediately when no domain custom rules exist"
+    )
+    assertEqual(
+        engine.evaluateFull(FlowInput(pid: 123, appIdentities: ["curl"], hostname: "unmatched.cn", remoteIP: "8.8.8.8", remotePort: 443)),
+        .direct,
+        "Default action Direct lets unmatched flows bypass proxy"
+    )
+
+    // Dynamic local HTTP port update applies cleanly to default proxy
     let manualSnap = RuntimeSnapshot(
         cmd: "update_config",
         proxyActive: true,
@@ -211,7 +252,7 @@ func runRuleEngineTests() {
     assertEqual(
         engine.evaluateFull(FlowInput(pid: 123, appIdentities: ["curl"], hostname: "anything.org", remoteIP: "93.184.216.34", remotePort: 443)),
         .proxy(ResolvedProxy(host: "127.0.0.1", port: 3087, username: nil, password: nil, isLocalBuiltin: true)),
-        "Manual mode falls through to dynamic local proxy"
+        "Default fallback tracks updated dynamic local proxy port"
     )
 
     // Validate Apple-legal NETransparentProxyNetworkSettings construction
@@ -233,6 +274,61 @@ func runRuleEngineTests() {
     assertTrue(!IPAddressUtil.cidrContains("2001:db8::/65", ipString: "2001:db8::8000:0:0:1"), "IPv6 /65 non-match")
     assertTrue(IPAddressUtil.cidrContains("2001:db8::/127", ipString: "2001:db8::1"), "IPv6 /127 match")
     assertTrue(!IPAddressUtil.cidrContains("2001:db8::/127", ipString: "2001:db8::2"), "IPv6 /127 non-match")
+
+    // Flat MITM rules: Apple pinning skip vs catch-all decrypt, including Direct flows needing peek
+    let mitmSnap = RuntimeSnapshot(
+        cmd: "update_config",
+        proxyActive: true,
+        mode: .pac,
+        localHttpHost: "127.0.0.1",
+        localHttpPort: 1087,
+        defaultAction: .direct,
+        defaultProxyId: nil,
+        proxies: [],
+        hostPid: 9999,
+        ssServerHost: nil,
+        ssServerPort: 0,
+        rules: [],
+        mitm: MitmSnapshotConfig(
+            enabled: true,
+            rules: [
+                MitmRuleConfig(
+                    id: "apple",
+                    name: "Apple Pinning",
+                    enabled: true,
+                    apps: [],
+                    hosts: ["*.apple.com", "*.icloud.com"],
+                    action: .bypass
+                ),
+                MitmRuleConfig(
+                    id: "all",
+                    name: "All",
+                    enabled: true,
+                    apps: [],
+                    hosts: ["*"],
+                    action: .decrypt
+                ),
+            ]
+        ),
+        mitmInternalToken: "tok123",
+        pacProxyDomains: nil,
+        pacDirectDomains: nil
+    )
+    engine.update(snapshot: mitmSnap)
+    assertEqual(engine.mitmInternalToken(), "tok123", "MITM internal token exposed")
+    assertTrue(!engine.shouldMitmDecrypt(FlowInput(pid: 123, appIdentities: ["curl"], hostname: "id.apple.com", remoteIP: nil, remotePort: 443)), "Apple host skipped by MITM")
+    assertTrue(engine.shouldMitmDecrypt(FlowInput(pid: 123, appIdentities: ["curl"], hostname: "www.google.com", remoteIP: nil, remotePort: 443)), "Google decrypted by catch-all MITM")
+    assertTrue(!engine.shouldMitmDecrypt(FlowInput(pid: 9999, appIdentities: ["ProxyTap"], hostname: "www.google.com", remoteIP: nil, remotePort: 443)), "Self PID bypassed silently by MITM")
+    assertEqual(
+        engine.evaluatePrePeek(FlowInput(pid: 123, appIdentities: ["curl"], hostname: "www.baidu.com", remoteIP: "110.242.68.66", remotePort: 443)),
+        .needsPeek,
+        "Direct flow matching MITM triggers peek so TLS can route through local MITM proxy"
+    )
+    assertEqual(
+        engine.evaluatePrePeek(FlowInput(pid: 123, appIdentities: ["curl"], hostname: "id.apple.com", remoteIP: "17.1.1.1", remotePort: 443)),
+        .direct,
+        "Direct flow bypassed by MITM settles immediately without peeking"
+    )
 }
 
 struct SharedPacFixture: Decodable {
@@ -263,37 +359,79 @@ func runSharedPacParityTests() {
     }
 
     let engine = RuleEngine()
-    engine.update(snapshot: RuntimeSnapshot(
-        cmd: "update_config",
-        proxyActive: true,
-        mode: .pac,
-        localHttpHost: "127.0.0.1",
-        localHttpPort: 1087,
-        defaultProxyId: nil,
-        proxies: [],
-        hostPid: 9999,
-        ssServerHost: nil,
-        ssServerPort: 0,
-        rules: [],
-        pacProxyDomains: fixture.proxyDomains,
-        pacDirectDomains: fixture.directDomains
-    ))
+    let proxySet = Set(fixture.proxyDomains.map { IPAddressUtil.normalize($0) })
+    let directSet = Set(fixture.directDomains.map { IPAddressUtil.normalize($0) })
 
     for c in fixture.cases {
+        let isProxy = engine.pacShouldProxy(host: c.host, proxySet: proxySet, directSet: directSet)
+        assertEqual(isProxy, c.expectProxy, "Shared PAC parity mismatch for host \(c.host)")
+    }
+}
+
+struct SharedTransparentFixture: Decodable {
+    struct Case: Decodable {
+        let name: String
+        let mode: ProxyMode
+        let app: String
+        let hostname: String?
+        let remoteIP: String?
+        let expect: String
+        enum CodingKeys: String, CodingKey {
+            case name, mode, app, hostname, expect
+            case remoteIP = "remote_ip"
+        }
+    }
+    let proxies: [ProxyServerConfig]
+    let rules: [RuleConfig]
+    let cases: [Case]
+}
+
+func runSharedTransparentRuleParityTests() {
+    let fixturePath = "tests/fixtures/transparent_rule_cases.json"
+    guard let data = FileManager.default.contents(atPath: fixturePath),
+          let fixture = try? JSONDecoder().decode(SharedTransparentFixture.self, from: data) else {
+        fputs("FAIL: unable to load \(fixturePath)\n", stderr)
+        exit(1)
+    }
+
+    let engine = RuleEngine()
+    for c in fixture.cases {
+        engine.update(snapshot: RuntimeSnapshot(
+            cmd: "update_config",
+            proxyActive: true,
+            mode: c.mode,
+            localHttpHost: "127.0.0.1",
+            localHttpPort: 1087,
+            defaultProxyId: nil,
+            proxies: fixture.proxies,
+            hostPid: 4242,
+            ssServerHost: "9.9.9.9",
+            ssServerPort: 8388,
+            rules: fixture.rules,
+            pacProxyDomains: ["google.com"],
+            pacDirectDomains: ["cn.google.com"]
+        ))
         let decision = engine.evaluateFull(FlowInput(
             pid: 123,
-            appIdentities: ["curl"],
-            hostname: c.host,
-            remoteIP: nil,
+            appIdentities: [c.app],
+            hostname: c.hostname,
+            remoteIP: c.remoteIP,
             remotePort: 443
         ))
-        let isProxy: Bool
-        if case .proxy = decision {
-            isProxy = true
-        } else {
-            isProxy = false
+        let actual: String
+        switch decision {
+        case .direct:
+            actual = "direct"
+        case .block:
+            actual = "block"
+        case .proxy(let ep) where ep.isLocalBuiltin:
+            actual = "local_proxy"
+        case .proxy(let ep) where ep.host == "10.88.0.10" && ep.port == 8080:
+            actual = "corp_proxy"
+        case .proxy:
+            actual = "other_proxy"
         }
-        assertEqual(isProxy, c.expectProxy, "Shared PAC parity mismatch for host \(c.host)")
+        assertEqual(actual, c.expect, "Shared transparent rule parity mismatch for '\(c.name)'")
     }
 }
 
@@ -334,6 +472,7 @@ struct ExtensionTestRunner {
         runSnifferTests()
         runRuleEngineTests()
         runSharedPacParityTests()
+        runSharedTransparentRuleParityTests()
         runRelayPolicyTests()
         print("ALL SWIFT EXTENSION TESTS PASSED")
     }

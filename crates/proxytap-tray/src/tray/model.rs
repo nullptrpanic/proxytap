@@ -15,6 +15,7 @@ pub struct TrayServerItem {
 pub struct TraySnapshot {
     pub enabled: bool,
     pub mode: ProxyMode,
+    pub system_proxy_enabled: bool,
     pub language: AppLanguage,
     pub helper_needs_approval: bool,
     pub transparent_enabled: bool,
@@ -32,6 +33,7 @@ impl Default for TraySnapshot {
         Self {
             enabled: false,
             mode: ProxyMode::Pac,
+            system_proxy_enabled: true,
             language: AppLanguage::Zh,
             helper_needs_approval: false,
             transparent_enabled: false,
@@ -51,8 +53,8 @@ pub enum TrayEvent {
     MenuOpened,
     OpenApprovalSettings,
     ToggleEnabled,
+    ToggleSystemProxy,
     ToggleTransparentProxy,
-    ToggleMitm,
     SetMode(ProxyMode),
     SelectServer(String),
     OpenServers,
@@ -73,13 +75,12 @@ pub fn format_status_title(snapshot: &TraySnapshot) -> String {
         return String::new();
     }
     let mode_text = match (snapshot.language, snapshot.mode) {
-        (_, ProxyMode::Pac) => "PAC",
+        (_, ProxyMode::Pac | ProxyMode::Manual) => "PAC",
         (AppLanguage::Zh, ProxyMode::Global) => "全局",
         (AppLanguage::En, ProxyMode::Global) => "Global",
-        (AppLanguage::Zh, ProxyMode::Manual) => "手动",
-        (AppLanguage::En, ProxyMode::Manual) => "Manual",
     };
-    if snapshot.helper_needs_approval {
+    let uses_sysproxy = snapshot.system_proxy_enabled && snapshot.mode != ProxyMode::Manual;
+    if uses_sysproxy && snapshot.helper_needs_approval {
         format!("{mode_text} !")
     } else {
         mode_text.to_string()
@@ -194,11 +195,55 @@ pub fn format_transparent_badge(snapshot: &TraySnapshot) -> &'static str {
     }
 }
 
-pub fn format_mitm_badge(snapshot: &TraySnapshot) -> &'static str {
-    match (snapshot.language, snapshot.mitm_enabled) {
-        (AppLanguage::Zh, true) => "已开启 · 预留",
-        (AppLanguage::Zh, false) => "预留",
-        (AppLanguage::En, true) => "On · Reserved",
-        (AppLanguage::En, false) => "Reserved",
+pub fn format_proxy_mode_badge(snapshot: &TraySnapshot) -> &'static str {
+    let sys = snapshot.system_proxy_enabled && snapshot.mode != ProxyMode::Manual;
+    let tp = snapshot.transparent_enabled;
+    match (snapshot.language, sys, tp) {
+        (AppLanguage::Zh, true, true) => "双开",
+        (AppLanguage::Zh, true, false) => "系统代理",
+        (AppLanguage::Zh, false, true) => "透明代理",
+        (AppLanguage::Zh, false, false) => "仅本地",
+        (AppLanguage::En, true, true) => "Both",
+        (AppLanguage::En, true, false) => "System",
+        (AppLanguage::En, false, true) => "Transparent",
+        (AppLanguage::En, false, false) => "Local",
+    }
+}
+
+pub fn format_system_proxy_badge(snapshot: &TraySnapshot) -> &'static str {
+    let active = snapshot.system_proxy_enabled && snapshot.mode != ProxyMode::Manual;
+    match snapshot.language {
+        AppLanguage::Zh => {
+            if !active {
+                return "已关闭";
+            }
+            if !snapshot.enabled {
+                return "待开启代理";
+            }
+            if snapshot.helper_needs_approval {
+                return "待批准";
+            }
+            match snapshot.mode {
+                ProxyMode::Pac => "PAC 已应用",
+                ProxyMode::Global => "全局已应用",
+                ProxyMode::Manual => "已关闭",
+            }
+        }
+        AppLanguage::En => {
+            if !active {
+                return "Off";
+            }
+            if !snapshot.enabled {
+                return "Waiting for Proxy";
+            }
+            if snapshot.helper_needs_approval {
+                return "Needs Approval";
+            }
+            match snapshot.mode {
+                ProxyMode::Pac => "PAC Active",
+                ProxyMode::Global => "Global Active",
+                ProxyMode::Manual => "Off",
+            }
+        }
     }
 }

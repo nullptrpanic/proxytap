@@ -13,8 +13,9 @@ use tokio::net::TcpListener;
 
 use proxytap_core::pac::{
     BUNDLED_GFWLIST_B64, PacRuleAction, PacRuleSource, PacServer, compile_rules,
-    compile_rules_detailed, decode_gfwlist, fetch_gfwlist, generate_pac,
+    compile_rules_detailed, decode_gfwlist, fetch_gfwlist, generate_pac, generate_pac_with_mitm,
 };
+use proxytap_mitm::{MitmConfig, MitmRule, MitmRuleAction};
 
 #[test]
 fn bundled_gfwlist_decodes_and_compiles_thousands_of_domains() {
@@ -308,4 +309,73 @@ fn generated_pac_js_matches_shared_cross_language_fixture() {
             case.host
         );
     }
+}
+
+#[test]
+fn generate_pac_with_mitm_routes_mitm_hosts_through_local_proxy_in_jxa() {
+    let compiled = compile_rules("||google.com\n", "");
+    let mitm = MitmConfig {
+        enabled: true,
+        rules: vec![
+            MitmRule {
+                id: "skip".to_string(),
+                name: "Skip".to_string(),
+                enabled: true,
+                apps: vec!["*".to_string()],
+                hosts: vec!["skip.baidu.com".to_string()],
+                action: MitmRuleAction::Bypass,
+            },
+            MitmRule {
+                id: "dec".to_string(),
+                name: "Decrypt Baidu, Range & Local Dev".to_string(),
+                enabled: true,
+                apps: vec!["*".to_string()],
+                hosts: vec![
+                    "*.baidu.com".to_string(),
+                    "1.1.1.1-2.2.2.2".to_string(),
+                    "127.0.0.1".to_string(),
+                ],
+                action: MitmRuleAction::Decrypt,
+            },
+        ],
+        ..MitmConfig::default()
+    };
+    let pac = generate_pac_with_mitm(&compiled, Some(&mitm), "127.0.0.1", 1087);
+    let script = format!(
+        "{pac}\n\
+         JSON.stringify([\n\
+           FindProxyForURL('https://www.baidu.com/', 'www.baidu.com'),\n\
+           FindProxyForURL('https://skip.baidu.com/', 'skip.baidu.com'),\n\
+           FindProxyForURL('https://1.2.3.4/', '1.2.3.4'),\n\
+           FindProxyForURL('https://127.0.0.1:8443/', '127.0.0.1'),\n\
+           FindProxyForURL('http://127.0.0.1:1089/proxy.pac', '127.0.0.1'),\n\
+           FindProxyForURL('http://127.0.0.1:1087/', '127.0.0.1'),\n\
+           FindProxyForURL('https://example.cn/', 'example.cn'),\n\
+           FindProxyForURL('https://www.google.com/', 'www.google.com')\n\
+         ]);\n"
+    );
+    let output = Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", &script])
+        .output()
+        .expect("osascript runs on macOS");
+    assert!(
+        output.status.success(),
+        "osascript failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let res: Vec<String> =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).unwrap();
+    assert_eq!(
+        res,
+        vec![
+            "PROXY 127.0.0.1:1087; DIRECT",
+            "DIRECT",
+            "PROXY 127.0.0.1:1087; DIRECT",
+            "PROXY 127.0.0.1:1087; DIRECT",
+            "DIRECT",
+            "DIRECT",
+            "DIRECT",
+            "PROXY 127.0.0.1:1087; DIRECT",
+        ]
+    );
 }

@@ -25,6 +25,8 @@ use tokio::net::{TcpListener, lookup_host};
 use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
+use crate::mitm_proxy::{MitmRuntime, serve_http_or_mitm_connection};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ShadowsocksCipher {
     #[serde(rename = "2022-blake3-aes-128-gcm")]
@@ -287,6 +289,16 @@ impl ShadowsocksHttpServer {
         endpoint: &EndpointConfig,
         conn_cancel: CancellationToken,
     ) -> Result<Self, ShadowsocksError> {
+        Self::start_with_mitm(listen_addr, port, endpoint, conn_cancel, None).await
+    }
+
+    pub async fn start_with_mitm(
+        listen_addr: &str,
+        port: u16,
+        endpoint: &EndpointConfig,
+        conn_cancel: CancellationToken,
+        mitm_runtime: Option<Arc<MitmRuntime>>,
+    ) -> Result<Self, ShadowsocksError> {
         let bind_addr = resolve_bind_addr(listen_addr, port).await?;
         let remote = build_server_addr(&endpoint.host, endpoint.port)?;
         let mut ss_cfg = SsServerConfig::new(
@@ -310,8 +322,12 @@ impl ShadowsocksHttpServer {
 
         let listener = TcpListener::bind(bind_addr).await?;
         let local_addr = listener.local_addr()?;
-        let handler =
-            HttpConnectionHandler::new(context, balancer, Arc::new(HttpAuthConfig::default()));
+        let local_http_port = local_addr.port();
+        let handler = HttpConnectionHandler::new(
+            Arc::clone(&context),
+            balancer.clone(),
+            Arc::new(HttpAuthConfig::default()),
+        );
 
         let accept_cancel = CancellationToken::new();
         let loop_accept_cancel = accept_cancel.clone();
@@ -326,17 +342,28 @@ impl ShadowsocksHttpServer {
                             Ok((stream, peer_addr)) => {
                                 let _ = stream.set_nodelay(true);
                                 let conn_handler = handler.clone();
+                                let conn_ctx = Arc::clone(&context);
+                                let conn_balancer = balancer.clone();
+                                let conn_mitm = mitm_runtime.clone();
                                 let per_conn_cancel = loop_conn_cancel.clone();
                                 tokio::spawn(async move {
                                     let wrapped = CancellableStream::new(stream, per_conn_cancel.clone());
-                                    if let Err(err) =
-                                        conn_handler.serve_connection(wrapped, peer_addr).await
+                                    if let Err(err) = serve_http_or_mitm_connection(
+                                        wrapped,
+                                        peer_addr,
+                                        local_http_port,
+                                        conn_handler,
+                                        conn_ctx,
+                                        conn_balancer,
+                                        conn_mitm,
+                                    )
+                                    .await
                                         && !per_conn_cancel.is_cancelled()
-                                        && !is_benign_http_disconnect(&err)
+                                        && !is_benign_http_disconnect_str(&err)
                                     {
                                         let entry = LoggerEntry::new()
                                             .with_entry("peer", peer_addr.to_string())
-                                            .with_error(err);
+                                            .with_entry("error", err);
                                         debug!(
                                             entry = entry,
                                             "local http client connection closed with error"
@@ -390,14 +417,15 @@ impl ShadowsocksHttpServer {
     }
 }
 
-fn is_benign_http_disconnect(err: &hyper::Error) -> bool {
-    let text = err.to_string().to_ascii_lowercase();
+fn is_benign_http_disconnect_str(err: &str) -> bool {
+    let text = err.to_ascii_lowercase();
     text.contains("connection closed before message completed")
         || text.contains("broken pipe")
         || text.contains("connection reset by peer")
         || text.contains("unexpected end of file")
         || text.contains("local proxy stopped")
         || text.contains("half-closed tunnel idle timeout")
+        || text.contains("close_notify")
 }
 
 async fn resolve_bind_addr(host: &str, port: u16) -> Result<SocketAddr, ShadowsocksError> {

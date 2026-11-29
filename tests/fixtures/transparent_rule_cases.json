@@ -1,0 +1,246 @@
+{
+  "proxies": [
+    {
+      "id": "corp",
+      "name": "Corp HTTP",
+      "host": "10.88.0.10",
+      "port": 8080,
+      "username": "dev",
+      "password": "secret"
+    }
+  ],
+  "rules": [
+    {
+      "id": "r-baidu",
+      "name": "Baidu Wildcard Direct",
+      "enabled": true,
+      "apps": ["*"],
+      "hosts": ["*.baidu.com"],
+      "ports": [],
+      "action": "direct",
+      "proxy_id": null
+    },
+    {
+      "id": "r-disabled",
+      "name": "Disabled Rule Skipped",
+      "enabled": false,
+      "apps": ["*"],
+      "hosts": ["disabled.example.com"],
+      "ports": [],
+      "action": "direct",
+      "proxy_id": null
+    },
+    {
+      "id": "r-range",
+      "name": "IPv4 Range Corp",
+      "enabled": true,
+      "apps": ["*Chrome*", "curl"],
+      "hosts": ["1.1.1.1-2.2.2.2"],
+      "ports": [],
+      "action": "proxy",
+      "proxy_id": "corp"
+    },
+    {
+      "id": "r-v6-range",
+      "name": "IPv6 Range Direct",
+      "enabled": true,
+      "apps": ["*"],
+      "hosts": ["2001:db8::1-2001:db8::ff"],
+      "ports": [],
+      "action": "direct",
+      "proxy_id": null
+    },
+    {
+      "id": "r-exact-domain",
+      "name": "Exact Domain Direct",
+      "enabled": true,
+      "apps": ["*"],
+      "hosts": ["exact.example.org"],
+      "ports": [],
+      "action": "direct",
+      "proxy_id": null
+    },
+    {
+      "id": "r-mid-wildcard",
+      "name": "Mid Wildcard Corp",
+      "enabled": true,
+      "apps": ["com.apple.*"],
+      "hosts": ["api.*.example.net"],
+      "ports": [],
+      "action": "proxy",
+      "proxy_id": "corp"
+    },
+    {
+      "id": "r-cidr",
+      "name": "CGNAT CIDR Direct",
+      "enabled": true,
+      "apps": ["*"],
+      "hosts": ["100.64.0.0/10"],
+      "ports": [],
+      "action": "direct",
+      "proxy_id": null
+    }
+  ],
+  "cases": [
+    {
+      "name": "builtin loopback always direct",
+      "mode": "global",
+      "app": "Google Chrome",
+      "hostname": "localhost",
+      "remote_ip": "127.0.0.1",
+      "expect": "direct"
+    },
+    {
+      "name": "builtin self signing id always direct",
+      "mode": "global",
+      "app": "com.nullptrpanic.proxytap",
+      "hostname": "google.com",
+      "remote_ip": "142.250.1.1",
+      "expect": "direct"
+    },
+    {
+      "name": "wildcard subdomain matches",
+      "mode": "pac",
+      "app": "Safari",
+      "hostname": "news.baidu.com",
+      "remote_ip": "110.242.68.66",
+      "expect": "direct"
+    },
+    {
+      "name": "wildcard multi-level subdomain matches",
+      "mode": "global",
+      "app": "Safari",
+      "hostname": "a.b.baidu.com",
+      "remote_ip": "110.242.68.66",
+      "expect": "direct"
+    },
+    {
+      "name": "strict star wildcard *.baidu.com does not match bare baidu.com and falls to default proxy even in pac mode",
+      "mode": "pac",
+      "app": "Safari",
+      "hostname": "baidu.com",
+      "remote_ip": "110.242.68.66",
+      "expect": "local_proxy"
+    },
+    {
+      "name": "disabled rule skipped and falls through to default proxy",
+      "mode": "pac",
+      "app": "curl",
+      "hostname": "disabled.example.com",
+      "remote_ip": "93.184.216.34",
+      "expect": "local_proxy"
+    },
+    {
+      "name": "ipv4 range start inclusive with app wildcard",
+      "mode": "pac",
+      "app": "Google Chrome",
+      "hostname": null,
+      "remote_ip": "1.1.1.1",
+      "expect": "corp_proxy"
+    },
+    {
+      "name": "ipv4 range middle inclusive",
+      "mode": "global",
+      "app": "curl",
+      "hostname": null,
+      "remote_ip": "1.200.50.9",
+      "expect": "corp_proxy"
+    },
+    {
+      "name": "ipv4 range end inclusive",
+      "mode": "manual",
+      "app": "Google Chrome Helper",
+      "hostname": null,
+      "remote_ip": "2.2.2.2",
+      "expect": "corp_proxy"
+    },
+    {
+      "name": "ipv4-mapped ipv6 matches ipv4 range",
+      "mode": "pac",
+      "app": "curl",
+      "hostname": null,
+      "remote_ip": "::ffff:1.2.3.4",
+      "expect": "corp_proxy"
+    },
+    {
+      "name": "ipv4 range outside upper bound falls to default proxy",
+      "mode": "pac",
+      "app": "curl",
+      "hostname": null,
+      "remote_ip": "2.2.2.3",
+      "expect": "local_proxy"
+    },
+    {
+      "name": "ipv4 range non-matching app falls to default proxy",
+      "mode": "pac",
+      "app": "Safari",
+      "hostname": null,
+      "remote_ip": "1.2.3.4",
+      "expect": "local_proxy"
+    },
+    {
+      "name": "ipv6 range inside inclusive",
+      "mode": "global",
+      "app": "curl",
+      "hostname": null,
+      "remote_ip": "2001:db8::80",
+      "expect": "direct"
+    },
+    {
+      "name": "ipv6 range outside falls to default proxy",
+      "mode": "pac",
+      "app": "curl",
+      "hostname": null,
+      "remote_ip": "2001:db8::100",
+      "expect": "local_proxy"
+    },
+    {
+      "name": "exact domain matches exact",
+      "mode": "global",
+      "app": "curl",
+      "hostname": "exact.example.org",
+      "remote_ip": "93.184.216.34",
+      "expect": "direct"
+    },
+    {
+      "name": "exact domain does not match subdomain",
+      "mode": "pac",
+      "app": "curl",
+      "hostname": "sub.exact.example.org",
+      "remote_ip": "93.184.216.34",
+      "expect": "local_proxy"
+    },
+    {
+      "name": "middle wildcard with zero chars matches",
+      "mode": "pac",
+      "app": "com.apple.Safari",
+      "hostname": "api..example.net",
+      "remote_ip": "93.184.216.34",
+      "expect": "corp_proxy"
+    },
+    {
+      "name": "middle wildcard with chars matches",
+      "mode": "pac",
+      "app": "com.apple.Terminal",
+      "hostname": "api.v2.prod.example.net",
+      "remote_ip": "93.184.216.34",
+      "expect": "corp_proxy"
+    },
+    {
+      "name": "cgnat cidr matches direct",
+      "mode": "global",
+      "app": "curl",
+      "hostname": null,
+      "remote_ip": "100.64.12.34",
+      "expect": "direct"
+    },
+    {
+      "name": "unmatched flow always uses default proxy decoupled from pac mode",
+      "mode": "pac",
+      "app": "Firefox",
+      "hostname": "unmatched.example.io",
+      "remote_ip": "93.184.216.34",
+      "expect": "local_proxy"
+    }
+  ]
+}

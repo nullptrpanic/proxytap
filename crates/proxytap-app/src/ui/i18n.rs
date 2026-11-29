@@ -1,6 +1,7 @@
 use proxytap_core::pac::PacError;
 use proxytap_core::{CoreError, ShadowsocksError};
 use proxytap_daemon::SysProxyError;
+use proxytap_mitm::CaError;
 use proxytap_transparent::TransparentError;
 use proxytap_tray::{AppLanguage, ConfigError, ControllerError, SsUrlError};
 
@@ -301,6 +302,25 @@ pub fn format_controller_error(lang: AppLanguage, err: &ControllerError) -> Stri
                 )
             }
         },
+        ControllerError::MitmCa(ca_err) => match ca_err {
+            CaError::Io(e) => format!("Failed to read or write Root CA file: {e}"),
+            CaError::Rcgen(e) => format!("Failed to generate or sign certificate: {e}"),
+            CaError::Json(e) => format!("Failed to serialize Root CA metadata: {e}"),
+            CaError::Keychain(msg) => {
+                let detail = translate_prefix_or_exact(
+                    msg,
+                    &[
+                        (
+                            "用户取消了系统授权或安装失败",
+                            "Administrator authorization was cancelled or installation failed",
+                        ),
+                        ("仅支持 macOS 系统钥匙串", "macOS System Keychain only"),
+                    ],
+                );
+                format!("Failed to install or trust Root CA: {detail}")
+            }
+            CaError::LockPoisoned => "Internal Root CA manager lock error.".to_string(),
+        },
         ControllerError::LogIo(io_err) => format!("Failed to read or clear logs: {io_err}"),
         ControllerError::LockPoisoned => "Internal controller state lock error.".to_string(),
     }
@@ -337,6 +357,9 @@ mod tests {
             )),
             ControllerError::Transparent(TransparentError::Bridge("未知系统错误".to_string())),
             ControllerError::SsUrl(SsUrlError::InvalidFormat("缺少端口".to_string())),
+            ControllerError::MitmCa(CaError::Keychain(
+                "用户取消了系统授权或安装失败".to_string(),
+            )),
         ];
 
         for err in samples {

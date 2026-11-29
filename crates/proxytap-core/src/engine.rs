@@ -5,8 +5,10 @@ use thiserror::Error;
 use tokio::runtime::{Builder, Runtime};
 use tokio_util::sync::CancellationToken;
 
+use crate::mitm_proxy::{MitmPacRoutePolicy, MitmRuntime};
 use crate::pac::{PacError, PacServer, fetch_gfwlist as fetch_gfwlist_async};
 use crate::shadowsocks::{EndpointConfig, ShadowsocksError, ShadowsocksHttpServer};
+use proxytap_mitm::MitmConfig;
 
 #[derive(Debug, Clone)]
 pub struct EngineStartSpec {
@@ -62,6 +64,8 @@ pub trait ProxyEngine: Send + Sync {
     fn stop(&self);
     fn status(&self) -> EngineStatus;
     fn update_pac_script(&self, pac_script: String);
+    fn update_mitm_config(&self, _config: MitmConfig) {}
+    fn update_mitm_pac_policy(&self, _policy: MitmPacRoutePolicy) {}
     fn fetch_gfwlist(&self, url: &str, http_proxy: Option<&str>) -> Result<String, CoreError>;
     fn shutdown(&self);
 }
@@ -78,6 +82,7 @@ pub struct LocalProxyEngine {
     /// on port bindings or leak an overwritten server instance.
     lifecycle_lock: Mutex<()>,
     running: Mutex<Option<RunningServices>>,
+    mitm_runtime: Mutex<Option<Arc<MitmRuntime>>>,
     observers: Mutex<Vec<Arc<dyn TrafficObserver>>>,
 }
 
@@ -92,8 +97,19 @@ impl LocalProxyEngine {
             runtime,
             lifecycle_lock: Mutex::new(()),
             running: Mutex::new(None),
+            mitm_runtime: Mutex::new(None),
             observers: Mutex::new(Vec::new()),
         })
+    }
+
+    pub fn attach_mitm_runtime(&self, mitm_runtime: Arc<MitmRuntime>) {
+        if let Ok(mut guard) = self.mitm_runtime.lock() {
+            *guard = Some(mitm_runtime);
+        }
+    }
+
+    fn current_mitm_runtime(&self) -> Option<Arc<MitmRuntime>> {
+        self.mitm_runtime.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn add_observer(&self, observer: Arc<dyn TrafficObserver>) {
@@ -124,14 +140,16 @@ impl ProxyEngine for LocalProxyEngine {
         };
         self.stop_inner(prev);
 
+        let mitm_rt = self.current_mitm_runtime();
         let started = self.runtime.block_on(async {
             let session_conn_cancel = CancellationToken::new();
             let (http_res, pac_res) = tokio::join!(
-                ShadowsocksHttpServer::start_with_conn_cancel(
+                ShadowsocksHttpServer::start_with_mitm(
                     &spec.http_listen_addr,
                     spec.http_port,
                     &spec.endpoint,
                     session_conn_cancel.clone(),
+                    mitm_rt,
                 ),
                 PacServer::start(spec.pac_port, spec.pac_script.clone()),
             );
@@ -189,16 +207,18 @@ impl ProxyEngine for LocalProxyEngine {
             return Err(CoreError::NotRunning);
         };
 
+        let mitm_rt = self.current_mitm_runtime();
         let started = self.runtime.block_on(async {
             // Stop only the listening socket so existing in-flight tunnels finish cleanly
             // across endpoint switches; a later `stop()` cancels `session_conn_cancel` and
             // aborts all tunnels (both pre-switch and post-switch).
             http.shutdown_listener_only().await;
-            match ShadowsocksHttpServer::start_with_conn_cancel(
+            match ShadowsocksHttpServer::start_with_mitm(
                 http_listen_addr,
                 http_port,
                 endpoint,
                 session_conn_cancel.clone(),
+                mitm_rt,
             )
             .await
             {
@@ -251,6 +271,18 @@ impl ProxyEngine for LocalProxyEngine {
             && let Some(services) = guard.as_ref()
         {
             services.pac.update_pac(pac_script);
+        }
+    }
+
+    fn update_mitm_config(&self, config: MitmConfig) {
+        if let Some(rt) = self.current_mitm_runtime() {
+            rt.update_config(config);
+        }
+    }
+
+    fn update_mitm_pac_policy(&self, policy: MitmPacRoutePolicy) {
+        if let Some(rt) = self.current_mitm_runtime() {
+            rt.update_pac_policy(policy);
         }
     }
 

@@ -176,7 +176,12 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
                 flow: tcpFlow,
                 remoteIP: remoteIP,
                 remotePort: remotePort,
-                mode: .fastPathProxy(target: target, targetHost: targetHost),
+                mode: .fastPathProxy(
+                    target: target,
+                    targetHost: targetHost,
+                    appIdentities: identities,
+                    internalToken: target.isLocalBuiltin ? ruleEngine.mitmInternalToken() : nil
+                ),
                 registry: relayRegistry
             )
             session.start()

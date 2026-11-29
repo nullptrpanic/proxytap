@@ -9,14 +9,22 @@ http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 proxytap-logger = { workspace = true }
+proxytap-mitm = { workspace = true }
 reqwest = { workspace = true }
+rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
+rustls-pki-types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 shadowsocks = { workspace = true }
 shadowsocks-service = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tokio-rustls = { workspace = true }
 tokio-util = { workspace = true }
+webpki-roots = { workspace = true }
 
 [dev-dependencies]
+rcgen = { workspace = true }
 shadowsocks-service = { version = "1.25.0", default-features = false, features = ["local", "local-http-rustls", "server", "aead-cipher", "aead-cipher-2022"] }
+tempfile = { workspace = true }

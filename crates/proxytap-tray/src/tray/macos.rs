@@ -16,11 +16,13 @@ use objc2_foundation::{
 
 use crate::config::{AppLanguage, ProxyMode};
 use crate::tray::icon::{
-    mitm_symbol, paper_plane_icon, power_symbol, traffic_panel_symbol, transparent_proxy_symbol,
+    paper_plane_icon, power_symbol, proxy_mode_symbol, system_proxy_symbol, traffic_panel_symbol,
+    transparent_proxy_symbol,
 };
 use crate::tray::model::{
-    TrayEvent, TraySnapshot, format_mitm_badge, format_mode_tooltip, format_server_menu_title,
-    format_status_title, format_toggle_button, format_transparent_badge,
+    TrayEvent, TraySnapshot, format_mode_tooltip, format_proxy_mode_badge,
+    format_server_menu_title, format_status_title, format_system_proxy_badge, format_toggle_button,
+    format_transparent_badge,
 };
 
 pub type WillOpenSnapshotFn = Box<dyn Fn() -> TraySnapshot>;
@@ -171,7 +173,6 @@ impl TrayMenuDelegate {
         for (mode, label) in [
             (ProxyMode::Pac, tr(lang, "PAC 自动模式", "PAC Auto Mode")),
             (ProxyMode::Global, tr(lang, "全局模式", "Global Mode")),
-            (ProxyMode::Manual, tr(lang, "手动模式", "Manual Mode")),
         ] {
             let item = self.action_item(label, TrayEvent::SetMode(mode), snapshot.mode == mode);
             let tip = format_mode_tooltip(mode, snapshot);
@@ -239,6 +240,29 @@ impl TrayMenuDelegate {
 
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 
+        // Proxy Mode submenu: two independent, non-mutually-exclusive toggles (System Proxy & Transparent Proxy).
+        let proxy_mode_menu = NSMenu::new(mtm);
+        proxy_mode_menu.setAutoenablesItems(false);
+
+        let sys_title = tr(lang, "系统代理", "System Proxy");
+        let sys_checked = snapshot.system_proxy_enabled && snapshot.mode != ProxyMode::Manual;
+        let sys_item = self.action_item(sys_title, TrayEvent::ToggleSystemProxy, sys_checked);
+        apply_badge_or_suffix(
+            &sys_item,
+            sys_title,
+            format_system_proxy_badge(snapshot),
+            false,
+        );
+        sys_item.setToolTip(Some(&NSString::from_str(tr(
+            lang,
+            "将当前分流模式（PAC / 全局）写入 macOS 系统代理；关闭后不修改系统代理，仅运行本地端口",
+            "Apply current routing mode (PAC / Global) to macOS System Proxy; turn off to keep only the local port",
+        ))));
+        if let Some(symbol) = system_proxy_symbol() {
+            sys_item.setImage(Some(&symbol));
+        }
+        proxy_mode_menu.addItem(&sys_item);
+
         let tp_title = tr(lang, "透明代理", "Transparent Proxy");
         let tp_checked = snapshot.transparent_enabled
             && !matches!(
@@ -257,26 +281,31 @@ impl TrayMenuDelegate {
         );
         transparent.setToolTip(Some(&NSString::from_str(tr(
             lang,
-            "基于 macOS NETransparentProxyProvider 拦截出站 TCP 并按规则转发",
-            "Intercept outbound TCP traffic via macOS NETransparentProxyProvider",
+            "基于 macOS NETransparentProxyProvider 拦截出站 TCP 并按规则转发；可与系统代理同时开启",
+            "Intercept outbound TCP via macOS NETransparentProxyProvider; can coexist with System Proxy",
         ))));
         if let Some(symbol) = transparent_proxy_symbol() {
             transparent.setImage(Some(&symbol));
         }
-        menu.addItem(&transparent);
+        proxy_mode_menu.addItem(&transparent);
 
-        let mitm_title = tr(lang, "中间人 (MITM)", "MITM Proxy");
-        let mitm = self.action_item(mitm_title, TrayEvent::ToggleMitm, snapshot.mitm_enabled);
-        apply_badge_or_suffix(&mitm, mitm_title, format_mitm_badge(snapshot), false);
-        mitm.setToolTip(Some(&NSString::from_str(tr(
+        let proxy_mode_title = tr(lang, "代理模式", "Proxy Mode");
+        let proxy_mode_item = self.submenu_item(proxy_mode_title, &proxy_mode_menu);
+        apply_badge_or_suffix(
+            &proxy_mode_item,
+            proxy_mode_title,
+            format_proxy_mode_badge(snapshot),
+            false,
+        );
+        proxy_mode_item.setToolTip(Some(&NSString::from_str(tr(
             lang,
-            "预留功能开关：当前仅保存状态，不执行 TLS 解密或证书劫持",
-            "Reserved toggle: stores preference only; no TLS decryption is performed yet",
+            "独立控制系统代理与透明代理（可双开、单开，或全关仅运行本地代理端口）",
+            "Independently toggle System Proxy and Transparent Proxy (both, either, or local-only)",
         ))));
-        if let Some(symbol) = mitm_symbol() {
-            mitm.setImage(Some(&symbol));
+        if let Some(symbol) = proxy_mode_symbol() {
+            proxy_mode_item.setImage(Some(&symbol));
         }
-        menu.addItem(&mitm);
+        menu.addItem(&proxy_mode_item);
 
         let traffic_title = tr(lang, "流量看板…", "Traffic Dashboard…");
         let traffic = self.action_item(traffic_title, TrayEvent::OpenTrafficPanel, false);

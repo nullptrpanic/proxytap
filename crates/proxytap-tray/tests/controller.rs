@@ -670,6 +670,7 @@ fn save_transparent_config_persists_sanitizes_and_syncs_running_provider() {
     };
 
     ctrl.save_transparent_config(
+        proxytap_transparent::TransparentAction::Proxy,
         Some("corp".to_string()),
         vec![custom_proxy.clone()],
         vec![rule_valid, rule_dangling],
@@ -965,4 +966,183 @@ fn config_save_failure_preserves_consistent_memory_and_runtime_state() {
         engine.status().running,
         "engine must remain running when disable save fails"
     );
+}
+
+#[test]
+fn save_all_preferences_updates_prefs_and_transparent_config_atomically() {
+    let dir = tempdir().unwrap();
+    let store = ConfigStore::new(dir.path().to_path_buf());
+    store.save(&sample_config(true, ProxyMode::Pac)).unwrap();
+
+    let engine = Arc::new(FakeEngine::default());
+    let sys = Arc::new(FakeSysProxy::with_status(DaemonStatus::Enabled));
+    let transparent = Arc::new(FakeTransparent::default());
+    let ctrl = TrayAppController::with_transparent(
+        store,
+        engine.clone(),
+        sys.clone(),
+        transparent.clone(),
+        None,
+    )
+    .unwrap();
+
+    ctrl.reconcile_on_launch().unwrap();
+    ctrl.set_transparent_enabled(true).unwrap();
+
+    ctrl.save_all_preferences(
+        AppLanguage::En,
+        proxytap_tray::config::HttpConfig {
+            listen_addr: "127.0.0.1".to_string(),
+            port: 2088,
+        },
+        proxytap_tray::config::PacConfig::default(),
+        None,
+        20,
+        true,
+        proxytap_transparent::TransparentAction::Direct,
+        Some("corp".to_string()),
+        vec![proxytap_transparent::TransparentProxyServer {
+            id: "corp".to_string(),
+            name: "Corp HTTP".to_string(),
+            host: "10.88.0.10".to_string(),
+            port: 8080,
+            username: Some("dev".to_string()),
+            password: Some("pw".to_string()),
+        }],
+        vec![
+            proxytap_transparent::TransparentRule {
+                id: "r1".to_string(),
+                name: "Baidu Direct".to_string(),
+                enabled: true,
+                apps: vec!["*Chrome*".to_string()],
+                hosts: vec!["*.baidu.com".to_string(), "1.1.1.1-2.2.2.2".to_string()],
+                ports: vec![],
+                action: proxytap_transparent::TransparentAction::Direct,
+                proxy_id: None,
+            },
+            proxytap_transparent::TransparentRule {
+                id: "r2".to_string(),
+                name: "Dangling Proxy Fallback".to_string(),
+                enabled: true,
+                apps: vec!["*".to_string()],
+                hosts: vec!["*.corp.internal".to_string()],
+                ports: vec![],
+                action: proxytap_transparent::TransparentAction::Proxy,
+                proxy_id: Some("missing-id".to_string()),
+            },
+        ],
+        proxytap_tray::MitmConfig {
+            enabled: true,
+            rules: vec![proxytap_tray::MitmRule {
+                id: "m1".to_string(),
+                name: "Decrypt API".to_string(),
+                enabled: true,
+                apps: vec!["*".to_string()],
+                hosts: vec!["*.api.example.com".to_string()],
+                action: proxytap_tray::MitmRuleAction::Decrypt,
+            }],
+            ..proxytap_tray::MitmConfig::default()
+        },
+    )
+    .unwrap();
+
+    let saved = ctrl.config();
+    assert_eq!(saved.language, AppLanguage::En);
+    assert_eq!(saved.http.port, 2088);
+    assert_eq!(saved.log_max_size_mb, 20);
+    assert!(saved.launch_at_login);
+    assert_eq!(
+        saved.transparent.default_action,
+        proxytap_transparent::TransparentAction::Direct
+    );
+    assert_eq!(saved.transparent.default_proxy_id.as_deref(), Some("corp"));
+    assert_eq!(saved.transparent.proxies.len(), 1);
+    assert_eq!(saved.transparent.rules.len(), 2);
+    // Dangling proxy_id must be sanitized back to None (local builtin).
+    assert_eq!(saved.transparent.rules[1].proxy_id, None);
+    assert!(saved.mitm.enabled);
+    assert_eq!(saved.mitm.rules.len(), 1);
+
+    let last_snap = transparent.snapshots().last().cloned().unwrap();
+    assert_eq!(last_snap.local_http_port, 2088);
+    assert_eq!(
+        last_snap.default_action,
+        proxytap_transparent::TransparentAction::Direct
+    );
+    assert_eq!(last_snap.default_proxy_id.as_deref(), Some("corp"));
+    assert_eq!(last_snap.rules.len(), 2);
+    assert_eq!(last_snap.rules[0].hosts[1], "1.1.1.1-2.2.2.2");
+    assert!(last_snap.mitm.enabled);
+    assert_eq!(last_snap.mitm.rules.len(), 1);
+}
+
+#[test]
+fn system_proxy_and_transparent_proxy_toggle_independently_and_legacy_manual_migrates() {
+    let dir = tempdir().unwrap();
+    let store = ConfigStore::new(dir.path().to_path_buf());
+    // Write legacy JSON with `"mode": "manual"` and `"transparent": { "mitm_enabled": true }`
+    std::fs::create_dir_all(dir.path()).unwrap();
+    std::fs::write(
+        store.config_path(),
+        r#"{
+            "enabled": false,
+            "mode": "manual",
+            "selected_server": "srv-1",
+            "servers": [{
+                "id": "srv-1",
+                "remark": "JP",
+                "host": "jp.example.com",
+                "port": 8388,
+                "method": "aes-256-gcm",
+                "password": "pw"
+            }],
+            "transparent": { "mitm_enabled": true }
+        }"#,
+    )
+    .unwrap();
+
+    let engine = Arc::new(FakeEngine::default());
+    let sys = Arc::new(FakeSysProxy::with_status(DaemonStatus::Enabled));
+    let transparent = Arc::new(FakeTransparent::default());
+    let ctrl = TrayAppController::with_transparent(
+        store,
+        engine.clone(),
+        sys.clone(),
+        transparent.clone(),
+        None,
+    )
+    .unwrap();
+
+    // Legacy migration: manual -> PAC + system_proxy_enabled = false; mitm_enabled -> mitm.enabled = true,
+    // and starter editable MITM rules are seeded once.
+    let cfg = ctrl.config();
+    assert_eq!(cfg.mode, ProxyMode::Pac);
+    assert!(!cfg.system_proxy_enabled);
+    assert!(cfg.mitm.enabled);
+    assert!(cfg.mitm.rules_initialized);
+    assert_eq!(cfg.mitm.rules.len(), 2);
+
+    // Turn on master proxy: local engine runs, neither system proxy nor transparent proxy is touched!
+    ctrl.set_enabled(true).unwrap();
+    assert!(engine.status().running);
+    assert!(sys.calls().is_empty());
+    assert!(transparent.events().is_empty());
+
+    // Enable transparent proxy while system proxy remains off.
+    ctrl.set_transparent_enabled(true).unwrap();
+    assert_eq!(transparent.events(), vec!["start:1087".to_string()]);
+    assert!(sys.calls().is_empty());
+
+    // Enable system proxy -> both are now ON simultaneously!
+    ctrl.set_system_proxy_enabled(true).unwrap();
+    assert!(sys.calls().iter().any(|c| c.starts_with("apply_pac:")));
+    assert!(ctrl.tray_snapshot().system_proxy_enabled);
+    assert!(ctrl.tray_snapshot().transparent_enabled);
+
+    // Disable system proxy -> clears system proxy WITHOUT stopping transparent proxy!
+    ctrl.set_system_proxy_enabled(false).unwrap();
+    assert_eq!(sys.calls().last().map(String::as_str), Some("clear"));
+    assert!(!ctrl.tray_snapshot().system_proxy_enabled);
+    assert!(ctrl.tray_snapshot().transparent_enabled);
+    assert!(!transparent.events().iter().any(|e| e == "stop"));
 }

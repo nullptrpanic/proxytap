@@ -1,3 +1,4 @@
+use proxytap_mitm::MitmConfig;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +65,8 @@ pub struct TransparentConfig {
     pub enabled: bool,
     #[serde(default)]
     pub mitm_enabled: bool,
+    #[serde(default)]
+    pub default_action: TransparentAction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_proxy_id: Option<String>,
     #[serde(default)]
@@ -169,6 +172,8 @@ pub struct TransparentRuntimeSnapshot {
     pub mode: TransparentMode,
     pub local_http_host: String,
     pub local_http_port: u16,
+    #[serde(default)]
+    pub default_action: TransparentAction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_proxy_id: Option<String>,
     #[serde(default)]
@@ -180,6 +185,12 @@ pub struct TransparentRuntimeSnapshot {
     pub ss_server_port: u16,
     #[serde(default)]
     pub rules: Vec<TransparentRule>,
+    #[serde(default)]
+    pub mitm: MitmConfig,
+    /// Per-process secret token authenticated by the local HTTP/MITM proxy when the
+    /// NetworkExtension attaches `X-ProxyTap-App` / `X-ProxyTap-Route` headers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mitm_internal_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pac_proxy_domains: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -190,7 +201,8 @@ impl TransparentRuntimeSnapshot {
     pub fn resolve_proxy(&self, proxy_id: Option<&str>) -> ResolvedProxyEndpoint {
         let cfg = TransparentConfig {
             enabled: self.proxy_active,
-            mitm_enabled: false,
+            mitm_enabled: self.mitm.enabled,
+            default_action: self.default_action,
             default_proxy_id: self.default_proxy_id.clone(),
             proxies: self.proxies.clone(),
             rules: Vec::new(),
@@ -239,6 +251,7 @@ mod tests {
         let cfg = TransparentConfig {
             enabled: true,
             mitm_enabled: false,
+            default_action: TransparentAction::Proxy,
             default_proxy_id: Some("corp".to_string()),
             proxies: vec![TransparentProxyServer {
                 id: "corp".to_string(),

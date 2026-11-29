@@ -969,17 +969,25 @@ impl PacRulesView {
                     .gap_2()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(0.))
                             .text_xs()
                             .text_color(theme.muted_foreground)
+                            .truncate()
                             .child(footer_text),
                     )
                     .child(
-                        Button::new("pac-copy-url")
-                            .label(tr(lang, "复制 PAC 地址", "Copy PAC URL"))
-                            .on_click(cx.listener(move |_this, _, _window, cx| {
-                                write_clipboard(&pac_url_copy);
-                                show_hud_toast(tr(lang, "已复制 PAC 地址", "Copied PAC URL"), cx);
-                            })),
+                        div().flex_shrink_0().child(
+                            Button::new("pac-copy-url")
+                                .label(tr(lang, "复制 PAC 地址", "Copy PAC URL"))
+                                .on_click(cx.listener(move |_this, _, _window, cx| {
+                                    write_clipboard(&pac_url_copy);
+                                    show_hud_toast(
+                                        tr(lang, "已复制 PAC 地址", "Copied PAC URL"),
+                                        cx,
+                                    );
+                                })),
+                        ),
                     ),
             )
             .into_any_element()
@@ -1093,13 +1101,17 @@ impl PacRulesView {
                     .gap_2()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(0.))
                             .text_xs()
                             .font_family("Menlo")
                             .text_color(theme.muted_foreground)
+                            .truncate()
                             .child(header_text),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap_2()
