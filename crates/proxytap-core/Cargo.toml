@@ -8,8 +8,10 @@ base64 = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
+libc = { workspace = true }
 proxytap-logger = { workspace = true }
 proxytap-mitm = { workspace = true }
+proxytap-traffic = { workspace = true }
 reqwest = { workspace = true }
 rustls = { workspace = true }
 rustls-native-certs = { workspace = true }
@@ -23,6 +25,9 @@ tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 tokio-util = { workspace = true }
 webpki-roots = { workspace = true }
+
+[build-dependencies]
+cc = { workspace = true }
 
 [dev-dependencies]
 rcgen = { workspace = true }

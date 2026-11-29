@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/proxytap-logger",
     "crates/proxytap-mitm",
+    "crates/proxytap-traffic",
     "crates/proxytap-core",
     "crates/proxytap-daemon",
     "crates/proxytap-transparent",
@@ -21,10 +22,13 @@ block2 = "0.6.2"
 cc = "1.11.3"
 chrono = "0.4.45"
 erased-serde = "0.4.11"
+flate2 = "1.1.11"
 gpui-kit = { version = "0.11.0", default-features = false, features = ["component", "assets"] }
 http-body-util = "0.1.5"
-hyper = { version = "1.13.0", features = ["http1", "server"] }
+httparse = "1.10.1"
+hyper = { version = "1.13.0", features = ["http1", "client", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
+libc = "0.2.191"
 log = { version = "0.4.35", features = ["std", "kv_serde"] }
 objc2 = "0.6.5"
 objc2-app-kit = "0.3.2"
@@ -52,9 +56,11 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring
 tokio-util = "0.7.20"
 uuid = { version = "1.29.3", features = ["v4"] }
 webpki-roots = "1.0.12"
+x509-parser = "0.18.1"
 
 proxytap-logger = { path = "crates/proxytap-logger" }
 proxytap-mitm = { path = "crates/proxytap-mitm" }
+proxytap-traffic = { path = "crates/proxytap-traffic" }
 proxytap-core = { path = "crates/proxytap-core" }
 proxytap-daemon = { path = "crates/proxytap-daemon" }
 proxytap-transparent = { path = "crates/proxytap-transparent" }

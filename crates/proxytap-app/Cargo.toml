@@ -5,6 +5,7 @@ edition = { workspace = true }
 
 [dependencies]
 async-channel = { workspace = true }
+chrono = { workspace = true }
 gpui-kit = { workspace = true }
 objc2 = { workspace = true }
 objc2-app-kit = { workspace = true }
@@ -13,6 +14,7 @@ proxytap-core = { workspace = true }
 proxytap-daemon = { workspace = true }
 proxytap-logger = { workspace = true }
 proxytap-mitm = { workspace = true }
+proxytap-traffic = { workspace = true }
 proxytap-transparent = { workspace = true }
 proxytap-tray = { workspace = true }
 raw-window-handle = { workspace = true }

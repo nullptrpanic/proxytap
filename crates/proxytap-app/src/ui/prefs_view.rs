@@ -759,6 +759,7 @@ impl PrefsView {
         self.pac_last_updated = cfg.pac.last_updated;
         self.pac_rule_count = cfg.pac.rule_count;
         self.tp_status = tray_snap.transparent_status;
+        self.mitm_enabled = cfg.mitm.enabled;
     }
 
     pub(super) fn live_builtin_endpoint(&self, cx: &App) -> (String, u16) {
@@ -985,37 +986,20 @@ impl PrefsView {
                 return;
             }
         };
-        let mitm = match self.build_validated_mitm_payload(lang) {
+        let existing = self.controller.config();
+        let mut mitm = match self.build_validated_mitm_payload(lang) {
             Ok(cfg) => cfg,
             Err(err_msg) => {
                 (self.on_saved)(Some(err_msg), true, cx);
                 return;
             }
         };
-        if mitm.enabled && !self.is_mitm_ca_trusted() {
-            self.tab = PrefsTab::Mitm;
-            self.mitm_sub_tab = MitmSubTab::Ca;
-            self.refresh_mitm_ca_info_async(window, cx);
-            (self.on_saved)(
-                Some(
-                    tr(
-                        lang,
-                        "开启中间人解密前请先信任根证书：点击下方「一键安装并信任根证书」。",
-                        "Please trust the Root CA before enabling MITM decryption: click \"Install & Trust Root CA\" below.",
-                    )
-                    .to_string(),
-                ),
-                true,
-                cx,
-            );
-            cx.notify();
-            return;
-        }
+        // Master MITM enable/disable lives in Tray Menu & Traffic Dashboard; preserve live state on save.
+        mitm.enabled = existing.mitm.enabled;
 
         let log_dir_raw = self.log_dir_input.read(cx).value().trim().to_string();
         let log_dir = (!log_dir_raw.is_empty()).then_some(log_dir_raw);
 
-        let existing = self.controller.config();
         let http = HttpConfig {
             listen_addr: http_host,
             port: http_port,

@@ -55,6 +55,7 @@ pub enum TrayEvent {
     ToggleEnabled,
     ToggleSystemProxy,
     ToggleTransparentProxy,
+    ToggleMitm,
     SetMode(ProxyMode),
     SelectServer(String),
     OpenServers,

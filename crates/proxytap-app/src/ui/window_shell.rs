@@ -16,7 +16,7 @@ use super::prefs_view::{PrefsTab, PrefsView};
 use super::servers_view::ServersView;
 use super::theme::sync_macos_theme;
 use super::traffic_view::TrafficView;
-use super::{Banner, NoticeCallback, SharedController, WindowId};
+use super::{Banner, NoticeCallback, SharedController, ToggleMitmCallback, WindowId};
 
 /// Brings a GPUI window back to the foreground after an external macOS modal dialog
 /// (`SecurityAgent` admin password prompt, `NSOpenPanel`, etc.) closes. Because ProxyTap
@@ -185,6 +185,7 @@ impl WindowShell {
         target: WindowTarget,
         on_tray_sync: Rc<dyn Fn(&mut App)>,
         on_open_logs: OpenLogsCallback,
+        on_toggle_mitm: ToggleMitmCallback,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -241,9 +242,9 @@ impl WindowShell {
             WindowTarget::Logs => WindowContent::Logs(
                 cx.new(|cx| LogsView::new(controller.clone(), notice_cb, window, cx)),
             ),
-            WindowTarget::Traffic => {
-                WindowContent::Traffic(cx.new(|_cx| TrafficView::new(controller.clone())))
-            }
+            WindowTarget::Traffic => WindowContent::Traffic(
+                cx.new(|cx| TrafficView::new(controller.clone(), on_toggle_mitm, window, cx)),
+            ),
             WindowTarget::Alert(kind) => WindowContent::Alert(cx.new(|cx| {
                 AlertView::new(
                     controller.clone(),
@@ -340,7 +341,9 @@ impl WindowShell {
             }
             WindowContent::Pac(view) => view.update(cx, |v, cx| v.sync_language(lang, cx)),
             WindowContent::Logs(view) => view.update(cx, |v, cx| v.sync_language(lang, cx)),
-            WindowContent::Traffic(view) => view.update(cx, |_v, cx| cx.notify()),
+            WindowContent::Traffic(view) => {
+                view.update(cx, |v, cx| v.sync_language(lang, cx));
+            }
             WindowContent::Alert(view) => view.update(cx, |v, cx| v.sync_language(window, cx)),
             WindowContent::About => {}
         }

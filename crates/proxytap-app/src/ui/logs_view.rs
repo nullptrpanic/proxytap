@@ -10,7 +10,7 @@ use gpui_kit::component::input::{
     Copy, Editor, EditorState, FoldRange, HighlightStyleResolver, Input, InputEdit, InputEvent,
     InputHighlighter, InputState, Rope, SelectAll,
 };
-use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
 use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::prelude::FluentBuilder;
@@ -279,13 +279,13 @@ fn is_token_boundary(bytes: &[u8], pos: usize) -> bool {
 /// Lightweight parser-free JSON syntax highlighter feeding `gpui_kit::component::input::Editor`
 /// so the log detail panel provides native drag/double-click/triple-click selection and copying
 /// without pulling in tree-sitter or syntect grammars.
-struct JsonLogHighlighter {
+pub(super) struct JsonLogHighlighter {
     is_dark: Arc<AtomicBool>,
     spans: Vec<(Range<usize>, JsonTokenKind)>,
 }
 
 impl JsonLogHighlighter {
-    fn new(is_dark: Arc<AtomicBool>) -> Self {
+    pub(super) fn new(is_dark: Arc<AtomicBool>) -> Self {
         Self {
             is_dark,
             spans: Vec::new(),
@@ -388,9 +388,78 @@ impl InputHighlighter for JsonLogHighlighter {
         runs
     }
 
-    fn fold_ranges(&self, _text: &Rope) -> Vec<FoldRange> {
-        Vec::new()
+    fn fold_ranges(&self, text: &Rope) -> Vec<FoldRange> {
+        compute_json_fold_ranges(&text.to_string())
     }
+}
+
+/// Computes multi-line JSON object (`{ ... }`) and array (`[ ... ]`) fold ranges so
+/// every JSON key with a nested object/array value gets a native fold chevron in the gutter.
+pub(super) fn compute_json_fold_ranges(text: &str) -> Vec<FoldRange> {
+    let mut stack: Vec<(u8, usize)> = Vec::new();
+    let mut by_start: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut line = 0usize;
+
+    for &b in text.as_bytes() {
+        if b == b'\n' {
+            line += 1;
+            continue;
+        }
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => stack.push((b, line)),
+            b'}' | b']' => {
+                let expected = if b == b'}' { b'{' } else { b'[' };
+                if let Some(&(open, start_line)) = stack.last()
+                    && open == expected
+                {
+                    stack.pop();
+                    if line > start_line {
+                        // Keep the outermost fold range when multiple brackets open on the same line.
+                        by_start
+                            .entry(start_line)
+                            .and_modify(|end| *end = (*end).max(line))
+                            .or_insert(line);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    by_start
+        .into_iter()
+        .map(|(start, end)| FoldRange::new(start, end))
+        .collect()
+}
+
+/// Returns true when at least one fold candidate sits strictly inside another (e.g. a
+/// nested JSON key object/array inside a root `{ ... }`), so `fold_at_level(2)` collapses
+/// top-level keys while leaving the root brace open.
+pub(super) fn has_nested_fold_candidate(candidates: &[FoldRange]) -> bool {
+    let mut open: Vec<usize> = Vec::new();
+    for c in candidates {
+        while open.last().is_some_and(|&end| end < c.end_line) {
+            open.pop();
+        }
+        if !open.is_empty() {
+            return true;
+        }
+        open.push(c.end_line);
+    }
+    false
 }
 
 struct LogsTableDelegate {
@@ -438,10 +507,18 @@ impl LogsTableDelegate {
         }
     }
 
+    fn apply_column_widths(&mut self, widths: &[Pixels]) {
+        for (col, &w) in self.columns.iter_mut().zip(widths.iter()) {
+            col.width = w;
+        }
+    }
+
     fn set_language(&mut self, lang: AppLanguage) {
         if self.lang != lang {
+            let saved_widths: Vec<Pixels> = self.columns.iter().map(|c| c.width).collect();
             self.lang = lang;
             self.columns = Self::build_columns(lang);
+            self.apply_column_widths(&saved_widths);
         }
     }
 
@@ -577,6 +654,7 @@ pub struct LogsView {
     controller: SharedController,
     on_notice: NoticeCallback,
     filter_input: Entity<InputState>,
+    split_state: Entity<ResizableState>,
     table_state: Entity<TableState<LogsTableDelegate>>,
     json_editor: Entity<EditorState>,
     is_dark_flag: Arc<AtomicBool>,
@@ -590,6 +668,7 @@ pub struct LogsView {
     row_count: usize,
     selected_row: Option<usize>,
     newest_first: bool,
+    has_pending_logs: bool,
     inspector_visible: bool,
     inspector_pretty: bool,
     _filter_sub: Subscription,
@@ -609,6 +688,7 @@ impl LogsView {
         let filter_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(lang, "过滤关键字…", "Filter keyword…"))
         });
+        let split_state = cx.new(|_| ResizableState::default());
         let table_state = cx.new(|cx| {
             TableState::new(LogsTableDelegate::new(lang), window, cx)
                 .col_resizable(true)
@@ -622,8 +702,8 @@ impl LogsView {
         let json_editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .soft_wrap(false)
-                .line_number(false)
-                .folding(false)
+                .line_number(true)
+                .folding(true)
                 .active_line_only_when_focused(true);
             state.set_highlighter_factory(
                 Rc::new(move |_lang| {
@@ -648,7 +728,7 @@ impl LogsView {
         let table_sub = cx.subscribe_in(
             &table_state,
             window,
-            |this, _, event: &TableEvent, window, cx| match event {
+            |this, table, event: &TableEvent, window, cx| match event {
                 TableEvent::SelectRow(ix) | TableEvent::DoubleClickedRow(ix) => {
                     this.selected_row = Some(*ix);
                     this.inspector_visible = true;
@@ -659,6 +739,9 @@ impl LogsView {
                     this.selected_row = None;
                     this.sync_inspector_editor(window, cx);
                     cx.notify();
+                }
+                TableEvent::ColumnWidthsChanged(widths) => {
+                    table.update(cx, |t, _| t.delegate_mut().apply_column_widths(widths));
                 }
                 _ => {}
             },
@@ -682,6 +765,7 @@ impl LogsView {
             controller,
             on_notice,
             filter_input,
+            split_state,
             table_state,
             json_editor,
             is_dark_flag,
@@ -695,6 +779,7 @@ impl LogsView {
             row_count: 0,
             selected_row: None,
             newest_first: true,
+            has_pending_logs: false,
             inspector_visible: true,
             inspector_pretty: true,
             _filter_sub: filter_sub,
@@ -707,6 +792,10 @@ impl LogsView {
 
     pub fn sync_language(&mut self, lang: AppLanguage, cx: &mut Context<Self>) {
         self.table_state.update(cx, |table, cx| {
+            let widths: Vec<Pixels> = (0..table.delegate().columns_count(cx))
+                .filter_map(|i| table.col_width(i))
+                .collect();
+            table.delegate_mut().apply_column_widths(&widths);
             table.delegate_mut().set_language(lang);
             table.refresh(cx);
         });
@@ -715,6 +804,21 @@ impl LogsView {
 
     pub fn refresh_if_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_if_changed_with_scroll(false, window, cx);
+    }
+
+    fn is_table_at_latest(&self, cx: &App) -> bool {
+        let tbl = self.table_state.read(cx);
+        let base = &tbl.vertical_scroll_handle.0.borrow().base_handle;
+        let scrolled_y: f32 = (-base.offset().y).into();
+        let max_y: f32 = base.max_offset().y.into();
+        if max_y <= 0.0 {
+            return true;
+        }
+        if self.newest_first {
+            scrolled_y <= 4.0
+        } else {
+            scrolled_y >= max_y - 4.0
+        }
     }
 
     pub fn refresh_if_changed_with_scroll(
@@ -742,9 +846,26 @@ impl LogsView {
             }
         };
         let filter = self.filter_input.read(cx).value().to_string();
-        if !force_scroll_latest && !file_changed && !path_changed && filter == self.last_filter {
+        let filter_changed = filter != self.last_filter;
+        let at_latest = self.is_table_at_latest(cx);
+
+        // Do not auto-refresh or yank the viewport while the user is reading scrolled-down logs.
+        if !force_scroll_latest && !path_changed && !filter_changed && !at_latest {
+            if file_changed && !self.has_pending_logs {
+                self.has_pending_logs = true;
+                cx.notify();
+            }
             return;
         }
+        if !force_scroll_latest
+            && !file_changed
+            && !path_changed
+            && !filter_changed
+            && !self.has_pending_logs
+        {
+            return;
+        }
+        self.has_pending_logs = false;
         self.recompute_filtered(force_scroll_latest, window, cx);
     }
 
@@ -833,7 +954,8 @@ impl LogsView {
         self.last_filter = filter;
         self.row_count = parsed.len();
 
-        let should_follow_latest = force_scroll_latest || was_on_latest;
+        let should_follow_latest =
+            force_scroll_latest || (was_on_latest && self.is_table_at_latest(cx));
         let next_selected = if self.row_count == 0 {
             None
         } else if should_follow_latest {
@@ -892,8 +1014,11 @@ impl LogsView {
             return;
         }
         self.last_inspector_text = next_text.clone();
+        let fold_ranges = compute_json_fold_ranges(&next_text);
         self.json_editor.update(cx, |state, cx| {
+            state.unfold_all(cx);
             state.set_value(next_text, window, cx);
+            state.apply_highlighter_fold_candidates(fold_ranges, cx);
         });
     }
 
@@ -912,6 +1037,7 @@ impl LogsView {
                     this.pending_line.clear();
                     this.row_count = 0;
                     this.selected_row = None;
+                    this.has_pending_logs = false;
                     this.last_inspector_text.clear();
                     this.json_editor.update(cx, |state, cx| {
                         state.set_value("", window, cx);
@@ -1008,6 +1134,32 @@ impl Render for LogsView {
                                 .items_center()
                                 .gap_1p5()
                                 .flex_shrink_0()
+                                .when(row.is_json && self.inspector_pretty, |el| {
+                                    el.child(
+                                        Button::new("log-insp-fold")
+                                            .label(tr(lang, "折叠", "Fold"))
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.json_editor.update(cx, |ed, cx| {
+                                                    if has_nested_fold_candidate(
+                                                        ed.fold_candidates(),
+                                                    ) {
+                                                        ed.fold_at_level(2, cx);
+                                                    } else {
+                                                        ed.fold_all(cx);
+                                                    }
+                                                });
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("log-insp-unfold")
+                                            .label(tr(lang, "展开", "Unfold"))
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.json_editor.update(cx, |ed, cx| {
+                                                    ed.unfold_all(cx);
+                                                });
+                                            })),
+                                    )
+                                })
                                 .when(row.is_json, |el| {
                                     el.child(
                                         Button::new("log-insp-fmt")
@@ -1168,6 +1320,21 @@ impl Render for LogsView {
                                 this.refresh_if_changed_with_scroll(true, window, cx);
                             })),
                     )
+                    .when(self.has_pending_logs, |el| {
+                        let lbl = if self.newest_first {
+                            tr(lang, "↑ 有新日志 · 回顶部", "↑ New Logs · Top")
+                        } else {
+                            tr(lang, "↓ 有新日志 · 到底部", "↓ New Logs · Bottom")
+                        };
+                        el.child(
+                            Button::new("logs-resume-live")
+                                .label(lbl)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.has_pending_logs = false;
+                                    this.recompute_filtered(true, window, cx);
+                                })),
+                        )
+                    })
                     .child(div().flex_1())
                     .child(
                         Button::new("logs-toggle-inspector")
@@ -1198,26 +1365,36 @@ impl Render for LogsView {
                     ),
             )
             .child(
-                div().flex_1().min_h(px(0.)).child(
-                    h_resizable("logs-split-pane")
-                        .child(
-                            resizable_panel().size_range(px(300.)..Pixels::MAX).child(
-                                DataTable::new(&self.table_state)
-                                    .bordered(false)
-                                    .stripe(true)
-                                    .scrollbar_visible(true, true)
-                                    .scrollbar_mode(ScrollbarMode::Always),
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .child(
+                        h_resizable("logs-split-pane")
+                            .with_state(&self.split_state)
+                            .child(
+                                resizable_panel()
+                                    .overflow_hidden()
+                                    .size_range(px(300.)..Pixels::MAX)
+                                    .child(
+                                        DataTable::new(&self.table_state)
+                                            .bordered(false)
+                                            .stripe(true)
+                                            .scrollbar_visible(true, true)
+                                            .scrollbar_mode(ScrollbarMode::Always),
+                                    ),
+                            )
+                            .child(
+                                resizable_panel()
+                                    .overflow_hidden()
+                                    .visible(show_inspector)
+                                    .size(px(360.))
+                                    .size_range(px(240.)..px(680.))
+                                    .fixed()
+                                    .child(inspector_pane),
                             ),
-                        )
-                        .child(
-                            resizable_panel()
-                                .visible(show_inspector)
-                                .size(px(360.))
-                                .size_range(px(240.)..px(680.))
-                                .fixed()
-                                .child(inspector_pane),
-                        ),
-                ),
+                    ),
             )
             .child(
                 div()
@@ -1246,7 +1423,10 @@ impl Render for LogsView {
 
 #[cfg(test)]
 mod tests {
-    use super::{JsonTokenKind, parse_log_row, pretty_format_json, tokenize_json_line};
+    use super::{
+        JsonTokenKind, compute_json_fold_ranges, has_nested_fold_candidate, parse_log_row,
+        pretty_format_json, tokenize_json_line,
+    };
 
     #[test]
     fn parse_log_row_extracts_structured_fields_and_falls_back_for_plain_text() {
@@ -1306,5 +1486,24 @@ mod tests {
                 .iter()
                 .any(|(k, v)| *k == JsonTokenKind::Punctuation && v == ":")
         );
+    }
+
+    #[test]
+    fn compute_json_fold_ranges_handles_nested_keys_arrays_and_braces_in_strings() {
+        let json = "{\n  \"msg\": \"literal { not a brace }\",\n  \"tls\": {\n    \"sni\": \"chatgpt.com\",\n    \"groups\": [\n      \"X25519\",\n      \"secp256r1\"\n    ]\n  },\n  \"empty\": {}\n}";
+        let ranges = compute_json_fold_ranges(json);
+        let pairs: Vec<(usize, usize)> =
+            ranges.iter().map(|r| (r.start_line, r.end_line)).collect();
+        assert_eq!(pairs, vec![(0, 10), (2, 8), (4, 7)]);
+        assert!(has_nested_fold_candidate(&ranges));
+
+        let flat = compute_json_fold_ranges("{\n  \"a\": 1,\n  \"b\": 2\n}");
+        assert_eq!(
+            flat.iter()
+                .map(|r| (r.start_line, r.end_line))
+                .collect::<Vec<_>>(),
+            vec![(0, 3)]
+        );
+        assert!(!has_nested_fold_candidate(&flat));
     }
 }

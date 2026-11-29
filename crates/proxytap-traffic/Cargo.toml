@@ -1,0 +1,11 @@
+[package]
+name = "proxytap-traffic"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+flate2 = { workspace = true }
+httparse = { workspace = true }
+serde = { workspace = true }
+sha2 = { workspace = true }
+x509-parser = { workspace = true }

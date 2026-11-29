@@ -1146,3 +1146,43 @@ fn system_proxy_and_transparent_proxy_toggle_independently_and_legacy_manual_mig
     assert!(ctrl.tray_snapshot().transparent_enabled);
     assert!(!transparent.events().iter().any(|e| e == "stop"));
 }
+
+#[test]
+fn toggle_mitm_requires_trusted_ca_and_can_disable_cleanly() {
+    use proxytap_tray::controller::MitmToggleOutcome;
+
+    let dir = tempdir().unwrap();
+    let store = ConfigStore::new(dir.path().to_path_buf());
+    store.save(&sample_config(false, ProxyMode::Pac)).unwrap();
+
+    let engine = Arc::new(FakeEngine::default());
+    let sys = Arc::new(FakeSysProxy::with_status(DaemonStatus::Enabled));
+    let ctrl = TrayAppController::new(store.clone(), engine, sys, None).unwrap();
+
+    // Fresh config dir has no trusted Root CA in macOS Keychain -> enabling MITM must refuse.
+    assert!(!ctrl.config().mitm.enabled);
+    assert!(!ctrl.tray_snapshot().mitm_enabled);
+    let outcome = ctrl.toggle_mitm().unwrap();
+    assert_eq!(outcome, MitmToggleOutcome::RequiresCaTrust);
+    assert!(!ctrl.config().mitm.enabled);
+    assert!(!ctrl.tray_snapshot().mitm_enabled);
+
+    // If MITM was already enabled in config, toggle_mitm disables it cleanly without needing CA trust.
+    let mut cfg = sample_config(false, ProxyMode::Pac);
+    cfg.mitm.enabled = true;
+    store.save(&cfg).unwrap();
+    let ctrl_on = TrayAppController::new(
+        store.clone(),
+        Arc::new(FakeEngine::default()),
+        Arc::new(FakeSysProxy::with_status(DaemonStatus::Enabled)),
+        None,
+    )
+    .unwrap();
+    assert!(ctrl_on.tray_snapshot().mitm_enabled);
+
+    let off = ctrl_on.toggle_mitm().unwrap();
+    assert_eq!(off, MitmToggleOutcome::Disabled);
+    assert!(!ctrl_on.config().mitm.enabled);
+    assert!(!ctrl_on.tray_snapshot().mitm_enabled);
+    assert!(!store.load().unwrap().mitm.enabled);
+}

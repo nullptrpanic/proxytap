@@ -20,7 +20,8 @@ use proxytap_logger::{
 use proxytap_transparent::{RealTransparentProxyBackend, TransparentStatus};
 use proxytap_tray::config::{AppLanguage, ProxyMode};
 use proxytap_tray::{
-    ConfigStore, ControllerError, RealSysProxyBackend, TrayAppController, TrayController, TrayEvent,
+    ConfigStore, ControllerError, MitmToggleOutcome, RealSysProxyBackend, TrayAppController,
+    TrayController, TrayEvent,
 };
 
 use crate::platform::{raise_nofile_limit, read_clipboard, show_hud_toast, write_clipboard};
@@ -30,7 +31,7 @@ use crate::ui::pac_rules_view::PacTab;
 use crate::ui::prefs_view::PrefsTab;
 use crate::ui::theme::sync_macos_theme;
 use crate::ui::window_shell::{OpenLogsCallback, WindowShell, WindowTarget};
-use crate::ui::{Banner, SharedController, WindowId};
+use crate::ui::{Banner, SharedController, ToggleMitmCallback, WindowId};
 
 // Store WeakEntity so closing a window drops WindowShell and all child views/timers immediately.
 type WindowMap = Rc<RefCell<HashMap<WindowId, (AnyWindowHandle, WeakEntity<WindowShell>)>>>;
@@ -82,6 +83,7 @@ fn main() {
         .expect("init controller"),
     );
     engine.attach_mitm_runtime(controller.create_mitm_runtime());
+    engine.attach_traffic_reporter(controller.traffic_reporter());
 
     let app_controller = Arc::clone(&controller);
     gpui_kit::application()
@@ -303,6 +305,9 @@ fn handle_tray_event(
                 });
             })
             .detach();
+        }
+        TrayEvent::ToggleMitm => {
+            trigger_toggle_mitm(controller, tray, windows, cx);
         }
         TrayEvent::SetMode(mode) => {
             let bg_ctrl = Arc::clone(controller);
@@ -817,10 +822,26 @@ fn open_or_focus_window(
         );
     });
 
+    let mitm_ctrl = Arc::clone(controller);
+    let mitm_tray = Rc::clone(tray);
+    let mitm_windows = Rc::clone(windows);
+    let on_toggle_mitm: ToggleMitmCallback = Rc::new(move |cx| {
+        trigger_toggle_mitm(&mitm_ctrl, &mitm_tray, &mitm_windows, cx);
+    });
+
     let ctrl_clone = Arc::clone(controller);
     match gpui_kit::open_window(options, cx, |window, cx| {
-        let entity = cx
-            .new(|cx| WindowShell::new(ctrl_clone, target, on_tray_sync, on_open_logs, window, cx));
+        let entity = cx.new(|cx| {
+            WindowShell::new(
+                ctrl_clone,
+                target,
+                on_tray_sync,
+                on_open_logs,
+                on_toggle_mitm,
+                window,
+                cx,
+            )
+        });
         if let Some(b) = banner {
             entity.update(cx, |view, cx| view.set_banner(Some(b), cx));
         }
@@ -838,6 +859,82 @@ fn open_or_focus_window(
             error!(entry = entry, "failed to open window");
         }
     }
+}
+
+fn trigger_toggle_mitm(
+    controller: &SharedController,
+    tray: &Rc<RefCell<TrayController>>,
+    windows: &WindowMap,
+    cx: &mut App,
+) {
+    let bg_ctrl = Arc::clone(controller);
+    let bg_ctrl_task = Arc::clone(controller);
+    let bg_tray = Rc::clone(tray);
+    let bg_windows = Rc::clone(windows);
+    cx.spawn(async move |cx| {
+        let res = cx
+            .background_executor()
+            .spawn(async move { bg_ctrl_task.toggle_mitm() })
+            .await;
+        cx.update(|cx| {
+            let snapshot = bg_ctrl.tray_snapshot();
+            let lang = snapshot.language;
+            bg_tray.borrow_mut().update(&snapshot);
+            let windows_for_defer = Rc::clone(&bg_windows);
+            cx.defer(move |cx| {
+                sync_all_open_windows(&windows_for_defer, cx);
+            });
+            match res {
+                Ok(MitmToggleOutcome::Enabled) => {
+                    show_hud_toast(
+                        tr(lang, "已开启中间人解密", "MITM Decryption Turned On"),
+                        cx,
+                    );
+                }
+                Ok(MitmToggleOutcome::Disabled) => {
+                    show_hud_toast(
+                        tr(lang, "已关闭中间人解密", "MITM Decryption Turned Off"),
+                        cx,
+                    );
+                }
+                Ok(MitmToggleOutcome::RequiresCaTrust) => {
+                    open_or_focus_window(
+                        WindowTarget::PreferencesMitmCa,
+                        Some(Banner {
+                            text: tr(
+                                lang,
+                                "请先安装并信任 ProxyTap 根证书，然后才能开启中间人解密。",
+                                "Please install and trust the ProxyTap Root CA first before enabling MITM decryption.",
+                            )
+                            .to_string(),
+                            is_error: true,
+                        }),
+                        &bg_ctrl,
+                        &bg_tray,
+                        &bg_windows,
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    open_or_focus_window(
+                        WindowTarget::Alert(AlertKind::general_error(
+                            "切换中间人解密失败",
+                            "Failed to Toggle MITM Decryption",
+                            "保存或应用中间人解密开关时发生错误，详情如下。",
+                            "An error occurred while updating MITM decryption state.",
+                            format_controller_error(lang, &err),
+                        )),
+                        None,
+                        &bg_ctrl,
+                        &bg_tray,
+                        &bg_windows,
+                        cx,
+                    );
+                }
+            }
+        });
+    })
+    .detach();
 }
 
 fn notify_mitm_ca_revoked(

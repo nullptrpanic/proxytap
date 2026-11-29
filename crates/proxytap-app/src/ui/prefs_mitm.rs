@@ -241,25 +241,6 @@ impl PrefsView {
         }
     }
 
-    fn jump_to_mitm_ca_with_trust_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.flush_selected_mitm_rule_inputs(window, cx);
-        self.mitm_sub_tab = MitmSubTab::Ca;
-        self.refresh_mitm_ca_info_async(window, cx);
-        (self.on_saved)(
-            Some(
-                tr(
-                    self.language,
-                    "请先安装并信任 ProxyTap 根证书，然后才能开启中间人解密。",
-                    "Please install and trust the ProxyTap Root CA first before enabling MITM decryption.",
-                )
-                .to_string(),
-            ),
-            true,
-            cx,
-        );
-        cx.notify();
-    }
-
     pub(super) fn build_preview_mitm_config(&self, lang: AppLanguage) -> MitmConfig {
         MitmConfig {
             enabled: self.mitm_enabled,
@@ -546,25 +527,39 @@ impl PrefsView {
                         div()
                             .flex()
                             .items_center()
-                            .gap_3()
+                            .gap_2p5()
                             .child(
-                                Checkbox::new("mitm-master-enable")
-                                    .small()
-                                    .checked(self.mitm_enabled)
-                                    .label(tr(lang, "开启中间人解密", "Enable MITM Decryption"))
-                                    .on_click(cx.listener(|this, checked: &bool, window, cx| {
-                                        if *checked && !this.is_mitm_ca_trusted() {
-                                            // Do not enable before Root CA is installed and trusted.
-                                            this.mitm_enabled = false;
-                                            this.jump_to_mitm_ca_with_trust_prompt(window, cx);
+                                div()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(px(7.))
+                                    .bg(if self.mitm_enabled {
+                                        green.opacity(0.14)
+                                    } else {
+                                        soft_pill_bg(is_dark)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if self.mitm_enabled {
+                                        green
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(
+                                        if self.mitm_enabled {
+                                            green
                                         } else {
-                                            this.mitm_enabled = *checked;
-                                            if !*checked {
-                                                (this.on_saved)(None, false, cx);
-                                            }
-                                            cx.notify();
-                                        }
-                                    })),
+                                            theme.muted_foreground.opacity(0.6)
+                                        },
+                                    ))
+                                    .child(if self.mitm_enabled {
+                                        tr(lang, "已开启（托盘切换）", "Enabled (Toggle in Tray)")
+                                    } else {
+                                        tr(lang, "未开启（托盘切换）", "Off (Toggle in Tray)")
+                                    }),
                             )
                             .child(
                                 div()

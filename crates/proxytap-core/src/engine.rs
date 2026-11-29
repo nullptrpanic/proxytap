@@ -9,6 +9,7 @@ use crate::mitm_proxy::{MitmPacRoutePolicy, MitmRuntime};
 use crate::pac::{PacError, PacServer, fetch_gfwlist as fetch_gfwlist_async};
 use crate::shadowsocks::{EndpointConfig, ShadowsocksError, ShadowsocksHttpServer};
 use proxytap_mitm::MitmConfig;
+use proxytap_traffic::TrafficReporter;
 
 #[derive(Debug, Clone)]
 pub struct EngineStartSpec {
@@ -83,6 +84,7 @@ pub struct LocalProxyEngine {
     lifecycle_lock: Mutex<()>,
     running: Mutex<Option<RunningServices>>,
     mitm_runtime: Mutex<Option<Arc<MitmRuntime>>>,
+    traffic_reporter: Mutex<TrafficReporter>,
     observers: Mutex<Vec<Arc<dyn TrafficObserver>>>,
 }
 
@@ -98,6 +100,7 @@ impl LocalProxyEngine {
             lifecycle_lock: Mutex::new(()),
             running: Mutex::new(None),
             mitm_runtime: Mutex::new(None),
+            traffic_reporter: Mutex::new(TrafficReporter::noop()),
             observers: Mutex::new(Vec::new()),
         })
     }
@@ -108,8 +111,22 @@ impl LocalProxyEngine {
         }
     }
 
+    pub fn attach_traffic_reporter(&self, reporter: TrafficReporter) {
+        if let Ok(mut guard) = self.traffic_reporter.lock() {
+            *guard = reporter;
+        }
+    }
+
     fn current_mitm_runtime(&self) -> Option<Arc<MitmRuntime>> {
         self.mitm_runtime.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn current_traffic_reporter(&self) -> TrafficReporter {
+        self.traffic_reporter
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_else(TrafficReporter::noop)
     }
 
     pub fn add_observer(&self, observer: Arc<dyn TrafficObserver>) {
@@ -141,15 +158,17 @@ impl ProxyEngine for LocalProxyEngine {
         self.stop_inner(prev);
 
         let mitm_rt = self.current_mitm_runtime();
+        let traffic_rep = self.current_traffic_reporter();
         let started = self.runtime.block_on(async {
             let session_conn_cancel = CancellationToken::new();
             let (http_res, pac_res) = tokio::join!(
-                ShadowsocksHttpServer::start_with_mitm(
+                ShadowsocksHttpServer::start_with_mitm_and_traffic(
                     &spec.http_listen_addr,
                     spec.http_port,
                     &spec.endpoint,
                     session_conn_cancel.clone(),
                     mitm_rt,
+                    traffic_rep,
                 ),
                 PacServer::start(spec.pac_port, spec.pac_script.clone()),
             );
@@ -208,17 +227,19 @@ impl ProxyEngine for LocalProxyEngine {
         };
 
         let mitm_rt = self.current_mitm_runtime();
+        let traffic_rep = self.current_traffic_reporter();
         let started = self.runtime.block_on(async {
             // Stop only the listening socket so existing in-flight tunnels finish cleanly
             // across endpoint switches; a later `stop()` cancels `session_conn_cancel` and
             // aborts all tunnels (both pre-switch and post-switch).
             http.shutdown_listener_only().await;
-            match ShadowsocksHttpServer::start_with_mitm(
+            match ShadowsocksHttpServer::start_with_mitm_and_traffic(
                 http_listen_addr,
                 http_port,
                 endpoint,
                 session_conn_cancel.clone(),
                 mitm_rt,
+                traffic_rep,
             )
             .await
             {

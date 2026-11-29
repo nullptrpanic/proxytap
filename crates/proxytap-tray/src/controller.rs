@@ -17,7 +17,8 @@ use proxytap_daemon::{DaemonStatus, SysProxyClient, SysProxyError};
 use proxytap_logger::{
     FileLogHandle, LOG_FILE_NAME, LoggerEntry, error, info, resolve_log_dir, warn,
 };
-use proxytap_mitm::{CaError, MitmCaManager, MitmConfig, MitmRuleAction};
+use proxytap_mitm::{CaError, CaTrustStatus, MitmCaManager, MitmConfig, MitmRuleAction};
+use proxytap_traffic::{TrafficConfig, TrafficHub, TrafficReporter};
 use proxytap_transparent::{
     NoopTransparentProxyBackend, ResolvedProxyEndpoint, TransparentAction, TransparentError,
     TransparentMode, TransparentProxyBackend, TransparentProxyServer, TransparentRule,
@@ -30,6 +31,14 @@ use crate::config::{
     SsUrlError, parse_ss_url,
 };
 use crate::tray::{TrayServerItem, TraySnapshot};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MitmToggleOutcome {
+    Enabled,
+    Disabled,
+    /// Root CA is not installed/trusted yet; MITM stays off and UI should guide user to Root CA tab.
+    RequiresCaTrust,
+}
 
 #[derive(Debug, Error)]
 pub enum ControllerError {
@@ -185,6 +194,7 @@ pub struct TrayAppController<
     transparent: Arc<T>,
     mitm_ca: Arc<MitmCaManager>,
     mitm_internal_token: String,
+    traffic_hub: Arc<TrafficHub>,
     log_handle: Option<FileLogHandle>,
     /// Set once `shutdown()` begins; prevents any in-flight or subsequent background task
     /// from re-enabling the proxy engine, system proxy, or transparent proxy extension.
@@ -226,6 +236,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         let mut config = store.load()?;
         let mitm_ca = Arc::new(MitmCaManager::new(store.app_support_dir().clone()));
         let mitm_internal_token = uuid::Uuid::new_v4().simple().to_string();
+        let traffic_hub = TrafficHub::new(TrafficConfig::default());
         let mut cached_pac = None;
         if config.pac.rule_count == 0
             && let Ok(text) = decode_gfwlist(&store.read_gfwlist_b64())
@@ -259,6 +270,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             transparent,
             mitm_ca,
             mitm_internal_token,
+            traffic_hub,
             log_handle,
             shutting_down: AtomicBool::new(false),
             op_lock: Mutex::new(()),
@@ -307,6 +319,14 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
 
     pub fn engine_status(&self) -> EngineStatus {
         self.engine.status()
+    }
+
+    pub fn traffic_hub(&self) -> Arc<TrafficHub> {
+        Arc::clone(&self.traffic_hub)
+    }
+
+    pub fn traffic_reporter(&self) -> TrafficReporter {
+        self.traffic_hub.reporter()
     }
 
     pub fn mitm_ca(&self) -> Arc<MitmCaManager> {
@@ -1441,6 +1461,24 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         };
         self.run_transparent_follow_up(tp_follow_up);
         Ok(())
+    }
+
+    /// Toggles MITM decryption from external entry points (Tray menu / Traffic Dashboard).
+    /// Uses the exact same 3-way Root CA trust check before enabling; if untrusted, keeps MITM
+    /// disabled and returns `MitmToggleOutcome::RequiresCaTrust`.
+    pub fn toggle_mitm(&self) -> Result<MitmToggleOutcome, ControllerError> {
+        if self.is_shutting_down() {
+            return Ok(MitmToggleOutcome::Disabled);
+        }
+        if self.config().mitm.enabled {
+            self.set_mitm_enabled(false)?;
+            return Ok(MitmToggleOutcome::Disabled);
+        }
+        if self.mitm_ca.check_trust_status() != CaTrustStatus::Trusted {
+            return Ok(MitmToggleOutcome::RequiresCaTrust);
+        }
+        self.set_mitm_enabled(true)?;
+        Ok(MitmToggleOutcome::Enabled)
     }
 
     /// Detects the corner case where MITM is currently enabled but the Root CA was deleted

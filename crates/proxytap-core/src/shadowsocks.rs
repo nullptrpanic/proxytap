@@ -25,7 +25,9 @@ use tokio::net::{TcpListener, lookup_host};
 use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
+use crate::dns_resolve::RemoteDnsCache;
 use crate::mitm_proxy::{MitmRuntime, serve_http_or_mitm_connection};
+use proxytap_traffic::TrafficReporter;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ShadowsocksCipher {
@@ -299,6 +301,25 @@ impl ShadowsocksHttpServer {
         conn_cancel: CancellationToken,
         mitm_runtime: Option<Arc<MitmRuntime>>,
     ) -> Result<Self, ShadowsocksError> {
+        Self::start_with_mitm_and_traffic(
+            listen_addr,
+            port,
+            endpoint,
+            conn_cancel,
+            mitm_runtime,
+            TrafficReporter::noop(),
+        )
+        .await
+    }
+
+    pub async fn start_with_mitm_and_traffic(
+        listen_addr: &str,
+        port: u16,
+        endpoint: &EndpointConfig,
+        conn_cancel: CancellationToken,
+        mitm_runtime: Option<Arc<MitmRuntime>>,
+        traffic_reporter: TrafficReporter,
+    ) -> Result<Self, ShadowsocksError> {
         let bind_addr = resolve_bind_addr(listen_addr, port).await?;
         let remote = build_server_addr(&endpoint.host, endpoint.port)?;
         let mut ss_cfg = SsServerConfig::new(
@@ -332,6 +353,7 @@ impl ShadowsocksHttpServer {
         let accept_cancel = CancellationToken::new();
         let loop_accept_cancel = accept_cancel.clone();
         let loop_conn_cancel = conn_cancel.clone();
+        let dns_cache = RemoteDnsCache::new();
 
         let task = tokio::spawn(async move {
             loop {
@@ -345,6 +367,8 @@ impl ShadowsocksHttpServer {
                                 let conn_ctx = Arc::clone(&context);
                                 let conn_balancer = balancer.clone();
                                 let conn_mitm = mitm_runtime.clone();
+                                let conn_reporter = traffic_reporter.clone();
+                                let conn_dns = Arc::clone(&dns_cache);
                                 let per_conn_cancel = loop_conn_cancel.clone();
                                 tokio::spawn(async move {
                                     let wrapped = CancellableStream::new(stream, per_conn_cancel.clone());
@@ -356,6 +380,8 @@ impl ShadowsocksHttpServer {
                                         conn_ctx,
                                         conn_balancer,
                                         conn_mitm,
+                                        conn_reporter,
+                                        conn_dns,
                                     )
                                     .await
                                         && !per_conn_cancel.is_cancelled()

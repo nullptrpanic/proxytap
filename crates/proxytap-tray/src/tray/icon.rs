@@ -67,3 +67,7 @@ pub fn transparent_proxy_symbol() -> Option<Retained<NSImage>> {
 pub fn traffic_panel_symbol() -> Option<Retained<NSImage>> {
     sf_symbol_template("waveform.path.ecg.rectangle")
 }
+
+pub fn mitm_symbol() -> Option<Retained<NSImage>> {
+    sf_symbol_template("lock.shield")
+}

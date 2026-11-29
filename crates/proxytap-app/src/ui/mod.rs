@@ -6,9 +6,11 @@ pub mod pac_rules_view;
 pub mod prefs_mitm;
 pub mod prefs_transparent;
 pub mod prefs_view;
+mod selectable_text;
 pub mod servers_view;
 pub mod tag_input;
 pub mod theme;
+mod traffic_tables;
 pub mod traffic_view;
 pub mod window_shell;
 
@@ -25,6 +27,7 @@ use self::i18n::tr;
 pub type SharedController =
     Arc<TrayAppController<LocalProxyEngine, RealSysProxyBackend, RealTransparentProxyBackend>>;
 pub type NoticeCallback = Rc<dyn Fn(Option<String>, bool, &mut App)>;
+pub type ToggleMitmCallback = Rc<dyn Fn(&mut App)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WindowId {
@@ -56,7 +59,7 @@ impl WindowId {
             WindowId::Preferences => size(px(1000.), px(680.)),
             WindowId::Pac => size(px(860.), px(560.)),
             WindowId::Logs => size(px(980.), px(540.)),
-            WindowId::Traffic => size(px(520.), px(300.)),
+            WindowId::Traffic => size(px(1200.), px(760.)),
             WindowId::About => size(px(440.), px(310.)),
             WindowId::Alert => size(px(530.), px(380.)),
         }

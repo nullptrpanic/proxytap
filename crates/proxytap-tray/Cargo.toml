@@ -17,6 +17,7 @@ proxytap-core = { workspace = true }
 proxytap-daemon = { workspace = true }
 proxytap-logger = { workspace = true }
 proxytap-mitm = { workspace = true }
+proxytap-traffic = { workspace = true }
 proxytap-transparent = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

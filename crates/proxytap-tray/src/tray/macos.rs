@@ -16,8 +16,8 @@ use objc2_foundation::{
 
 use crate::config::{AppLanguage, ProxyMode};
 use crate::tray::icon::{
-    paper_plane_icon, power_symbol, proxy_mode_symbol, system_proxy_symbol, traffic_panel_symbol,
-    transparent_proxy_symbol,
+    mitm_symbol, paper_plane_icon, power_symbol, proxy_mode_symbol, system_proxy_symbol,
+    traffic_panel_symbol, transparent_proxy_symbol,
 };
 use crate::tray::model::{
     TrayEvent, TraySnapshot, format_mode_tooltip, format_proxy_mode_badge,
@@ -307,13 +307,30 @@ impl TrayMenuDelegate {
         }
         menu.addItem(&proxy_mode_item);
 
+        let mitm_title = tr(lang, "中间人解密", "MITM Decryption");
+        let mitm_item = self.action_item(mitm_title, TrayEvent::ToggleMitm, snapshot.mitm_enabled);
+        let mitm_badge = if snapshot.mitm_enabled {
+            tr(lang, "已开启", "On")
+        } else {
+            tr(lang, "已关闭", "Off")
+        };
+        apply_badge_or_suffix(&mitm_item, mitm_title, mitm_badge, false);
+        mitm_item.setToolTip(Some(&NSString::from_str(tr(
+            lang,
+            "开启或关闭 HTTPS 中间人解密（需先在偏好设置中安装并信任根证书）",
+            "Toggle HTTPS MITM decryption (requires installing & trusting the Root CA in Preferences)",
+        ))));
+        if let Some(symbol) = mitm_symbol() {
+            mitm_item.setImage(Some(&symbol));
+        }
+        menu.addItem(&mitm_item);
+
         let traffic_title = tr(lang, "流量看板…", "Traffic Dashboard…");
         let traffic = self.action_item(traffic_title, TrayEvent::OpenTrafficPanel, false);
-        apply_badge_or_suffix(&traffic, traffic_title, tr(lang, "即将推出", "Soon"), false);
         traffic.setToolTip(Some(&NSString::from_str(tr(
             lang,
-            "实时连接与请求看板（类似 Proxifier / Charles，即将推出）",
-            "Live connection & request inspector (Proxifier / Charles style — coming soon)",
+            "实时 TCP 连接分组与 HTTP / SSE / WebSocket 流量看板",
+            "Live TCP connection groups and HTTP / SSE / WebSocket traffic inspector",
         ))));
         if let Some(symbol) = traffic_panel_symbol() {
             traffic.setImage(Some(&symbol));
