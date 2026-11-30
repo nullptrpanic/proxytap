@@ -24,4 +24,5 @@ pub use matcher::{
 pub use model::{
     ResolvedProxyEndpoint, TransparentAction, TransparentConfig, TransparentMode,
     TransparentProxyServer, TransparentRule, TransparentRuntimeSnapshot, TransparentStatus,
+    is_valid_proxy_host,
 };

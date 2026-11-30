@@ -113,7 +113,7 @@ pub fn evaluate_mitm_for_pac_host(config: &MitmConfig, host: &str) -> bool {
     .decrypt
 }
 
-fn rule_matches(rule: &MitmRule, flow: &MitmFlowContext) -> bool {
+pub(crate) fn rule_matches(rule: &MitmRule, flow: &MitmFlowContext) -> bool {
     let app_ok = if flow.enforce_app_filter {
         matches_apps(&rule.apps, &flow.app_identities)
     } else {
@@ -127,7 +127,7 @@ fn rule_matches(rule: &MitmRule, flow: &MitmFlowContext) -> bool {
         )
 }
 
-fn is_self_process(flow: &MitmFlowContext, host_pid: u32) -> bool {
+pub(crate) fn is_self_process(flow: &MitmFlowContext, host_pid: u32) -> bool {
     if host_pid > 0 && flow.pid == Some(host_pid) {
         return true;
     }
@@ -197,7 +197,7 @@ fn matches_hosts(patterns: &[String], hostname: Option<&str>, remote_ip: Option<
     })
 }
 
-fn strip_brackets(raw: &str) -> &str {
+pub(crate) fn strip_brackets(raw: &str) -> &str {
     raw.strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(raw)
@@ -372,6 +372,7 @@ mod tests {
                     apps: vec!["*".to_string()],
                     hosts: vec!["*.apple.com".to_string()],
                     action: MitmRuleAction::Bypass,
+                    header_rewrites: Vec::new(),
                 },
                 MitmRule {
                     id: "r2".to_string(),
@@ -380,6 +381,7 @@ mod tests {
                     apps: vec!["*Chrome*".to_string()],
                     hosts: vec!["*.baidu.com".to_string(), "1.1.1.1-2.2.2.2".to_string()],
                     action: MitmRuleAction::Decrypt,
+                    header_rewrites: Vec::new(),
                 },
             ],
             ..MitmConfig::default()

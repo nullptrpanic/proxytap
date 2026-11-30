@@ -87,51 +87,99 @@ fn extract_first_line(sample: &[u8]) -> String {
     String::from_utf8_lossy(&sample[..end]).trim().to_string()
 }
 
-/// Parses a TLS ClientHello record passively without consuming or altering the stream.
+/// Parses a TLS ClientHello (including multi-record fragmented ClientHellos such as PQ/ML-KEM
+/// handshakes) passively without consuming or altering the stream.
 pub fn parse_tls_client_hello(data: &[u8]) -> Option<TlsHandshakeInfo> {
     // TLS record header: ContentType(0x16 = Handshake), LegacyVersion(0x03 0x00..=0x04), Length(2)
     if data.len() < 9 || data[0] != 0x16 || data[1] != 0x03 || data[2] > 0x04 {
         return None;
     }
-    let record_len = u16::from_be_bytes([data[3], data[4]]) as usize;
-    if record_len == 0 || record_len > 18_432 {
+    let first_record_len = u16::from_be_bytes([data[3], data[4]]) as usize;
+    if first_record_len == 0 || first_record_len > 18_432 {
         return None;
     }
-    let record_end = (5 + record_len).min(data.len());
-    let mut off = 5;
-    if off + 4 > record_end || data[off] != 0x01 {
+    let first_record_end = (5 + first_record_len).min(data.len());
+
+    // Fast path: single record holds the full ClientHello (or no subsequent record is present).
+    // Slow path: reassemble consecutive `0x16` Handshake record payloads (up to 64 KiB) so SNI
+    // carried in later records is still parsed accurately.
+    const MAX_REASSEMBLED_CLIENT_HELLO: usize = 64 * 1024;
+    let reassembled_owned: Vec<u8>;
+    let hs: &[u8] = if first_record_end == data.len()
+        || (first_record_end >= 9
+            && data[5] == 0x01
+            && 4 + (((data[6] as usize) << 16) | ((data[7] as usize) << 8) | (data[8] as usize))
+                <= first_record_len)
+    {
+        &data[5..first_record_end]
+    } else {
+        let mut buf = Vec::with_capacity(data.len().min(MAX_REASSEMBLED_CLIENT_HELLO));
+        let mut pos = 0usize;
+        while pos + 5 <= data.len() && buf.len() < MAX_REASSEMBLED_CLIENT_HELLO {
+            if data[pos] != 0x16 || data[pos + 1] != 0x03 || data[pos + 2] > 0x04 {
+                break;
+            }
+            let rec_len = u16::from_be_bytes([data[pos + 3], data[pos + 4]]) as usize;
+            if rec_len == 0 || rec_len > 18_432 {
+                break;
+            }
+            let payload_start = pos + 5;
+            let payload_end = (payload_start + rec_len).min(data.len());
+            let take = (payload_end - payload_start).min(MAX_REASSEMBLED_CLIENT_HELLO - buf.len());
+            buf.extend_from_slice(&data[payload_start..payload_start + take]);
+            pos = payload_end;
+            if buf.len() >= 4 {
+                if buf[0] != 0x01 {
+                    return None;
+                }
+                let need =
+                    4 + (((buf[1] as usize) << 16) | ((buf[2] as usize) << 8) | (buf[3] as usize));
+                if buf.len() >= need {
+                    break;
+                }
+            }
+            if payload_end < payload_start + rec_len {
+                break;
+            }
+        }
+        reassembled_owned = buf;
+        &reassembled_owned
+    };
+
+    let mut off = 0usize;
+    if hs.len() < 4 || hs[off] != 0x01 {
         // HandshakeType 0x01 = ClientHello
         return None;
     }
     let hs_len =
-        ((data[off + 1] as usize) << 16) | ((data[off + 2] as usize) << 8) | data[off + 3] as usize;
+        ((hs[off + 1] as usize) << 16) | ((hs[off + 2] as usize) << 8) | hs[off + 3] as usize;
     off += 4;
-    let hs_end = (off + hs_len).min(record_end);
+    let hs_end = (off + hs_len).min(hs.len());
 
     // Legacy client version (2) + Random (32)
     if off + 34 > hs_end {
         return None;
     }
-    let legacy_ver = u16::from_be_bytes([data[off], data[off + 1]]);
+    let legacy_ver = u16::from_be_bytes([hs[off], hs[off + 1]]);
     off += 34;
 
     // Session ID
     if off + 1 > hs_end {
         return None;
     }
-    let sid_len = data[off] as usize;
+    let sid_len = hs[off] as usize;
     off += 1 + sid_len;
     if off + 2 > hs_end {
         return None;
     }
 
     // Cipher Suites
-    let cs_len = u16::from_be_bytes([data[off], data[off + 1]]) as usize;
+    let cs_len = u16::from_be_bytes([hs[off], hs[off + 1]]) as usize;
     off += 2;
     if off + cs_len > hs_end || !cs_len.is_multiple_of(2) {
         return None;
     }
-    let cipher_slice = &data[off..off + cs_len];
+    let cipher_slice = &hs[off..off + cs_len];
     let mut client_cipher_count = 0usize;
     let mut first_real_cipher: Option<String> = None;
     for pair in cipher_slice.as_chunks::<2>().0 {
@@ -150,7 +198,7 @@ pub fn parse_tls_client_hello(data: &[u8]) -> Option<TlsHandshakeInfo> {
     if off + 1 > hs_end {
         return None;
     }
-    let comp_len = data[off] as usize;
+    let comp_len = hs[off] as usize;
     off += 1 + comp_len;
 
     let mut sni: Option<String> = None;
@@ -160,18 +208,18 @@ pub fn parse_tls_client_hello(data: &[u8]) -> Option<TlsHandshakeInfo> {
 
     // Extensions (optional)
     if off + 2 <= hs_end {
-        let ext_len = u16::from_be_bytes([data[off], data[off + 1]]) as usize;
+        let ext_len = u16::from_be_bytes([hs[off], hs[off + 1]]) as usize;
         off += 2;
         let ext_end = (off + ext_len).min(hs_end);
 
         while off + 4 <= ext_end {
-            let ext_type = u16::from_be_bytes([data[off], data[off + 1]]);
-            let len = u16::from_be_bytes([data[off + 2], data[off + 3]]) as usize;
+            let ext_type = u16::from_be_bytes([hs[off], hs[off + 1]]);
+            let len = u16::from_be_bytes([hs[off + 2], hs[off + 3]]) as usize;
             off += 4;
             if off + len > ext_end {
                 break;
             }
-            let ext = &data[off..off + len];
+            let ext = &hs[off..off + len];
             off += len;
 
             match ext_type {
@@ -577,5 +625,25 @@ mod tests {
 
         let (pg, _, _) = identify_protocol(5432, b"\x00\x00\x00\x08", b"");
         assert_eq!(pg, TcpProtocol::Postgresql);
+    }
+
+    #[test]
+    fn parses_multi_record_fragmented_client_hello_sni() {
+        let single = build_sample_client_hello("pinned.apple.com", &["h2"], true);
+        let hs = &single[5..];
+        assert!(hs.len() > 40);
+        // Split the single ClientHello handshake message across 3 TLS records so SNI falls in record #3.
+        let split1 = 10;
+        let split2 = 42;
+        let mut fragmented = Vec::new();
+        for chunk in [&hs[..split1], &hs[split1..split2], &hs[split2..]] {
+            fragmented.extend_from_slice(&[0x16, 0x03, 0x01]);
+            fragmented.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+            fragmented.extend_from_slice(chunk);
+        }
+        let info =
+            parse_tls_client_hello(&fragmented).expect("reassembled multi-record ClientHello");
+        assert_eq!(info.sni.as_deref(), Some("pinned.apple.com"));
+        assert_eq!(info.client_alpns, vec!["h2"]);
     }
 }

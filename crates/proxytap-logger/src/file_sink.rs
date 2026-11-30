@@ -110,19 +110,35 @@ pub struct FileLogHandle {
 }
 
 impl FileLogHandle {
+    /// Pre-validates (and creates if needed) a candidate log directory without mutating the
+    /// live writer handle, so callers can persist `config.json` before switching runtime logging.
+    pub fn validate_dir(dir: &Path) -> io::Result<()> {
+        fs::create_dir_all(dir)?;
+        let meta = fs::metadata(dir)?;
+        if !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "log path is not a directory",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn set_config(&self, dir: PathBuf, max_size_bytes: u64) -> io::Result<()> {
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| io::Error::other("log sink lock poisoned"))?;
-        guard.max_size_bytes = max_size_bytes;
         if guard.dir != dir {
-            fs::create_dir_all(&dir)?;
+            Self::validate_dir(&dir)?;
+            let path = dir.join(LOG_FILE_NAME);
+            let current_size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             guard.dir = dir;
             guard.file = None;
-            let path = guard.log_path();
-            guard.current_size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            guard.current_size = current_size;
         }
+        // Only commit the new size limit AFTER directory validation/creation succeeds.
+        guard.max_size_bytes = max_size_bytes;
         Ok(())
     }
 
@@ -238,4 +254,29 @@ pub fn init_single_file(
     let handle = writer.handle();
     crate::init(writer, level)?;
     Ok(handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_config_failure_does_not_mutate_max_size_or_dir() {
+        let base =
+            std::env::temp_dir().join(format!("proxytap-logger-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let good_dir = base.join("good");
+        let blocker_file = base.join("not-a-dir");
+        fs::create_dir_all(&good_dir).unwrap();
+        fs::write(&blocker_file, b"x").unwrap();
+
+        let writer = SingleFileWriter::new(good_dir.clone(), 4096).unwrap();
+        let handle = writer.handle();
+        let err = handle.set_config(blocker_file.join("nested"), 128);
+        assert!(err.is_err());
+        assert_eq!(handle.current_dir(), good_dir);
+        assert_eq!(handle.inner.lock().unwrap().max_size_bytes, 4096);
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

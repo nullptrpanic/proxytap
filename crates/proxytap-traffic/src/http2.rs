@@ -9,6 +9,7 @@ use crate::sse::{SseStreamParser, is_sse_content_type};
 const H2_CLIENT_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const MAX_H2_BUFFER: usize = 4 * 1024 * 1024;
 const MAX_HEADER_FRAGMENT: usize = 256 * 1024;
+const MAX_TRACKED_STREAMS: usize = 512;
 
 // HTTP/2 Frame types
 const FRAME_DATA: u8 = 0x0;
@@ -167,6 +168,22 @@ impl Http2ConnDecoder {
             let Some((frame_type, flags, stream_id, payload)) = next_frame else {
                 break;
             };
+
+            // RFC 9113 Section 6.10: while a header block lacks END_HEADERS, the ONLY legal next
+            // frame on this direction is CONTINUATION for the exact same stream_id.
+            let pending_sid = match direction {
+                Direction::Outbound => self.outbound.pending_headers.as_ref().map(|p| p.stream_id),
+                Direction::Inbound => self.inbound.pending_headers.as_ref().map(|p| p.stream_id),
+            };
+            if let Some(expected_sid) = pending_sid {
+                if frame_type != FRAME_CONTINUATION || stream_id != expected_sid {
+                    self.mark_direction_desynced(direction, timestamp_ms, &mut actions);
+                    break;
+                }
+            } else if frame_type == FRAME_CONTINUATION {
+                self.mark_direction_desynced(direction, timestamp_ms, &mut actions);
+                break;
+            }
 
             match frame_type {
                 FRAME_SETTINGS => {
@@ -343,6 +360,7 @@ impl Http2ConnDecoder {
                                         sse_events: tail_sse,
                                         sse_truncated,
                                         aborted: false,
+                                        error: None,
                                     });
                                 }
                             }
@@ -366,6 +384,7 @@ impl Http2ConnDecoder {
                             sse_events: tail_sse,
                             sse_truncated,
                             aborted: true,
+                            error: Some("HTTP/2 RST_STREAM".to_string()),
                         });
                     }
                 }
@@ -409,6 +428,7 @@ impl Http2ConnDecoder {
                 sse_events: tail_sse,
                 sse_truncated,
                 aborted: force_aborted || true,
+                error: None,
             });
         }
         actions
@@ -461,6 +481,14 @@ impl Http2ConnDecoder {
                     clean_headers.insert(0, ("host".to_string(), authority));
                 }
 
+                if !self.streams.contains_key(&stream_id)
+                    && self.streams.len() >= MAX_TRACKED_STREAMS
+                {
+                    self.mark_direction_desynced(Direction::Outbound, timestamp_ms, actions);
+                    self.mark_direction_desynced(Direction::Inbound, timestamp_ms, actions);
+                    return;
+                }
+
                 let exchange_id = alloc_exchange_id();
                 self.streams.insert(
                     stream_id,
@@ -507,6 +535,7 @@ impl Http2ConnDecoder {
                             sse_events: tail_sse,
                             sse_truncated,
                             aborted: false,
+                            error: None,
                         });
                     }
                     return;
@@ -560,6 +589,7 @@ impl Http2ConnDecoder {
                         sse_events: Vec::new(),
                         sse_truncated: false,
                         aborted: false,
+                        error: None,
                     });
                 }
             }
@@ -715,5 +745,53 @@ mod tests {
             HttpAction::ResponseBodyChunk { ref sse_events, .. } if sse_events.len() == 1 && sse_events[0].data == "token1"
         ));
         assert!(matches!(a2[2], HttpAction::ResponseFinished { .. }));
+    }
+
+    #[test]
+    fn streams_cap_and_illegal_continuation_sequence_desync_cleanly() {
+        let mut next_id = 1u64;
+        let mut alloc = || {
+            let id = next_id;
+            next_id += 1;
+            id
+        };
+
+        // 1. Illegal non-CONTINUATION frame interrupting pending_headers must desync direction.
+        {
+            let mut dec = Http2ConnDecoder::new("https", "example.com".into(), 443, 64 * 1024);
+            let mut wire = H2_CLIENT_PREFACE.to_vec();
+            // HEADERS without END_HEADERS on stream 1
+            wire.extend_from_slice(&build_h2_frame(FRAME_HEADERS, 0, 1, &[0x82]));
+            // Illegal DATA frame on stream 1 before CONTINUATION(END_HEADERS)
+            wire.extend_from_slice(&build_h2_frame(FRAME_DATA, 0, 1, b"bad"));
+            let _ = dec.feed(Direction::Outbound, &wire, 1000, &mut alloc);
+            assert!(dec.outbound.desynced);
+            assert!(dec.outbound.pending_headers.is_none());
+        }
+
+        // 2. Exceeding MAX_TRACKED_STREAMS without responses must desync & clear `streams`.
+        {
+            let mut dec = Http2ConnDecoder::new("https", "example.com".into(), 443, 64 * 1024);
+            let req_hpack = vec![0x82, 0x87, 0x84]; // GET https /
+            let mut wire = H2_CLIENT_PREFACE.to_vec();
+            for i in 0..=(MAX_TRACKED_STREAMS as u32) {
+                let sid = i * 2 + 1;
+                wire.extend_from_slice(&build_h2_frame(
+                    FRAME_HEADERS,
+                    FLAG_END_HEADERS | FLAG_END_STREAM,
+                    sid,
+                    &req_hpack,
+                ));
+            }
+            let actions = dec.feed(Direction::Outbound, &wire, 2000, &mut alloc);
+            assert!(dec.outbound.desynced);
+            assert!(dec.inbound.desynced);
+            assert!(dec.streams.is_empty());
+            let aborted = actions
+                .iter()
+                .filter(|a| matches!(a, HttpAction::ResponseFinished { aborted: true, .. }))
+                .count();
+            assert_eq!(aborted, MAX_TRACKED_STREAMS);
+        }
     }
 }

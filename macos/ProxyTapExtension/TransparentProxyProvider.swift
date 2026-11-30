@@ -12,7 +12,28 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
     private let identityResolver = ProcessIdentityResolver()
     private let relayRegistry = RelayRegistry()
 
-    private var lastExclusionFingerprint: String?
+    private lazy var settingsCoordinator: TunnelSettingsCoordinator = {
+        TunnelSettingsCoordinator(ruleEngine: ruleEngine) { [weak self] snapshot, done in
+            guard let self = self else {
+                done(NSError(
+                    domain: "com.nullptrpanic.proxytap.extension",
+                    code: -3,
+                    userInfo: [NSLocalizedDescriptionKey: "provider_deallocated"]
+                ))
+                return
+            }
+            let settings = NetworkSettingsBuilder.buildSettings(for: snapshot)
+            self.setTunnelNetworkSettings(settings) { [weak self] error in
+                guard let self = self else {
+                    done(error)
+                    return
+                }
+                self.controlQueue.async {
+                    done(error)
+                }
+            }
+        }
+    }()
     private var watchedHostPid: pid_t = 0
     private var hostPidWatchdog: DispatchSourceProcess?
 
@@ -26,13 +47,16 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
                 return
             }
 
+            self.relayRegistry.beginAccepting()
+
             let initialJson = (options?["config_json"] as? String)
                 ?? ((self.protocolConfiguration as? NETunnelProviderProtocol)?
                     .providerConfiguration?["config_json"] as? String)
 
+            let initialSnap: RuntimeSnapshot
             if let json = initialJson, let snapshot = self.decodeSnapshot(from: json) {
-                self.ruleEngine.update(snapshot: snapshot)
                 if !self.armHostPidWatchdog(pid_t(snapshot.hostPid)) {
+                    self.relayRegistry.cancelAllAndStop()
                     let err = NSError(
                         domain: "com.nullptrpanic.proxytap.extension",
                         code: -1,
@@ -41,19 +65,19 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
                     completionHandler(err)
                     return
                 }
+                initialSnap = snapshot
+            } else {
+                initialSnap = self.ruleEngine.currentSnapshot()
             }
 
-            let snap = self.ruleEngine.currentSnapshot()
-            let settings = NetworkSettingsBuilder.buildSettings(for: snap)
-            self.lastExclusionFingerprint = NetworkSettingsBuilder.exclusionFingerprint(for: snap)
-
             Self.logger.info(
-                "starting transparent proxy (mode=\(snap.mode.rawValue, privacy: .public), local=\(snap.localHttpHost, privacy: .public):\(snap.localHttpPort), hostPid=\(snap.hostPid))"
+                "starting transparent proxy (mode=\(initialSnap.mode.rawValue, privacy: .public), local=\(initialSnap.localHttpHost, privacy: .public):\(initialSnap.localHttpPort), hostPid=\(initialSnap.hostPid))"
             )
 
-            self.setTunnelNetworkSettings(settings) { error in
+            self.settingsCoordinator.start(with: initialSnap) { [weak self] error in
                 if let error = error {
                     Self.logger.error("setTunnelNetworkSettings failed: \(error.localizedDescription, privacy: .public)")
+                    self?.relayRegistry.cancelAllAndStop()
                 }
                 completionHandler(error)
             }
@@ -64,14 +88,18 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
         with reason: NEProviderStopReason,
         completionHandler: @escaping () -> Void
     ) {
+        // Flip the registry gate synchronously before dispatching to `controlQueue` so concurrent
+        // `handleNewFlow` callbacks immediately bypass instead of registering orphaned sessions.
+        relayRegistry.cancelAllAndStop()
         controlQueue.async { [weak self] in
             guard let self = self else {
                 completionHandler()
                 return
             }
             Self.logger.info("stopping transparent proxy (reason=\(reason.rawValue))")
+            self.settingsCoordinator.stop()
             self.cancelHostPidWatchdog()
-            self.relayRegistry.cancelAll()
+            self.relayRegistry.cancelAllAndStop()
             completionHandler()
         }
     }
@@ -91,43 +119,32 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
                 return
             }
 
-            self.ruleEngine.update(snapshot: snapshot)
             if !self.armHostPidWatchdog(pid_t(snapshot.hostPid)) {
                 completionHandler?(Data("{\"ok\":false,\"error\":\"host_exited\"}".utf8))
                 return
             }
 
-            let newFingerprint = NetworkSettingsBuilder.exclusionFingerprint(for: snapshot)
-            if newFingerprint != self.lastExclusionFingerprint {
-                let settings = NetworkSettingsBuilder.buildSettings(for: snapshot)
-                self.setTunnelNetworkSettings(settings) { [weak self] err in
-                    guard let self = self else {
-                        completionHandler?(Data("{\"ok\":false,\"error\":\"provider_deallocated\"}".utf8))
-                        return
-                    }
-                    self.controlQueue.async { [weak self] in
-                        if let err = err {
-                            Self.logger.warning("dynamic setTunnelNetworkSettings failed: \(err.localizedDescription, privacy: .public)")
-                            let payload: [String: Any] = [
-                                "ok": false,
-                                "error": err.localizedDescription
-                            ]
-                            let data = (try? JSONSerialization.data(withJSONObject: payload))
-                                ?? Data("{\"ok\":false,\"error\":\"set_tunnel_settings_failed\"}".utf8)
-                            completionHandler?(data)
-                            return
-                        }
-                        self?.lastExclusionFingerprint = newFingerprint
-                        completionHandler?(Data("{\"ok\":true}".utf8))
-                    }
+            self.settingsCoordinator.update(to: snapshot) { err in
+                if let err = err {
+                    Self.logger.warning("dynamic setTunnelNetworkSettings failed: \(err.localizedDescription, privacy: .public)")
+                    let payload: [String: Any] = [
+                        "ok": false,
+                        "error": err.localizedDescription
+                    ]
+                    let data = (try? JSONSerialization.data(withJSONObject: payload))
+                        ?? Data("{\"ok\":false,\"error\":\"set_tunnel_settings_failed\"}".utf8)
+                    completionHandler?(data)
+                    return
                 }
-            } else {
                 completionHandler?(Data("{\"ok\":true}".utf8))
             }
         }
     }
 
     override func handleNewFlow(_ flow: NEAppProxyFlow) -> Bool {
+        guard relayRegistry.isAccepting() else {
+            return false
+        }
         // TCP only; leave UDP untouched by the system networking stack.
         guard let tcpFlow = flow as? NEAppProxyTCPFlow else {
             return false
@@ -147,6 +164,7 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
 
         let input = FlowInput(
             pid: pid,
+            signingIdentifier: signingId,
             appIdentities: identities,
             hostname: tcpFlow.remoteHostname,
             remoteIP: remoteIP,
@@ -157,6 +175,9 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
         case .direct:
             return false
         case .block:
+            guard relayRegistry.isAccepting() else {
+                return false
+            }
             if #available(macOS 15.0, *) {
                 tcpFlow.open(withLocalFlowEndpoint: nil) { _ in
                     let err = NSError(domain: NEAppProxyErrorDomain, code: NEAppProxyFlowError.refused.rawValue)
@@ -180,12 +201,12 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
                     target: target,
                     targetHost: targetHost,
                     appIdentities: identities,
-                    internalToken: target.isLocalBuiltin ? ruleEngine.mitmInternalToken() : nil
+                    internalToken: ruleEngine.mitmInternalToken(),
+                    localProxy: ruleEngine.localBuiltinProxy()
                 ),
                 registry: relayRegistry
             )
-            session.start()
-            return true
+            return session.start()
         case .needsPeek:
             let session = RelaySession(
                 flow: tcpFlow,
@@ -194,8 +215,7 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
                 mode: .peekAndRoute(baseInput: input, ruleEngine: ruleEngine),
                 registry: relayRegistry
             )
-            session.start()
-            return true
+            return session.start()
         }
     }
 
@@ -268,12 +288,22 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
             guard let self = self else { return }
             Self.logger.info("host pid \(pid) exited; tearing down transparent proxy tunnel")
             self.cancelHostPidWatchdog()
-            self.relayRegistry.cancelAll()
+            self.relayRegistry.cancelAllAndStop()
             self.cancelProxyWithError(nil)
         }
         watchedHostPid = pid
         hostPidWatchdog = source
         source.resume()
+
+        // Re-check liveness AFTER `source.resume()` to close the race window where the host
+        // was SIGKILL'd between the initial `kill(pid, 0)` probe and EVFILT_PROC registration.
+        if kill(pid, 0) != 0 && errno == ESRCH {
+            Self.logger.warning("host pid \(pid) exited while arming watchdog; canceling transparent proxy")
+            cancelHostPidWatchdog()
+            relayRegistry.cancelAllAndStop()
+            cancelProxyWithError(nil)
+            return false
+        }
         return true
     }
 

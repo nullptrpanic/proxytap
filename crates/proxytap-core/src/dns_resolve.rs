@@ -9,12 +9,14 @@ use shadowsocks_service::local::context::ServiceContext;
 use shadowsocks_service::local::loadbalancing::PingBalancer;
 use shadowsocks_service::local::net::AutoProxyClientStream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::lookup_host;
+use tokio_util::sync::CancellationToken;
 
 const POSITIVE_TTL: Duration = Duration::from_secs(300);
 const NEGATIVE_TTL: Duration = Duration::from_secs(30);
 const DNS_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_CACHE_ENTRIES: usize = 2048;
+const MAX_IN_FLIGHT_HOSTS: usize = 128;
+const MAX_WAITERS_PER_HOST: usize = 64;
 
 const DNS_UPSTREAMS: [SocketAddr; 2] = [
     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53),
@@ -33,9 +35,10 @@ struct CacheState {
     in_flight: HashMap<String, Vec<(u64, TrafficReporter)>>,
 }
 
-/// Async, cached, in-flight-deduplicated remote DNS resolver used strictly for Traffic Dashboard
-/// TCP `IP:Port` grouping when connections are forwarded by domain name through Shadowsocks.
-/// Never blocks the proxy forwarding hot path and never alters what Shadowsocks dials.
+/// Async, cached, in-flight-deduplicated remote DNS reference resolver used strictly as an
+/// auxiliary hint in Traffic Dashboard when connections are forwarded by domain name through
+/// Shadowsocks and the true remote peer IP cannot be observed locally. Never populates observed
+/// `dest_ip`, never blocks the proxy forwarding hot path, and never alters what Shadowsocks dials.
 #[derive(Debug, Default)]
 pub struct RemoteDnsCache {
     state: Mutex<CacheState>,
@@ -46,21 +49,10 @@ impl RemoteDnsCache {
         Arc::new(Self::default())
     }
 
-    /// Instant O(1) lookup for a recently resolved hostname.
-    pub fn get_cached(&self, host: &str) -> Option<String> {
-        let key = normalize_host(host)?;
-        let now = Instant::now();
-        let guard = self.state.lock().ok()?;
-        guard
-            .entries
-            .get(&key)
-            .filter(|e| e.expires_at > now)
-            .and_then(|e| e.ip.clone())
-    }
-
-    /// Resolves `host` in the background (through the remote Shadowsocks server via RFC 1035
-    /// DNS-over-TCP to avoid local ISP DNS poisoning, falling back to local DNS if needed) and
-    /// emits `ConnMetaUpdated { dest_ip }` for `conn_id` once resolved.
+    /// Resolves `host` in the background exclusively through the remote Shadowsocks server via
+    /// RFC 1035 DNS-over-TCP (never leaking proxied domain names to local ISP DNS) and emits
+    /// `ConnMetaUpdated { dns_reference_ip }` (leaving observed `dest_ip` untouched) for `conn_id`
+    /// once resolved. Cancels promptly when `cancel` fires on proxy shutdown.
     pub fn resolve_in_background(
         self: &Arc<Self>,
         host: String,
@@ -68,7 +60,11 @@ impl RemoteDnsCache {
         ss_context: Arc<ServiceContext>,
         ss_balancer: PingBalancer,
         reporter: TrafficReporter,
+        cancel: CancellationToken,
     ) {
+        if cancel.is_cancelled() {
+            return;
+        }
         let Some(key) = normalize_host(&host) else {
             return;
         };
@@ -87,7 +83,8 @@ impl RemoteDnsCache {
                 if let Some(ip) = entry.ip.clone() {
                     reporter.emit(TrafficEvent::ConnMetaUpdated {
                         conn_id,
-                        dest_ip: Some(ip),
+                        dest_ip: None,
+                        dns_reference_ip: Some(ip),
                         dest_host: None,
                         route: None,
                         process: None,
@@ -96,7 +93,12 @@ impl RemoteDnsCache {
                 return;
             }
             if let Some(waiters) = guard.in_flight.get_mut(&key) {
-                waiters.push((conn_id, reporter));
+                if waiters.len() < MAX_WAITERS_PER_HOST {
+                    waiters.push((conn_id, reporter));
+                }
+                return;
+            }
+            if guard.in_flight.len() >= MAX_IN_FLIGHT_HOSTS {
                 return;
             }
             guard
@@ -106,7 +108,15 @@ impl RemoteDnsCache {
 
         let cache = Arc::clone(self);
         tokio::spawn(async move {
-            let resolved = resolve_domain_ip(&key, ss_context, ss_balancer).await;
+            let resolved = tokio::select! {
+                _ = cancel.cancelled() => {
+                    if let Ok(mut guard) = cache.state.lock() {
+                        guard.in_flight.remove(&key);
+                    }
+                    return;
+                }
+                res = resolve_domain_ip(&key, ss_context, ss_balancer) => res,
+            };
             let ttl = if resolved.is_some() {
                 POSITIVE_TTL
             } else {
@@ -137,7 +147,8 @@ impl RemoteDnsCache {
                 for (cid, rep) in waiters {
                     rep.emit(TrafficEvent::ConnMetaUpdated {
                         conn_id: cid,
-                        dest_ip: Some(ip.clone()),
+                        dest_ip: None,
+                        dns_reference_ip: Some(ip.clone()),
                         dest_host: None,
                         route: None,
                         process: None,
@@ -165,8 +176,9 @@ async fn resolve_domain_ip(
     ss_context: Arc<ServiceContext>,
     ss_balancer: PingBalancer,
 ) -> Option<String> {
-    // 1. Prefer DNS-over-TCP via Shadowsocks (1.1.1.1:53 / 8.8.8.8:53) so we get real,
-    //    unpoisoned remote IPs matching the Shadowsocks server's network view.
+    // Query DNS-over-TCP strictly through Shadowsocks (1.1.1.1:53 / 8.8.8.8:53) so we obtain
+    // unpoisoned remote IPs matching the Shadowsocks server's network view without ever leaking
+    // proxied domain names to the local ISP resolver.
     for dns_server in DNS_UPSTREAMS {
         if let Some(ip) =
             query_dns_over_ss(host, 1 /* A */, dns_server, &ss_context, &ss_balancer).await
@@ -174,7 +186,7 @@ async fn resolve_domain_ip(
             return Some(ip.to_string());
         }
     }
-    if let Some(ip) = query_dns_over_ss(
+    query_dns_over_ss(
         host,
         28, /* AAAA */
         DNS_UPSTREAMS[0],
@@ -182,29 +194,7 @@ async fn resolve_domain_ip(
         &ss_balancer,
     )
     .await
-    {
-        return Some(ip.to_string());
-    }
-
-    // 2. Graceful fallback to local system DNS (useful when running against offline/local mocks).
-    let addrs = tokio::time::timeout(Duration::from_millis(1500), lookup_host((host, 443)))
-        .await
-        .ok()?
-        .ok()?;
-    let mut ipv6_fallback: Option<IpAddr> = None;
-    for sa in addrs {
-        let ip = sa.ip();
-        if ip.is_unspecified() || ip.is_loopback() {
-            continue;
-        }
-        if ip.is_ipv4() {
-            return Some(ip.to_string());
-        }
-        if ipv6_fallback.is_none() {
-            ipv6_fallback = Some(ip);
-        }
-    }
-    ipv6_fallback.map(|ip| ip.to_string())
+    .map(|ip| ip.to_string())
 }
 
 async fn query_dns_over_ss(

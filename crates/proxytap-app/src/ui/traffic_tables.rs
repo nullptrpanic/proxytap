@@ -15,7 +15,7 @@ use proxytap_tray::AppLanguage;
 use crate::platform::format_byte_size;
 
 use super::i18n::tr;
-use super::theme::{soft_pill_bg, success_color, warning_color};
+use super::theme::{danger_color, soft_pill_bg, success_color, warning_color};
 
 pub type ToggleGroupCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
@@ -163,6 +163,7 @@ pub fn render_status_pill(
 pub fn render_group_state_badge(
     dot_id: impl Into<ElementId>,
     active: bool,
+    error_count: usize,
     lang: AppLanguage,
     is_dark: bool,
     muted_fg: Hsla,
@@ -175,6 +176,16 @@ pub fn render_group_state_badge(
             true,
             green,
             green.opacity(0.16),
+        )
+        .into_any_element()
+    } else if error_count > 0 {
+        let red = danger_color(is_dark);
+        render_status_pill(
+            dot_id,
+            tr(lang, "异常", "Error").to_string(),
+            false,
+            red,
+            red.opacity(0.16),
         )
         .into_any_element()
     } else {
@@ -192,6 +203,7 @@ pub fn render_group_state_badge(
 pub fn render_conn_state_badge(
     dot_id: impl Into<ElementId>,
     active: bool,
+    error: Option<&str>,
     lang: AppLanguage,
     is_dark: bool,
     muted_fg: Hsla,
@@ -206,6 +218,15 @@ pub fn render_conn_state_badge(
             green.opacity(0.16),
         )
         .into_any_element()
+    } else if let Some(err) = error {
+        let red = danger_color(is_dark);
+        let label = if err.to_ascii_lowercase().contains("tls") {
+            tr(lang, "TLS 失败", "TLS Fail")
+        } else {
+            tr(lang, "异常", "Error")
+        };
+        render_status_pill(dot_id, label.to_string(), false, red, red.opacity(0.16))
+            .into_any_element()
     } else {
         render_status_pill(
             dot_id,
@@ -216,6 +237,29 @@ pub fn render_conn_state_badge(
         )
         .into_any_element()
     }
+}
+
+fn render_group_error_count_pill(
+    error_count: usize,
+    lang: AppLanguage,
+    is_dark: bool,
+) -> AnyElement {
+    let red = danger_color(is_dark);
+    let label = match lang {
+        AppLanguage::Zh => format!("异常 {error_count}"),
+        AppLanguage::En => format!("{error_count} err"),
+    };
+    div()
+        .px_1p5()
+        .rounded(px(4.))
+        .bg(red.opacity(0.16))
+        .font_family("Menlo")
+        .text_size(px(10.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(red)
+        .flex_shrink_0()
+        .child(label)
+        .into_any_element()
 }
 
 pub fn method_colors(method: &str, kind: HttpKind, is_dark: bool) -> (Hsla, Hsla) {
@@ -240,16 +284,12 @@ pub fn method_colors(method: &str, kind: HttpKind, is_dark: bool) -> (Hsla, Hsla
             let fg = success_color(is_dark);
             (fg.opacity(0.16), fg)
         }
-        "PUT" | "PATCH" => {
+        "PUT" | "PATCH" | "CONNECT" => {
             let fg = warning_color(is_dark);
             (fg.opacity(0.16), fg)
         }
-        "DELETE" => {
-            let fg: Hsla = if is_dark {
-                rgb(0xFB7185).into()
-            } else {
-                rgb(0xBE123C).into()
-            };
+        "DELETE" | "TLS" => {
+            let fg = danger_color(is_dark);
             (fg.opacity(0.16), fg)
         }
         _ => {
@@ -293,10 +333,12 @@ pub fn render_http_status_badge(
 ) -> AnyElement {
     render_http_status_badge_fields(
         dot_id,
+        &ex.method,
         ex.kind,
         ex.status,
         ex.active,
         ex.incomplete,
+        ex.error.as_deref(),
         lang,
         is_dark,
         muted_fg,
@@ -312,10 +354,12 @@ pub fn render_http_summary_status_badge(
 ) -> AnyElement {
     render_http_status_badge_fields(
         dot_id,
+        &ex.method,
         ex.kind,
         ex.status,
         ex.active,
         ex.incomplete,
+        ex.error.as_deref(),
         lang,
         is_dark,
         muted_fg,
@@ -325,17 +369,19 @@ pub fn render_http_summary_status_badge(
 #[allow(clippy::too_many_arguments)]
 fn render_http_status_badge_fields(
     dot_id: impl Into<ElementId>,
+    method: &str,
     kind: HttpKind,
     status: Option<u16>,
     active: bool,
     incomplete: bool,
+    error: Option<&str>,
     lang: AppLanguage,
     is_dark: bool,
     muted_fg: Hsla,
 ) -> AnyElement {
     if kind == HttpKind::Sse {
         let code = status.unwrap_or(200);
-        if incomplete && !active {
+        if (incomplete || error.is_some()) && !active {
             let amber = warning_color(is_dark);
             return render_status_pill(
                 dot_id,
@@ -357,6 +403,17 @@ fn render_http_status_badge_fields(
         .into_any_element();
     }
     if kind == HttpKind::WebSocket {
+        if (incomplete || error.is_some()) && !active {
+            let amber = warning_color(is_dark);
+            return render_status_pill(
+                dot_id,
+                "101 WS !".to_string(),
+                false,
+                amber,
+                amber.opacity(0.16),
+            )
+            .into_any_element();
+        }
         let purple: Hsla = if is_dark {
             rgb(0xC084FC).into()
         } else {
@@ -373,19 +430,18 @@ fn render_http_status_badge_fields(
     }
     match status {
         None if !active => {
-            let red: Hsla = if is_dark {
-                rgb(0xFB7185).into()
+            let red = danger_color(is_dark);
+            let label = if method == "TLS"
+                || error.is_some_and(|e| e.to_ascii_lowercase().contains("tls"))
+            {
+                tr(lang, "TLS 失败", "TLS Fail")
+            } else if error.is_some() {
+                tr(lang, "失败", "Failed")
             } else {
-                rgb(0xBE123C).into()
+                tr(lang, "中断", "Aborted")
             };
-            render_status_pill(
-                dot_id,
-                tr(lang, "中断", "Aborted").to_string(),
-                false,
-                red,
-                red.opacity(0.16),
-            )
-            .into_any_element()
+            render_status_pill(dot_id, label.to_string(), false, red, red.opacity(0.16))
+                .into_any_element()
         }
         None => {
             let blue: Hsla = if is_dark {
@@ -396,7 +452,20 @@ fn render_http_status_badge_fields(
             render_status_pill(dot_id, "…".to_string(), active, blue, blue.opacity(0.16))
                 .into_any_element()
         }
-        Some(code) if incomplete && !active => {
+        Some(code) if code >= 500 => {
+            let red: Hsla = if is_dark {
+                rgb(0xFB7185).into()
+            } else {
+                rgb(0xBE123C).into()
+            };
+            let label = if incomplete && !active {
+                format!("{code} !")
+            } else {
+                code.to_string()
+            };
+            render_status_pill(dot_id, label, false, red, red.opacity(0.16)).into_any_element()
+        }
+        Some(code) if (incomplete || error.is_some()) && !active => {
             let amber = warning_color(is_dark);
             render_status_pill(
                 dot_id,
@@ -406,15 +475,6 @@ fn render_http_status_badge_fields(
                 amber.opacity(0.16),
             )
             .into_any_element()
-        }
-        Some(code) if code >= 500 => {
-            let red: Hsla = if is_dark {
-                rgb(0xFB7185).into()
-            } else {
-                rgb(0xBE123C).into()
-            };
-            render_status_pill(dot_id, code.to_string(), false, red, red.opacity(0.16))
-                .into_any_element()
         }
         Some(code) if code >= 400 => {
             let amber = warning_color(is_dark);
@@ -508,6 +568,7 @@ pub enum TcpTableRow {
         group_addr: String,
         dest_port: u16,
         total_count: usize,
+        error_count: usize,
         latest_started_at_ms: i64,
         active: bool,
         expanded: bool,
@@ -641,6 +702,7 @@ impl TcpTableDelegate {
                 group_addr: g.group_addr.clone(),
                 dest_port: g.dest_port,
                 total_count: g.total_count,
+                error_count: g.error_count,
                 latest_started_at_ms,
                 active: g.active_count > 0,
                 expanded: is_exp,
@@ -744,6 +806,7 @@ impl TableDelegate for TcpTableDelegate {
                 group_addr,
                 dest_port,
                 total_count,
+                error_count,
                 latest_started_at_ms,
                 active,
                 expanded,
@@ -823,6 +886,13 @@ impl TableDelegate for TcpTableDelegate {
                                 .flex_shrink_0()
                                 .child(total_count.to_string()),
                         )
+                        .when(*error_count > 0, |el| {
+                            el.child(render_group_error_count_pill(
+                                *error_count,
+                                self.lang,
+                                is_dark,
+                            ))
+                        })
                         .into_any_element()
                 }
                 1 => div()
@@ -842,6 +912,7 @@ impl TableDelegate for TcpTableDelegate {
                     .child(render_group_state_badge(
                         ("tcp-grp-dot", row_ix),
                         *active,
+                        *error_count,
                         self.lang,
                         is_dark,
                         theme.muted_foreground,
@@ -893,6 +964,7 @@ impl TableDelegate for TcpTableDelegate {
                     .child(render_conn_state_badge(
                         ("tcp-conn-dot", row_ix),
                         conn.active,
+                        conn.error.as_deref(),
                         self.lang,
                         is_dark,
                         theme.muted_foreground,
@@ -950,6 +1022,7 @@ pub enum HttpDomainRow {
     Group {
         origin: String,
         count: usize,
+        error_count: usize,
         latest_started_at_ms: i64,
         active: bool,
         expanded: bool,
@@ -1095,10 +1168,12 @@ impl HttpDomainTableDelegate {
 
         for (origin, latest_started_at_ms, list) in groups {
             let active = list.iter().any(|e| e.active);
+            let error_count = list.iter().filter(|e| e.has_error()).count();
             let expanded = !collapsed.contains(&origin);
             self.rows.push(HttpDomainRow::Group {
                 origin: origin.clone(),
                 count: list.len(),
+                error_count,
                 latest_started_at_ms,
                 active,
                 expanded,
@@ -1201,6 +1276,7 @@ impl TableDelegate for HttpDomainTableDelegate {
             HttpDomainRow::Group {
                 origin,
                 count,
+                error_count,
                 latest_started_at_ms,
                 active,
                 expanded,
@@ -1264,6 +1340,13 @@ impl TableDelegate for HttpDomainTableDelegate {
                                 .flex_shrink_0()
                                 .child(count.to_string()),
                         )
+                        .when(*error_count > 0, |el| {
+                            el.child(render_group_error_count_pill(
+                                *error_count,
+                                self.lang,
+                                is_dark,
+                            ))
+                        })
                         .into_any_element()
                 }
                 1 => div()
@@ -1283,6 +1366,7 @@ impl TableDelegate for HttpDomainTableDelegate {
                     .child(render_group_state_badge(
                         ("http-dom-grp-dot", row_ix),
                         *active,
+                        *error_count,
                         self.lang,
                         is_dark,
                         theme.muted_foreground,
@@ -1291,27 +1375,56 @@ impl TableDelegate for HttpDomainTableDelegate {
                 _ => div().w_full().h_full().into_any_element(),
             },
             HttpDomainRow::Exchange(ex) => match col_ix {
-                0 => div()
-                    .w_full()
-                    .pl_5()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .overflow_hidden()
-                    .child(render_method_badge(&ex.method, ex.kind, is_dark))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .font_family("Menlo")
-                            .text_xs()
-                            .text_color(theme.foreground)
-                            .child(ex.path.clone()),
-                    )
-                    .into_any_element(),
+                0 => {
+                    let display_path = if ex.path.is_empty() && ex.method == "TLS" {
+                        tr(self.lang, "(TLS 握手失败)", "(TLS handshake failed)").to_string()
+                    } else if ex.path.is_empty() && ex.method == "CONNECT" {
+                        tr(self.lang, "(建连失败)", "(CONNECT failed)").to_string()
+                    } else {
+                        ex.path.clone()
+                    };
+                    let path_color = if ex.error.is_some() {
+                        danger_color(is_dark)
+                    } else {
+                        theme.foreground
+                    };
+                    div()
+                        .w_full()
+                        .pl_5()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .overflow_hidden()
+                        .child(render_method_badge(&ex.method, ex.kind, is_dark))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .font_family("Menlo")
+                                .text_xs()
+                                .text_color(path_color)
+                                .child(display_path),
+                        )
+                        .when(ex.rewrite_count > 0, |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(theme.primary.opacity(0.14))
+                                    .font_family("Menlo")
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.primary)
+                                    .child(format!("✎ {}", ex.rewrite_count)),
+                            )
+                        })
+                        .into_any_element()
+                }
                 1 => div()
                     .w_full()
                     .overflow_hidden()

@@ -200,7 +200,13 @@ pub struct TcpConnectionSnapshot {
     pub conn_id: u64,
     /// Group key address: destination IP if known, otherwise destination hostname.
     pub group_addr: String,
+    /// Actual peer IP observed on the connection (direct socket `peer_addr`, literal IP target, or
+    /// macOS Transparent Proxy kernel-captured destination IP). Never populated from speculative DNS.
     pub dest_ip: Option<String>,
+    /// Optional best-effort remote DNS reference IP queried over Shadowsocks when the real peer IP
+    /// is not locally observable. Shown separately from `dest_ip` and never used for IP grouping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_reference_ip: Option<String>,
     pub dest_host: String,
     pub dest_port: u16,
     pub active: bool,
@@ -246,11 +252,64 @@ pub struct TcpGroupSnapshot {
     pub dest_port: u16,
     pub ip_known: bool,
     pub active_count: usize,
+    #[serde(default)]
+    pub error_count: usize,
     pub total_count: usize,
     pub total_sent_bytes: u64,
     pub total_recv_bytes: u64,
     pub domains: Vec<String>,
     pub connections: Vec<TcpConnectionSnapshot>,
+}
+
+/// Operation type recorded when ProxyTap rewrites an HTTP header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrafficRewriteOp {
+    Set,
+    Replace,
+    Append,
+    Remove,
+}
+
+/// Record of a single header mutation performed on an HTTP request or response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeaderRewriteRecord {
+    pub name: String,
+    pub op: TrafficRewriteOp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// Previous value(s) before `Set`/`Replace` overwrite or `Remove` deletion (shown as muted reference).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_value: Option<String>,
+}
+
+/// Summary of all header rewrites actually applied to an HTTP exchange.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpRewriteSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_rule_name: Option<String>,
+    #[serde(default)]
+    pub request_changes: Vec<HeaderRewriteRecord>,
+    #[serde(default)]
+    pub response_changes: Vec<HeaderRewriteRecord>,
+}
+
+impl HttpRewriteSummary {
+    pub fn total_changes(&self) -> usize {
+        self.request_changes.len() + self.response_changes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.request_changes.is_empty() && self.response_changes.is_empty()
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        if self.matched_rule_name.is_none() {
+            self.matched_rule_name = other.matched_rule_name;
+        }
+        self.request_changes.extend(other.request_changes);
+        self.response_changes.extend(other.response_changes);
+    }
 }
 
 /// Snapshot of a single HTTP/1.1, HTTP/2, SSE, or WebSocket exchange (full detail payload).
@@ -288,6 +347,8 @@ pub struct HttpExchangeSnapshot {
     pub request_body: Vec<u8>,
     pub request_body_truncated: bool,
     pub response_headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub headers_truncated: bool,
     /// Decompressed response body when `content_encoding` is gzip/deflate/br, else raw bytes.
     pub response_body: Vec<u8>,
     pub response_body_truncated: bool,
@@ -296,6 +357,10 @@ pub struct HttpExchangeSnapshot {
     pub sse_truncated: bool,
     pub ws_frames: Vec<WsFrame>,
     pub ws_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewrite: Option<HttpRewriteSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Lightweight summary of an HTTP/SSE/WebSocket exchange for list & domain-tree rendering
@@ -328,6 +393,10 @@ pub struct HttpExchangeSummary {
     pub process: Option<ProcessInfo>,
     pub sse_event_count: usize,
     pub ws_frame_count: usize,
+    #[serde(default)]
+    pub rewrite_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 impl HttpExchangeSummary {
@@ -342,6 +411,19 @@ impl HttpExchangeSummary {
     pub fn duration_ms(&self, now_ms: i64) -> u64 {
         let end = self.ended_at_ms.unwrap_or(now_ms);
         end.saturating_sub(self.started_at_ms) as u64
+    }
+
+    /// Returns `true` for transport/TLS/CONNECT/proxy errors or aborted/incomplete exchanges
+    /// (excluding normal HTTP 4xx/5xx responses returned cleanly by an upstream server).
+    pub fn has_network_error(&self) -> bool {
+        self.error.is_some()
+            || (self.incomplete && !self.active)
+            || (self.status.is_none() && !self.active)
+    }
+
+    /// Returns `true` for 4xx/5xx responses, explicit proxy/TLS errors, or aborted/incomplete exchanges.
+    pub fn has_error(&self) -> bool {
+        self.has_network_error() || self.status.is_some_and(|s| s >= 400)
     }
 }
 
@@ -366,6 +448,19 @@ impl HttpExchangeSnapshot {
     pub fn duration_ms(&self, now_ms: i64) -> u64 {
         let end = self.ended_at_ms.unwrap_or(now_ms);
         end.saturating_sub(self.started_at_ms) as u64
+    }
+
+    /// Returns `true` for transport/TLS/CONNECT/proxy errors or aborted/incomplete exchanges
+    /// (excluding normal HTTP 4xx/5xx responses returned cleanly by an upstream server).
+    pub fn has_network_error(&self) -> bool {
+        self.error.is_some()
+            || (self.incomplete && !self.active)
+            || (self.status.is_none() && !self.active)
+    }
+
+    /// Returns `true` for 4xx/5xx responses, explicit proxy/TLS errors, or aborted/incomplete exchanges.
+    pub fn has_error(&self) -> bool {
+        self.has_network_error() || self.status.is_some_and(|s| s >= 400)
     }
 
     pub fn to_summary(&self) -> HttpExchangeSummary {
@@ -396,6 +491,11 @@ impl HttpExchangeSnapshot {
             process: self.process.clone(),
             sse_event_count: self.sse_events.len(),
             ws_frame_count: self.ws_frames.len(),
+            rewrite_count: self
+                .rewrite
+                .as_ref()
+                .map_or(0, HttpRewriteSummary::total_changes),
+            error: self.error.clone(),
         }
     }
 
@@ -406,13 +506,26 @@ impl HttpExchangeSnapshot {
             shell_single_quote_escape(&self.method),
             shell_single_quote_escape(&self.full_url())
         )];
+        let is_default_port = matches!(
+            (self.scheme.as_str(), self.port),
+            ("http" | "ws", 80) | ("https" | "wss", 443)
+        );
+        let expected_host_port = format!("{}:{}", self.host, self.port);
         for (k, v) in &self.request_headers {
             if k.starts_with(':')
-                || k.eq_ignore_ascii_case("host")
                 || k.eq_ignore_ascii_case("content-length")
                 || k.eq_ignore_ascii_case("transfer-encoding")
             {
                 continue;
+            }
+            if k.eq_ignore_ascii_case("host") {
+                let trimmed = v.trim();
+                let matches_origin = trimmed.eq_ignore_ascii_case(&expected_host_port)
+                    || ((is_default_port || self.port == 0)
+                        && trimmed.eq_ignore_ascii_case(&self.host));
+                if matches_origin {
+                    continue;
+                }
             }
             parts.push(format!(
                 "  -H '{}: {}'",
@@ -468,6 +581,7 @@ pub enum TrafficEvent {
     ConnMetaUpdated {
         conn_id: u64,
         dest_ip: Option<String>,
+        dns_reference_ip: Option<String>,
         dest_host: Option<String>,
         route: Option<TrafficRoute>,
         process: Option<ProcessInfo>,
@@ -494,6 +608,13 @@ pub enum TrafficEvent {
         chunk_seq: u64,
         data: Vec<u8>,
         timestamp_ms: i64,
+    },
+    /// Structured HTTP/SSE/WS event emitted directly by an HTTP-layer rewriting relay so
+    /// post-rewrite headers and per-header diffs stay exact without stream correlation drift.
+    HttpDirectAction {
+        conn_id: u64,
+        action: crate::http_action::HttpAction,
+        rewrite: Option<HttpRewriteSummary>,
     },
     ConnClosed {
         conn_id: u64,
@@ -539,6 +660,7 @@ mod tests {
             request_body: b"a'b".to_vec(),
             request_body_truncated: false,
             response_headers: Vec::new(),
+            headers_truncated: false,
             response_body: Vec::new(),
             response_body_truncated: false,
             response_decompressed: false,
@@ -546,6 +668,8 @@ mod tests {
             sse_truncated: false,
             ws_frames: Vec::new(),
             ws_truncated: false,
+            rewrite: None,
+            error: None,
         };
         let curl = ex.to_curl();
         assert!(
@@ -554,5 +678,123 @@ mod tests {
             ),
             "unexpected curl: {curl}"
         );
+    }
+
+    #[test]
+    fn to_curl_preserves_overridden_host_header_and_omits_default_host() {
+        let mut ex = HttpExchangeSnapshot {
+            id: 2,
+            conn_id: 2,
+            stream_id: None,
+            kind: HttpKind::Http,
+            method: "GET".to_string(),
+            scheme: "https".to_string(),
+            host: "10.0.0.5".to_string(),
+            port: 443,
+            path: "/v1".to_string(),
+            protocol: "HTTP/1.1".to_string(),
+            status: Some(200),
+            status_text: "OK".to_string(),
+            active: false,
+            incomplete: false,
+            started_at_ms: 0,
+            ttfb_ms: None,
+            ended_at_ms: Some(5),
+            req_bytes: 0,
+            resp_bytes: 0,
+            resp_wire_bytes: 0,
+            content_type: None,
+            content_encoding: None,
+            route: TrafficRoute::Proxy,
+            source: TrafficSource::SystemProxy,
+            process: None,
+            request_headers: vec![("Host".into(), "virtual.internal.example".into())],
+            request_body: Vec::new(),
+            request_body_truncated: false,
+            response_headers: Vec::new(),
+            headers_truncated: false,
+            response_body: Vec::new(),
+            response_body_truncated: false,
+            response_decompressed: false,
+            sse_events: Vec::new(),
+            sse_truncated: false,
+            ws_frames: Vec::new(),
+            ws_truncated: false,
+            rewrite: None,
+            error: None,
+        };
+        let overridden = ex.to_curl();
+        assert!(
+            overridden.contains("-H 'Host: virtual.internal.example'"),
+            "rewritten Host header must be emitted in cURL: {overridden}"
+        );
+
+        ex.request_headers = vec![("Host".into(), "10.0.0.5".into())];
+        let default_host = ex.to_curl();
+        assert!(
+            !default_host.contains("-H 'Host:"),
+            "matching origin Host header should stay omitted: {default_host}"
+        );
+    }
+
+    #[test]
+    fn has_network_error_distinguishes_transport_failures_from_http_4xx_5xx() {
+        let base = HttpExchangeSummary {
+            id: 1,
+            conn_id: 1,
+            stream_id: None,
+            kind: HttpKind::Http,
+            method: "GET".into(),
+            scheme: "https".into(),
+            host: "example.com".into(),
+            port: 443,
+            path: "/".into(),
+            protocol: "HTTP/1.1".into(),
+            status: Some(200),
+            status_text: "OK".into(),
+            active: false,
+            incomplete: false,
+            started_at_ms: 0,
+            ttfb_ms: Some(10),
+            ended_at_ms: Some(20),
+            req_bytes: 0,
+            resp_bytes: 12,
+            content_type: None,
+            content_encoding: None,
+            route: TrafficRoute::Proxy,
+            source: TrafficSource::SystemProxy,
+            process: None,
+            sse_event_count: 0,
+            ws_frame_count: 0,
+            rewrite_count: 0,
+            error: None,
+        };
+        assert!(!base.has_network_error());
+        assert!(!base.has_error());
+
+        // Clean HTTP 404 is an HTTP error (`has_error`), NOT a network/transport error.
+        let mut not_found = base.clone();
+        not_found.status = Some(404);
+        assert!(!not_found.has_network_error());
+        assert!(not_found.has_error());
+
+        // Proxy 502 with explicit error string IS both a network error and an error.
+        let mut bad_gw = base.clone();
+        bad_gw.status = Some(502);
+        bad_gw.error = Some("connect upstream failed: timed out".into());
+        assert!(bad_gw.has_network_error());
+        assert!(bad_gw.has_error());
+
+        // Aborted before response (status None, !active) IS a network error.
+        let mut aborted = base.clone();
+        aborted.status = None;
+        assert!(aborted.has_network_error());
+        assert!(aborted.has_error());
+
+        // Incomplete response body IS a network error.
+        let mut incomplete = base;
+        incomplete.incomplete = true;
+        assert!(incomplete.has_network_error());
+        assert!(incomplete.has_error());
     }
 }

@@ -2,7 +2,8 @@ use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::Local;
 use proxytap_core::pac::BUNDLED_GFWLIST_B64;
@@ -10,6 +11,8 @@ use proxytap_logger::{LoggerEntry, error};
 use thiserror::Error;
 
 use super::{Config, ProxyMode};
+
+static STORE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -111,21 +114,9 @@ impl ConfigStore {
         fs::create_dir_all(&self.app_support_dir)?;
         let _ = fs::set_permissions(&self.app_support_dir, fs::Permissions::from_mode(0o700));
 
-        let payload = serde_json::to_string_pretty(config)?;
-        let tmp_path = self.app_support_dir.join("config.json.tmp");
-        {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp_path)?;
-            file.write_all(payload.as_bytes())?;
-            file.write_all(b"\n")?;
-            file.sync_all()?;
-        }
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
-        fs::rename(&tmp_path, self.config_path())?;
+        let mut payload = serde_json::to_string_pretty(config)?;
+        payload.push('\n');
+        write_atomic_file(&self.config_path(), payload.as_bytes(), 0o600)?;
         Ok(())
     }
 
@@ -133,10 +124,18 @@ impl ConfigStore {
         fs::read_to_string(self.user_rules_path()).unwrap_or_default()
     }
 
+    pub fn read_user_rules_raw(&self) -> Result<Option<Vec<u8>>, ConfigError> {
+        read_optional_file(&self.user_rules_path())
+    }
+
     pub fn write_user_rules(&self, text: &str) -> Result<(), ConfigError> {
         fs::create_dir_all(&self.app_support_dir)?;
-        fs::write(self.user_rules_path(), text)?;
+        write_atomic_file(&self.user_rules_path(), text.as_bytes(), 0o600)?;
         Ok(())
+    }
+
+    pub fn restore_user_rules_raw(&self, prev: Option<&[u8]>) -> Result<(), ConfigError> {
+        restore_optional_file(&self.user_rules_path(), prev, 0o600)
     }
 
     pub fn read_gfwlist_b64(&self) -> String {
@@ -146,9 +145,64 @@ impl ConfigStore {
             .unwrap_or_else(|| BUNDLED_GFWLIST_B64.to_string())
     }
 
+    pub fn read_gfwlist_b64_raw(&self) -> Result<Option<Vec<u8>>, ConfigError> {
+        read_optional_file(&self.gfwlist_path())
+    }
+
     pub fn write_gfwlist_b64(&self, raw_b64: &str) -> Result<(), ConfigError> {
         fs::create_dir_all(&self.app_support_dir)?;
-        fs::write(self.gfwlist_path(), raw_b64)?;
+        write_atomic_file(&self.gfwlist_path(), raw_b64.as_bytes(), 0o600)?;
         Ok(())
     }
+
+    pub fn restore_gfwlist_b64_raw(&self, prev: Option<&[u8]>) -> Result<(), ConfigError> {
+        restore_optional_file(&self.gfwlist_path(), prev, 0o600)
+    }
+}
+
+fn read_optional_file(path: &Path) -> Result<Option<Vec<u8>>, ConfigError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(ConfigError::Io(err)),
+    }
+}
+
+fn restore_optional_file(path: &Path, prev: Option<&[u8]>, mode: u32) -> Result<(), ConfigError> {
+    match prev {
+        Some(bytes) => write_atomic_file(path, bytes, mode),
+        None => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(ConfigError::Io(err)),
+        },
+    }
+}
+
+fn write_atomic_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), ConfigError> {
+    let seq = STORE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config");
+    let tmp_path = path.with_file_name(format!(".{name}.{pid}.{seq}.tmp"));
+    let res = (|| -> Result<(), ConfigError> {
+        {
+            let mut file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(mode)
+                .open(&tmp_path)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+        }
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode))?;
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res
 }

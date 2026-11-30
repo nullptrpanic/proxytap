@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::rewrite::HeaderRewriteAction;
+
 /// Retained only for backwards-compatible deserialization of older `config.json` files.
 /// MITM rules now use a single flat first-match-wins list with no special locked scope cards.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +35,18 @@ pub struct MitmRule {
     pub hosts: Vec<String>,
     #[serde(default)]
     pub action: MitmRuleAction,
+    /// Optional ModHeader-style HTTP/HTTPS header rewrites applied when this rule matches.
+    #[serde(default)]
+    pub header_rewrites: Vec<HeaderRewriteAction>,
+}
+
+impl MitmRule {
+    /// Returns true when this rule has at least one enabled, valid header rewrite action.
+    pub fn has_enabled_header_rewrites(&self) -> bool {
+        self.header_rewrites
+            .iter()
+            .any(HeaderRewriteAction::is_active_and_valid)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +84,7 @@ impl MitmConfig {
                     "*.cdn-apple.com".to_string(),
                 ],
                 action: MitmRuleAction::Bypass,
+                header_rewrites: Vec::new(),
             },
             MitmRule {
                 id: "mitm-default-all".to_string(),
@@ -78,8 +93,16 @@ impl MitmConfig {
                 apps: Vec::new(),
                 hosts: vec!["*".to_string()],
                 action: MitmRuleAction::Decrypt,
+                header_rewrites: Vec::new(),
             },
         ]
+    }
+
+    /// Returns true when at least one enabled rule has an enabled, valid header rewrite action.
+    pub fn has_enabled_header_rewrites(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| rule.enabled && rule.has_enabled_header_rewrites())
     }
 }
 

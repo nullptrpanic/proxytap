@@ -43,7 +43,16 @@ impl WebSocketDecoder {
         dir_state.buf.extend_from_slice(data);
 
         let mut out = Vec::new();
-        while let Some(hdr) = parse_frame_header(&dir_state.buf) {
+        loop {
+            let hdr = match parse_frame_header(&dir_state.buf) {
+                WsHeaderParse::Parsed(h) => h,
+                WsHeaderParse::NeedMore => break,
+                WsHeaderParse::Malformed => {
+                    dir_state.buf.clear();
+                    dir_state.desynced = true;
+                    break;
+                }
+            };
             let ParsedWsHeader {
                 frame_len,
                 fin,
@@ -157,9 +166,15 @@ struct ParsedWsHeader {
     payload_len: usize,
 }
 
-fn parse_frame_header(buf: &[u8]) -> Option<ParsedWsHeader> {
+enum WsHeaderParse {
+    Parsed(ParsedWsHeader),
+    NeedMore,
+    Malformed,
+}
+
+fn parse_frame_header(buf: &[u8]) -> WsHeaderParse {
     if buf.len() < 2 {
-        return None;
+        return WsHeaderParse::NeedMore;
     }
     let fin = (buf[0] & 0x80) != 0;
     let opcode = match buf[0] & 0x0f {
@@ -169,7 +184,7 @@ fn parse_frame_header(buf: &[u8]) -> Option<ParsedWsHeader> {
         0x8 => WsOpcode::Close,
         0x9 => WsOpcode::Ping,
         0xA => WsOpcode::Pong,
-        _ => return None,
+        _ => return WsHeaderParse::Malformed,
     };
     let masked = (buf[1] & 0x80) != 0;
     let len_code = buf[1] & 0x7f;
@@ -179,7 +194,7 @@ fn parse_frame_header(buf: &[u8]) -> Option<ParsedWsHeader> {
         0..=125 => len_code as usize,
         126 => {
             if buf.len() < off + 2 {
-                return None;
+                return WsHeaderParse::NeedMore;
             }
             let len = u16::from_be_bytes([buf[off], buf[off + 1]]) as usize;
             off += 2;
@@ -187,7 +202,7 @@ fn parse_frame_header(buf: &[u8]) -> Option<ParsedWsHeader> {
         }
         127 => {
             if buf.len() < off + 8 {
-                return None;
+                return WsHeaderParse::NeedMore;
             }
             let len = u64::from_be_bytes([
                 buf[off],
@@ -200,14 +215,20 @@ fn parse_frame_header(buf: &[u8]) -> Option<ParsedWsHeader> {
                 buf[off + 7],
             ]);
             off += 8;
-            usize::try_from(len).ok()?
+            if (len & (1u64 << 63)) != 0 {
+                return WsHeaderParse::Malformed;
+            }
+            let Ok(as_usize) = usize::try_from(len) else {
+                return WsHeaderParse::Malformed;
+            };
+            as_usize
         }
-        _ => return None,
+        _ => return WsHeaderParse::Malformed,
     };
 
     let mask_key = if masked {
         if buf.len() < off + 4 {
-            return None;
+            return WsHeaderParse::NeedMore;
         }
         let key = [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]];
         off += 4;
@@ -216,8 +237,10 @@ fn parse_frame_header(buf: &[u8]) -> Option<ParsedWsHeader> {
         [0; 4]
     };
 
-    let total_len = off.checked_add(payload_len)?;
-    Some(ParsedWsHeader {
+    let Some(total_len) = off.checked_add(payload_len) else {
+        return WsHeaderParse::Malformed;
+    };
+    WsHeaderParse::Parsed(ParsedWsHeader {
         frame_len: total_len,
         fin,
         opcode,
@@ -281,5 +304,27 @@ mod tests {
         assert_eq!(sframes[0].payload_text.as_deref(), Some("ping"));
         assert_eq!(sframes[1].opcode, WsOpcode::Text);
         assert_eq!(sframes[1].payload_text.as_deref(), Some("foobar"));
+    }
+
+    #[test]
+    fn malformed_opcode_or_overflow_length_desyncs_and_clears_buffer_immediately() {
+        let mut dec = WebSocketDecoder::default();
+        // Reserved/invalid opcode 0x05
+        let frames = dec.feed(Direction::Inbound, &[0x85, 0x02, b'a', b'b'], 100, 1024);
+        assert!(frames.is_empty());
+        assert!(dec.inbound.desynced);
+        assert!(dec.inbound.buf.is_empty());
+
+        // Subsequent bytes must not re-accumulate into the desynced direction buffer.
+        let frames2 = dec.feed(Direction::Inbound, &[0x81, 0x02, b'o', b'k'], 200, 1024);
+        assert!(frames2.is_empty());
+        assert!(dec.inbound.buf.is_empty());
+
+        // High-bit set on 64-bit extended length (RFC 6455 violation) also desyncs immediately.
+        let mut dec2 = WebSocketDecoder::default();
+        let bad_len = [0x82, 127, 0x80, 0, 0, 0, 0, 0, 0, 1];
+        let _ = dec2.feed(Direction::Outbound, &bad_len, 100, 1024);
+        assert!(dec2.outbound.desynced);
+        assert!(dec2.outbound.buf.is_empty());
     }
 }

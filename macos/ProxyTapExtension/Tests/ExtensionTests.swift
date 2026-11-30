@@ -81,11 +81,23 @@ func runSnifferTests() {
     let httpReq = Data("GET /index.html HTTP/1.1\r\nhOsT: Example.Org:8080\r\nUser-Agent: curl\r\n\r\n".utf8)
     assertEqual(ProtocolSniffer.sniffHostname(from: httpReq), .hostname("example.org"), "HTTP Host extraction")
 
-    // 5. Incomplete HTTP headers request more data
+    // 5. Incomplete HTTP headers request more data (including truncated Host: value without \n!)
     let partialHttp = Data("GET / HTTP/1.1\r\nUser-Agent: curl\r\n".utf8)
     assertEqual(ProtocolSniffer.sniffHostname(from: partialHttp), .needMoreData, "Partial HTTP headers")
+    let truncatedHostLine = Data("GET / HTTP/1.1\r\nHost: api.exam".utf8)
+    assertEqual(ProtocolSniffer.sniffHostname(from: truncatedHostLine), .needMoreData, "Truncated Host header waits for LF")
+    let completedHostLine = Data("GET / HTTP/1.1\r\nHost: api.example.com\r\n".utf8)
+    assertEqual(ProtocolSniffer.sniffHostname(from: completedHostLine), .hostname("api.example.com"), "Completed Host line extracted")
 
-    // 6. SSH / binary protocol not detected
+    // 6. WebDAV methods recognized while Redis inline GET is rejected
+    let webdavReq = Data("PROPFIND /dav/ HTTP/1.1\r\nHost: dav.example.com\r\n\r\n".utf8)
+    assertEqual(ProtocolSniffer.sniffHostname(from: webdavReq), .hostname("dav.example.com"), "WebDAV PROPFIND Host extracted")
+    assertTrue(ProtocolSniffer.looksLikePlainHttp(webdavReq), "WebDAV PROPFIND is plain HTTP")
+    let redisGet = Data("GET mykey\r\n".utf8)
+    assertEqual(ProtocolSniffer.sniffHostname(from: redisGet), .notDetected, "Redis inline GET rejected")
+    assertTrue(!ProtocolSniffer.looksLikePlainHttp(redisGet), "Redis inline GET is not plain HTTP")
+
+    // 7. SSH / binary protocol not detected
     let sshBanner = Data("SSH-2.0-OpenSSH_9.7\r\n".utf8)
     assertEqual(ProtocolSniffer.sniffHostname(from: sshBanner), .notDetected, "SSH banner not detected")
 }
@@ -145,11 +157,17 @@ func runRuleEngineTests() {
         .direct,
         "Self PID bypass"
     )
-    // Built-in self signing ID bypass
+    // Built-in self signing ID bypass (must come from kernel-verified signingIdentifier!)
     assertEqual(
-        engine.evaluateFull(FlowInput(pid: 123, appIdentities: ["com.nullptrpanic.proxytap"], hostname: "google.com", remoteIP: "142.250.1.1", remotePort: 443)),
+        engine.evaluateFull(FlowInput(pid: 123, signingIdentifier: "com.nullptrpanic.proxytap", appIdentities: ["com.nullptrpanic.proxytap"], hostname: "google.com", remoteIP: "142.250.1.1", remotePort: 443)),
         .direct,
         "Self signing ID bypass"
+    )
+    // Untrusted/spoofed executable name `proxytap-app` or spoofed appIdentities without kernel signingIdentifier MUST NOT bypass!
+    assertEqual(
+        engine.evaluateFull(FlowInput(pid: 123, signingIdentifier: "com.evil.spoof", appIdentities: ["proxytap-app", "com.nullptrpanic.proxytap"], hostname: "google.com", remoteIP: "142.250.1.1", remotePort: 443)),
+        .proxy(ResolvedProxy(host: "127.0.0.1", port: 2087, username: nil, password: nil, isLocalBuiltin: true)),
+        "Spoofed appIdentities must NOT bypass anti-loop self-check"
     )
     // Built-in loopback & LAN bypass
     for ip in ["127.0.0.1", "::1", "192.168.1.1", "10.0.0.5"] {
@@ -413,6 +431,7 @@ func runSharedTransparentRuleParityTests() {
         ))
         let decision = engine.evaluateFull(FlowInput(
             pid: 123,
+            signingIdentifier: c.app,
             appIdentities: [c.app],
             hostname: c.hostname,
             remoteIP: c.remoteIP,
@@ -466,6 +485,295 @@ func runRelayPolicyTests() {
     }
 }
 
+func runHttpRewriteExtensionTests() {
+    assertTrue(ProtocolSniffer.looksLikePlainHttp(Data("GET / HTTP/1.1\r\n".utf8)), "GET is plain HTTP")
+    assertTrue(ProtocolSniffer.looksLikePlainHttp(Data("POST /api HTTP/1.1\r\n".utf8)), "POST is plain HTTP")
+    assertTrue(!ProtocolSniffer.looksLikePlainHttp(Data("CONNECT foo:443 HTTP/1.1\r\n".utf8)), "CONNECT is not origin plain HTTP")
+    assertTrue(!ProtocolSniffer.looksLikePlainHttp(Data([0x16, 0x03, 0x01, 0x00, 0x05])), "TLS ClientHello is not plain HTTP")
+
+    // JSON decode of `header_rewrites` on MitmRuleConfig with MITM disabled!
+    let json = """
+    {
+      "cmd": "update_config",
+      "proxy_active": true,
+      "mode": "pac",
+      "local_http_host": "127.0.0.1",
+      "local_http_port": 1087,
+      "default_action": "direct",
+      "host_pid": 9999,
+      "rules": [],
+      "mitm": {
+        "enabled": false,
+        "rules": [
+          {
+            "id": "skip-apple",
+            "name": "Skip Apple",
+            "enabled": true,
+            "apps": [],
+            "hosts": ["*.apple.com"],
+            "action": "bypass",
+            "header_rewrites": []
+          },
+          {
+            "id": "rw-lark",
+            "name": "Lark Rewrite",
+            "enabled": true,
+            "apps": [],
+            "hosts": ["*.larkoffice.com"],
+            "action": "decrypt",
+            "header_rewrites": [
+              { "id": "a1", "enabled": true, "target": "request", "op": "set", "name": "X-Debug", "value": "1" }
+            ]
+          }
+        ]
+      },
+      "mitm_internal_token": "tok123"
+    }
+    """
+    let snap = try! JSONDecoder().decode(RuntimeSnapshot.self, from: Data(json.utf8))
+    let engine = RuleEngine()
+    engine.update(snapshot: snap)
+
+    // MITM is OFF, so shouldMitmDecrypt is false, while shouldHttpRewrite is true for *.larkoffice.com!
+    let larkFlow = FlowInput(pid: 1234, appIdentities: ["curl"], hostname: "open.larkoffice.com", remoteIP: "1.2.3.4", remotePort: 80)
+    assertTrue(!engine.shouldMitmDecrypt(larkFlow), "MITM off must not decrypt")
+    assertTrue(engine.shouldHttpRewrite(larkFlow), "MITM off must still rewrite matching plain HTTP")
+    assertEqual(engine.evaluatePrePeek(larkFlow), .needsPeek, "Direct flow matching HTTP rewrite peeks first bytes")
+
+    // Apple skip rule stops rewriting and stays fast-path direct.
+    let appleFlow = FlowInput(pid: 1234, appIdentities: ["curl"], hostname: "captive.apple.com", remoteIP: "17.1.1.1", remotePort: 80)
+    assertTrue(!engine.shouldHttpRewrite(appleFlow), "Apple skip rule does not rewrite")
+    assertEqual(engine.evaluatePrePeek(appleFlow), .direct, "Unmatched direct flow stays fast-path direct")
+
+    // Unmatched domain stays fast-path direct.
+    let otherFlow = FlowInput(pid: 1234, appIdentities: ["curl"], hostname: "example.org", remoteIP: "93.184.216.34", remotePort: 80)
+    assertTrue(!engine.shouldHttpRewrite(otherFlow), "Other domain does not rewrite")
+    assertEqual(engine.evaluatePrePeek(otherFlow), .direct, "Other domain stays fast-path direct")
+
+    // Third-party custom HTTP proxy chaining: must hairpin through localProxy FIRST with
+    // X-ProxyTap-Route: upstream, X-ProxyTap-Upstream, X-ProxyTap-Upstream-Auth, and X-ProxyTap-Remote-IP.
+    let localProxy = ResolvedProxy(host: "127.0.0.1", port: 1087, username: nil, password: nil, isLocalBuiltin: true)
+    let thirdParty = ResolvedProxy(host: "10.9.0.1", port: 8080, username: "alice", password: "pw", isLocalBuiltin: false)
+    let chainedPlan = RelaySession.resolveConnectPlan(
+        target: thirdParty,
+        localProxy: localProxy,
+        internalToken: "tok123",
+        internalRoute: "proxy"
+    )
+    assertEqual(chainedPlan.dialProxy, localProxy, "Third-party target dials local MITM proxy first")
+    assertEqual(chainedPlan.upstreamProxy, thirdParty, "Third-party target carried as upstream")
+    assertEqual(chainedPlan.internalRoute, "upstream", "Chained route is upstream")
+
+    let chainedReq = RelaySession.buildHttpConnectRequest(
+        plan: chainedPlan,
+        connectHost: "bytedance.larkoffice.com",
+        remotePort: 443,
+        remoteIP: "180.184.1.2",
+        appIdentities: ["Google Chrome", "/Applications/Google Chrome.app"]
+    ) ?? ""
+    assertTrue(chainedReq.contains("CONNECT bytedance.larkoffice.com:443 HTTP/1.1\r\n"), "Chained CONNECT target")
+    assertTrue(chainedReq.contains("X-ProxyTap-Token: tok123\r\n"), "Chained internal token")
+    assertTrue(chainedReq.contains("X-ProxyTap-Route: upstream\r\n"), "Chained route header")
+    assertTrue(chainedReq.contains("X-ProxyTap-Upstream: 10.9.0.1:8080\r\n"), "Chained upstream host:port")
+    assertTrue(chainedReq.contains("X-ProxyTap-Upstream-Auth: Basic YWxpY2U6cHc=\r\n"), "Chained upstream Basic auth")
+    assertTrue(chainedReq.contains("X-ProxyTap-Remote-IP: 180.184.1.2\r\n"), "Chained remote IP header")
+    assertTrue(!chainedReq.contains("Proxy-Authorization:"), "Local hop must not leak upstream Proxy-Authorization")
+
+    // M10: Reject CRLF / whitespace / control-character injection in connectHost and upstream.host.
+    assertTrue(
+        RelaySession.buildHttpConnectRequest(
+            plan: chainedPlan,
+            connectHost: "evil.com\r\nX-ProxyTap-Route: direct",
+            remotePort: 443,
+            remoteIP: "180.184.1.2",
+            appIdentities: []
+        ) == nil,
+        "CONNECT must reject CRLF injection in connectHost"
+    )
+    let evilUpstream = ResolvedProxy(host: "10.9.0.1\r\nX-Injected: 1", port: 8080, username: nil, password: nil, isLocalBuiltin: false)
+    let evilPlan = ProxyConnectPlan(dialProxy: localProxy, upstreamProxy: evilUpstream, internalRoute: "upstream", internalToken: "tok123")
+    assertTrue(
+        RelaySession.buildHttpConnectRequest(
+            plan: evilPlan,
+            connectHost: "example.com",
+            remotePort: 443,
+            remoteIP: "93.184.216.34",
+            appIdentities: []
+        ) == nil,
+        "CONNECT must reject CRLF injection in upstream.host"
+    )
+
+    // Fallback when localProxy is unavailable: dial third-party directly with Proxy-Authorization and NO internal headers.
+    let direct3pPlan = RelaySession.resolveConnectPlan(
+        target: thirdParty,
+        localProxy: nil,
+        internalToken: "tok123",
+        internalRoute: "proxy"
+    )
+    assertEqual(direct3pPlan.dialProxy, thirdParty, "Fallback dials third-party directly when localProxy unavailable")
+    let direct3pReq = RelaySession.buildHttpConnectRequest(
+        plan: direct3pPlan,
+        connectHost: "bytedance.larkoffice.com",
+        remotePort: 443,
+        remoteIP: "180.184.1.2",
+        appIdentities: ["curl"]
+    ) ?? ""
+    assertTrue(direct3pReq.contains("Proxy-Authorization: Basic YWxpY2U6cHc=\r\n"), "Direct third-party keeps Proxy-Authorization")
+    assertTrue(!direct3pReq.contains("X-ProxyTap-Token:"), "Never leak internal token to third-party proxy")
+}
+
+func runSettingsCoordinatorAndAuditTokenTests() {
+    func makeSnap(ssHost: String) -> RuntimeSnapshot {
+        RuntimeSnapshot(
+            cmd: "update_config",
+            proxyActive: true,
+            mode: .global,
+            localHttpHost: "127.0.0.1",
+            localHttpPort: 1087,
+            defaultAction: .proxy,
+            defaultProxyId: nil,
+            proxies: [],
+            hostPid: 100,
+            ssServerHost: ssHost,
+            ssServerPort: 8388,
+            rules: [],
+            mitm: MitmSnapshotConfig(enabled: false, rules: []),
+            mitmInternalToken: nil,
+            pacProxyDomains: nil,
+            pacDirectDomains: nil
+        )
+    }
+
+    let snapA = makeSnap(ssHost: "1.1.1.1")
+    let snapB = makeSnap(ssHost: "2.2.2.2")
+    let snapC = makeSnap(ssHost: "3.3.3.3")
+
+    // Case 1 (A07 variant 1): A -> B (in-flight) -> A (queued) -> B succeeds -> must re-apply A.
+    do {
+        let engine = RuleEngine()
+        var osAppliedHost: String? = nil
+        var pending: [(String, (Error?) -> Void)] = []
+        let coord = TunnelSettingsCoordinator(ruleEngine: engine) { snap, done in
+            let host = snap.ssServerHost ?? ""
+            pending.append((host, { err in
+                if err == nil { osAppliedHost = host }
+                done(err)
+            }))
+        }
+
+        var results: [String] = []
+        coord.start(with: snapA) { err in results.append("startA:\(err == nil)") }
+        assertEqual(pending.count, 1, "startA dispatches settings")
+        pending.removeFirst().1(nil)
+        assertEqual(osAppliedHost, "1.1.1.1", "OS applied A")
+
+        coord.update(to: snapB) { err in results.append("B:\(err == nil)") }
+        assertEqual(pending.count, 1, "update B dispatches settings")
+        // Before B completes, user reverts back to A: MUST NOT short-circuit!
+        coord.update(to: snapA) { err in results.append("A2:\(err == nil)") }
+        assertEqual(pending.count, 1, "serialized: only B in flight while A2 queued")
+
+        // B completes late with success -> coordinator must immediately dispatch A to converge OS!
+        pending.removeFirst().1(nil)
+        assertEqual(pending.count, 1, "coordinator must re-apply A after late B completion")
+        assertEqual(pending[0].0, "1.1.1.1", "re-apply target is A")
+        pending.removeFirst().1(nil)
+
+        assertEqual(osAppliedHost, "1.1.1.1", "final OS state converged to A")
+        assertEqual(engine.currentSnapshot().ssServerHost, "1.1.1.1", "final rules converged to A")
+        assertEqual(coord.currentAppliedSnapshot.ssServerHost, "1.1.1.1", "applied snapshot is A")
+        assertEqual(results, ["startA:true", "B:true", "A2:true"], "completions match")
+    }
+
+    // Case 2 (A07 variant 2): A -> B (in-flight) -> C (queued) -> B fails -> C fails -> roll back to A, NEVER B!
+    do {
+        let engine = RuleEngine()
+        var osAppliedHost: String? = nil
+        var pending: [(String, (Error?) -> Void)] = []
+        let coord = TunnelSettingsCoordinator(ruleEngine: engine) { snap, done in
+            let host = snap.ssServerHost ?? ""
+            pending.append((host, { err in
+                if err == nil { osAppliedHost = host }
+                done(err)
+            }))
+        }
+        let failErr = NSError(domain: "test", code: 1, userInfo: nil)
+
+        coord.start(with: snapA) { _ in }
+        pending.removeFirst().1(nil)
+        assertEqual(osAppliedHost, "1.1.1.1", "OS starts at A")
+
+        var bErr: Error? = nil
+        var cErr: Error? = nil
+        coord.update(to: snapB) { err in bErr = err }
+        coord.update(to: snapC) { err in cErr = err }
+        assertEqual(pending.count, 1, "only B in flight")
+
+        // B fails -> coordinator tries C next.
+        pending.removeFirst().1(failErr)
+        assertTrue(bErr != nil, "B failed")
+        assertEqual(pending.count, 1, "C dispatched after B failed")
+        assertEqual(pending[0].0, "3.3.3.3", "next attempt is C")
+
+        // C also fails -> rules MUST roll back to last successfully applied A (not unapplied B!).
+        pending.removeFirst().1(failErr)
+        assertTrue(cErr != nil, "C failed")
+        assertEqual(osAppliedHost, "1.1.1.1", "OS remains A")
+        assertEqual(engine.currentSnapshot().ssServerHost, "1.1.1.1", "rules rolled back to applied A, not B")
+    }
+
+    // Case 3: stop() cancels in-flight waiters and ignores late callbacks.
+    do {
+        let engine = RuleEngine()
+        var pending: [(Error?) -> Void] = []
+        let coord = TunnelSettingsCoordinator(ruleEngine: engine) { _, done in
+            pending.append(done)
+        }
+        coord.start(with: snapA) { _ in }
+        pending.removeFirst()(nil)
+        var bStoppedErr: Error? = nil
+        coord.update(to: snapB) { err in bStoppedErr = err }
+        coord.stop()
+        assertTrue(bStoppedErr != nil, "stop fails in-flight waiter")
+        // Late callback after stop must not mutate appliedSnapshot.
+        pending.removeFirst()(nil)
+        assertEqual(coord.currentAppliedSnapshot.ssServerHost, "1.1.1.1", "late callback ignored after stop")
+    }
+
+    // Case 3b: stop() -> start() on a reused provider instance ignores late callbacks from prior epoch.
+    do {
+        let engine = RuleEngine()
+        var pending: [(Error?) -> Void] = []
+        let coord = TunnelSettingsCoordinator(ruleEngine: engine) { _, done in
+            pending.append(done)
+        }
+        coord.start(with: snapA) { _ in }
+        let staleSessionCallback = pending.removeFirst()
+        coord.stop()
+        var restartErr: Error? = NSError(domain: "sentinel", code: 1)
+        coord.start(with: snapB) { err in restartErr = err }
+        let currentSessionCallback = pending.removeFirst()
+        // Stale callback from epoch 1 arrives while epoch 2 is active and MUST be ignored.
+        staleSessionCallback(nil)
+        assertEqual(coord.currentAppliedFingerprint, nil, "stale epoch callback must not mark epoch 2 applied")
+        assertTrue(restartErr != nil, "stale epoch callback must not complete epoch 2 waiter")
+        // Now epoch 2 completes cleanly.
+        currentSessionCallback(nil)
+        assertTrue(restartErr == nil, "current epoch callback completes cleanly")
+        assertEqual(coord.currentAppliedSnapshot.ssServerHost, "2.2.2.2", "epoch 2 applied B")
+    }
+
+    // Case 4: Unaligned audit_token_t Data slice PID extraction.
+    do {
+        var raw = Data([0xFF]) // 1-byte prefix forces non-4-byte alignment on slice
+        let words: [Int32] = [0, 0, 0, 0, 0, 4242, 0, 0]
+        words.withUnsafeBytes { raw.append(contentsOf: $0) }
+        let unalignedSlice = raw.dropFirst()
+        let resolver = ProcessIdentityResolver()
+        assertEqual(resolver.extractPid(from: unalignedSlice), 4242, "unaligned audit_token slice extracts PID safely")
+    }
+}
+
 @main
 struct ExtensionTestRunner {
     static func main() {
@@ -474,6 +782,8 @@ struct ExtensionTestRunner {
         runSharedPacParityTests()
         runSharedTransparentRuleParityTests()
         runRelayPolicyTests()
+        runHttpRewriteExtensionTests()
+        runSettingsCoordinatorAndAuditTokenTests()
         print("ALL SWIFT EXTENSION TESTS PASSED")
     }
 }

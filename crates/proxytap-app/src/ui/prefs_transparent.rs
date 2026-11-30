@@ -150,6 +150,16 @@ impl ProxyServerDraft {
                 AppLanguage::En => format!("Proxy server \"{label}\" host cannot be empty"),
             });
         }
+        if !proxytap_transparent::is_valid_proxy_host(&host) {
+            return Err(match lang {
+                AppLanguage::Zh => format!("代理服务器「{label}」的地址包含非法空白或控制字符"),
+                AppLanguage::En => {
+                    format!(
+                        "Proxy server \"{label}\" host contains invalid whitespace or control characters"
+                    )
+                }
+            });
+        }
         let port = self
             .port_text
             .trim()
@@ -186,23 +196,21 @@ pub struct RuleDraft {
     pub enabled: bool,
     pub apps: Vec<String>,
     pub hosts: Vec<String>,
+    pub ports: Vec<String>,
     pub action: TransparentAction,
     pub proxy_id: Option<String>,
 }
 
 impl RuleDraft {
     pub fn from_model(rule: TransparentRule) -> Self {
-        let action = match rule.action {
-            TransparentAction::Direct => TransparentAction::Direct,
-            TransparentAction::Proxy | TransparentAction::Block => TransparentAction::Proxy,
-        };
         Self {
             id: rule.id,
             name: rule.name,
             enabled: rule.enabled,
             apps: chips_from_model_tokens(rule.apps),
             hosts: chips_from_model_tokens(rule.hosts),
-            action,
+            ports: rule.ports,
+            action: rule.action,
             proxy_id: rule.proxy_id,
         }
     }
@@ -223,7 +231,7 @@ impl RuleDraft {
             enabled: self.enabled,
             apps: model_tokens_from_chips(&self.apps),
             hosts: model_tokens_from_chips(&self.hosts),
-            ports: Vec::new(),
+            ports: self.ports.clone(),
             action: self.action,
             proxy_id: if self.action == TransparentAction::Proxy {
                 self.proxy_id.clone()
@@ -466,6 +474,7 @@ impl PrefsView {
             enabled: true,
             apps: Vec::new(),
             hosts: vec!["*.example.com".to_string()],
+            ports: Vec::new(),
             action: TransparentAction::Proxy,
             proxy_id: None,
         });
@@ -1256,7 +1265,10 @@ impl PrefsView {
             let hit = matched_custom_id == Some(rule.id.as_str());
             let (badge_label, badge_color) = match rule.action {
                 TransparentAction::Direct => (tr(lang, "直接访问", "Direct").to_string(), green),
-                TransparentAction::Proxy | TransparentAction::Block => (
+                TransparentAction::Block => {
+                    (tr(lang, "拒绝连接", "Block").to_string(), theme.danger)
+                }
+                TransparentAction::Proxy => (
                     self.server_display_name(rule.proxy_id.as_deref(), lang),
                     theme.primary,
                 ),
@@ -1558,10 +1570,9 @@ impl PrefsView {
                                     .items_center()
                                     .gap_1()
                                     .child(
-                                        toolbar_action_btn(
+                                        toolbar_icon_btn(
                                             "tp-rule-add",
                                             LucideIcon::Plus,
-                                            tr(lang, "新建", "New"),
                                             true,
                                             is_dark,
                                             theme,
@@ -2859,10 +2870,9 @@ impl PrefsView {
                                     .items_center()
                                     .gap_1()
                                     .child(
-                                        toolbar_action_btn(
+                                        toolbar_icon_btn(
                                             "tp-srv-add",
                                             LucideIcon::Plus,
-                                            tr(lang, "添加代理", "Add Proxy"),
                                             true,
                                             is_dark,
                                             theme,
@@ -3480,39 +3490,6 @@ pub(super) fn summary_card(
         )
 }
 
-pub(super) fn toolbar_action_btn(
-    id: &'static str,
-    icon: LucideIcon,
-    label: &'static str,
-    enabled: bool,
-    is_dark: bool,
-    theme: &gpui_kit::component::Theme,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .h(px(26.))
-        .px_2p5()
-        .rounded(px(6.))
-        .border_1()
-        .border_color(soft_border(is_dark))
-        .bg(elevated_card_bg(is_dark))
-        .shadow_2xs()
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap_1()
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(theme.foreground)
-        .when(enabled, |el| {
-            el.cursor_pointer()
-                .hover(|s| s.border_color(theme.primary.opacity(0.6)))
-        })
-        .when(!enabled, |el| el.opacity(0.35))
-        .child(Icon::new(icon).size(px(12.)))
-        .child(label)
-}
-
 pub(super) fn toolbar_icon_btn(
     id: &'static str,
     icon: LucideIcon,
@@ -3539,4 +3516,29 @@ pub(super) fn toolbar_icon_btn(
         })
         .when(!enabled, |el| el.opacity(0.35))
         .child(Icon::new(icon).size(px(12.5)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AppLanguage, RuleDraft, TransparentAction, TransparentRule};
+
+    #[test]
+    fn rule_draft_roundtrip_preserves_block_action_and_ports() {
+        let orig = TransparentRule {
+            id: "blk-1".to_string(),
+            name: "Block Telemetry".to_string(),
+            enabled: true,
+            apps: vec!["curl".to_string()],
+            hosts: vec!["*.tracker.example".to_string()],
+            ports: vec!["443".to_string(), "8000-8080".to_string()],
+            action: TransparentAction::Block,
+            proxy_id: None,
+        };
+        let draft = RuleDraft::from_model(orig.clone());
+        assert_eq!(draft.action, TransparentAction::Block);
+        assert_eq!(draft.ports, orig.ports);
+        let roundtripped = draft.to_model(AppLanguage::En);
+        assert_eq!(roundtripped.action, TransparentAction::Block);
+        assert_eq!(roundtripped.ports, orig.ports);
+    }
 }

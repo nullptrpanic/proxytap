@@ -53,6 +53,8 @@ pub fn extract_friendly_name_from_path(path: &str) -> Option<String> {
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn proxytap_find_tcp_socket_pid(
+        addr_family: libc::c_int,
+        client_ip: *const u8,
         client_port: u16,
         server_port: u16,
         skip_pid: libc::c_int,
@@ -67,8 +69,34 @@ pub fn resolve_local_tcp_process(peer_addr: SocketAddr, local_port: u16) -> Opti
         return None;
     }
     let own_pid = std::process::id() as libc::c_int;
-    // SAFETY: pure C lookup using Apple's libproc APIs; returns 0 on miss.
-    let pid = unsafe { proxytap_find_tcp_socket_pid(peer_addr.port(), local_port, own_pid) };
+    // SAFETY: pure C lookup using Apple's libproc APIs; verifies address family + loopback
+    // endpoints alongside ports; returns 0 on miss.
+    let pid = match peer_addr.ip() {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            unsafe {
+                proxytap_find_tcp_socket_pid(
+                    libc::AF_INET,
+                    octets.as_ptr(),
+                    peer_addr.port(),
+                    local_port,
+                    own_pid,
+                )
+            }
+        }
+        std::net::IpAddr::V6(v6) => {
+            let octets = v6.octets();
+            unsafe {
+                proxytap_find_tcp_socket_pid(
+                    libc::AF_INET6,
+                    octets.as_ptr(),
+                    peer_addr.port(),
+                    local_port,
+                    own_pid,
+                )
+            }
+        }
+    };
     if pid <= 0 {
         return None;
     }

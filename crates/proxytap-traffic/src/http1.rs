@@ -5,8 +5,9 @@ use crate::model::{Direction, HttpKind};
 use crate::sse::{SseStreamParser, is_sse_content_type};
 use crate::ws::WebSocketDecoder;
 
-const MAX_HEADER_BUFFER: usize = 64 * 1024;
+const MAX_HEADER_BUFFER: usize = 512 * 1024;
 const MAX_STREAM_BUFFER: usize = 4 * 1024 * 1024;
+const MAX_PENDING_EXCHANGES: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BodyMode {
@@ -228,6 +229,7 @@ impl Http1ConnDecoder {
                 sse_events,
                 sse_truncated,
                 aborted,
+                error: None,
             });
         }
         if let Some(ex_id) = self.ws_exchange_id.take() {
@@ -237,6 +239,7 @@ impl Http1ConnDecoder {
                 sse_events: Vec::new(),
                 sse_truncated: false,
                 aborted: force_aborted,
+                error: None,
             });
         }
         while let Some(pending) = self.pending_exchanges.pop_front() {
@@ -246,6 +249,7 @@ impl Http1ConnDecoder {
                 sse_events: Vec::new(),
                 sse_truncated: false,
                 aborted: true,
+                error: None,
             });
         }
         actions
@@ -332,7 +336,7 @@ impl Http1ConnDecoder {
                 break;
             };
             let head_len = header_end + 4;
-            let mut parsed_headers = [httparse::EMPTY_HEADER; 96];
+            let mut parsed_headers = [httparse::EMPTY_HEADER; 256];
             let mut req = httparse::Request::new(&mut parsed_headers);
             let parsed = match req.parse(&self.req_buf[..head_len]) {
                 Ok(httparse::Status::Complete(n)) => n,
@@ -374,6 +378,25 @@ impl Http1ConnDecoder {
             let body_mode = detect_request_body_mode(&headers);
 
             self.req_buf.drain(..parsed);
+
+            if self.pending_exchanges.len() >= MAX_PENDING_EXCHANGES {
+                self.desynced = true;
+                self.req_buf.clear();
+                self.resp_buf.clear();
+                self.active_req = None;
+                self.active_resp = None;
+                for pending in self.pending_exchanges.drain(..) {
+                    actions.push(HttpAction::ResponseFinished {
+                        exchange_id: pending.exchange_id,
+                        timestamp_ms,
+                        sse_events: Vec::new(),
+                        sse_truncated: false,
+                        aborted: true,
+                        error: Some("pipelined HTTP/1.1 parser limit exceeded".to_string()),
+                    });
+                }
+                break;
+            }
 
             let exchange_id = alloc_exchange_id();
             actions.push(HttpAction::RequestStarted {
@@ -463,6 +486,7 @@ impl Http1ConnDecoder {
                             sse_events: Vec::new(),
                             sse_truncated: false,
                             aborted: false,
+                            error: None,
                         });
                     }
                     BodyMode::ContentLength(_) => {
@@ -505,6 +529,7 @@ impl Http1ConnDecoder {
                                 sse_events: tail_sse,
                                 sse_truncated: tail_trunc,
                                 aborted: false,
+                                error: None,
                             });
                         } else {
                             break;
@@ -547,6 +572,7 @@ impl Http1ConnDecoder {
                                 sse_events: tail_sse,
                                 sse_truncated: tail_trunc,
                                 aborted: false,
+                                error: None,
                             });
                         } else {
                             break;
@@ -588,7 +614,7 @@ impl Http1ConnDecoder {
                 break;
             };
             let head_len = header_end + 4;
-            let mut parsed_headers = [httparse::EMPTY_HEADER; 96];
+            let mut parsed_headers = [httparse::EMPTY_HEADER; 256];
             let mut resp = httparse::Response::new(&mut parsed_headers);
             let parsed = match resp.parse(&self.resp_buf[..head_len]) {
                 Ok(httparse::Status::Complete(n)) => n,
@@ -700,6 +726,7 @@ impl Http1ConnDecoder {
                         sse_events: Vec::new(),
                         sse_truncated: false,
                         aborted: false,
+                        error: None,
                     });
                 }
                 BodyMode::ContentLength(0) => {
@@ -709,6 +736,7 @@ impl Http1ConnDecoder {
                         sse_events: Vec::new(),
                         sse_truncated: false,
                         aborted: false,
+                        error: None,
                     });
                 }
                 BodyMode::ContentLength(len) => {
@@ -920,5 +948,29 @@ mod tests {
         assert!(
             matches!(wa[1], HttpAction::WsFrames { ref frames, .. } if frames[0].payload_text.as_deref() == Some("hi"))
         );
+    }
+
+    #[test]
+    fn pending_exchanges_cap_desyncs_and_aborts_unbounded_pipelined_requests() {
+        let mut dec = Http1ConnDecoder::new("http", "example.com".into(), 80, 64 * 1024);
+        let mut next_id = 1u64;
+        let mut alloc = || {
+            let id = next_id;
+            next_id += 1;
+            id
+        };
+        let req = b"GET /p HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let mut aborted = 0usize;
+        for i in 0..(MAX_PENDING_EXCHANGES + 10) {
+            let actions = dec.feed(Direction::Outbound, req, 1000 + i as i64, 65536, &mut alloc);
+            for a in actions {
+                if matches!(a, HttpAction::ResponseFinished { aborted: true, .. }) {
+                    aborted += 1;
+                }
+            }
+        }
+        assert!(dec.desynced);
+        assert!(dec.pending_exchanges.is_empty());
+        assert_eq!(aborted, MAX_PENDING_EXCHANGES);
     }
 }

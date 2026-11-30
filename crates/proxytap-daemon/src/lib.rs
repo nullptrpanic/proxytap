@@ -35,6 +35,8 @@ pub enum SysProxyError {
     ServiceManagement(String),
     #[error("与系统代理后台服务通信失败：{0}")]
     Xpc(String),
+    #[error("与系统代理后台服务通信超时或中断：{0}")]
+    XpcTransport(String),
     #[error("写入 macOS 系统网络配置失败：{0}")]
     SystemConfiguration(String),
     #[error("协议序列化失败：{0}")]

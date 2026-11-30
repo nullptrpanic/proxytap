@@ -31,6 +31,18 @@ pub struct TransparentProxyServer {
     pub password: Option<String>,
 }
 
+/// Validates that a proxy host token is safe for HTTP CONNECT authority & headers:
+/// non-empty, no ASCII control characters, no whitespace, and no URI delimiters (`/`, `?`, `#`, `@`, `\`).
+pub fn is_valid_proxy_host(raw: &str) -> bool {
+    let host = raw.trim();
+    if host.is_empty() {
+        return false;
+    }
+    !host
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@' | '\\'))
+}
+
 impl TransparentProxyServer {
     pub fn display_endpoint(&self) -> String {
         if self.host.contains(':') && !self.host.starts_with('[') {
@@ -92,7 +104,7 @@ impl TransparentConfig {
             && let Some(custom) = self
                 .proxies
                 .iter()
-                .find(|p| p.id == id && !p.host.trim().is_empty() && p.port > 0)
+                .find(|p| p.id == id && is_valid_proxy_host(&p.host) && p.port > 0)
         {
             return ResolvedProxyEndpoint {
                 id: Some(custom.id.clone()),

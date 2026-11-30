@@ -2,6 +2,7 @@
 #import <AppKit/AppKit.h>
 #import <SystemExtensions/SystemExtensions.h>
 #import <NetworkExtension/NetworkExtension.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,7 +38,7 @@ static dispatch_queue_t pt_bridge_queue(void) {
     return queue;
 }
 
-static BOOL gNeedsApproval = NO;
+static _Atomic BOOL gNeedsApproval = NO;
 
 static NSString *pt_format_error(NSError * _Nullable error, NSString *fallback) {
     if (!error) {
@@ -180,7 +181,7 @@ static NSMutableSet<id> *pt_active_delegates(void) {
 
 - (void)requestNeedsUserApproval:(OSSystemExtensionRequest *)request {
     (void)request;
-    gNeedsApproval = YES;
+    atomic_store(&gNeedsApproval, YES);
     // Stay retained in `pt_active_delegates()` so `didFinishWithResult:` still delivers
     // once the user approves the extension in System Settings.
     [self signalOnceWithCode:PT_STATUS_NEEDS_APPROVAL error:nil];
@@ -190,10 +191,10 @@ static NSMutableSet<id> *pt_active_delegates(void) {
 didFinishWithResult:(OSSystemExtensionRequestResult)result {
     (void)request;
     if (result == OSSystemExtensionRequestCompleted) {
-        gNeedsApproval = NO;
+        atomic_store(&gNeedsApproval, NO);
         [self signalOnceWithCode:PT_STATUS_OK error:nil];
     } else {
-        gNeedsApproval = YES;
+        atomic_store(&gNeedsApproval, YES);
         [self signalOnceWithCode:PT_STATUS_NEEDS_APPROVAL error:@"系统扩展将在重启后生效"];
     }
     [self releaseSelfFromActiveSet];
@@ -274,10 +275,10 @@ foundProperties:(NSArray<OSSystemExtensionProperties *> *)properties API_AVAILAB
         }
     }
     if (anyEnabled) {
-        gNeedsApproval = NO;
+        atomic_store(&gNeedsApproval, NO);
         [self finishWithState:PT_EXT_STATE_ENABLED];
     } else if (anyDisabledOrAwaiting) {
-        gNeedsApproval = YES;
+        atomic_store(&gNeedsApproval, YES);
         [self finishWithState:PT_EXT_STATE_NEEDS_APPROVAL];
     } else {
         [self finishWithState:PT_EXT_STATE_NOT_INSTALLED];
@@ -339,11 +340,11 @@ int32_t proxytap_transparent_status(char **out_error) {
             if (extState == PT_EXT_STATE_ENABLED) {
                 return PT_STATUS_STOPPED;
             }
-            return gNeedsApproval ? PT_STATUS_NEEDS_APPROVAL : PT_STATUS_NOT_INSTALLED;
+            return atomic_load(&gNeedsApproval) ? PT_STATUS_NEEDS_APPROVAL : PT_STATUS_NOT_INSTALLED;
         }
         switch (mgr.connection.status) {
             case NEVPNStatusConnected:
-                gNeedsApproval = NO;
+                atomic_store(&gNeedsApproval, NO);
                 return PT_STATUS_RUNNING;
             case NEVPNStatusConnecting:
             case NEVPNStatusReasserting:
@@ -355,7 +356,7 @@ int32_t proxytap_transparent_status(char **out_error) {
                 if (extState == PT_EXT_STATE_ENABLED) {
                     return PT_STATUS_STOPPED;
                 }
-                return gNeedsApproval ? PT_STATUS_NEEDS_APPROVAL : PT_STATUS_STOPPED;
+                return atomic_load(&gNeedsApproval) ? PT_STATUS_NEEDS_APPROVAL : PT_STATUS_STOPPED;
         }
     }
 }
@@ -406,7 +407,7 @@ int32_t proxytap_transparent_install(char **out_error) {
         if (code == PT_STATUS_OK) {
             int32_t postState = pt_query_extension_state_sync(2.0);
             if (postState == PT_EXT_STATE_NEEDS_APPROVAL) {
-                gNeedsApproval = YES;
+                atomic_store(&gNeedsApproval, YES);
                 return PT_STATUS_NEEDS_APPROVAL;
             }
         }
@@ -594,9 +595,11 @@ int32_t proxytap_transparent_start(const char *config_json, char **out_error) {
         }
 
         dispatch_semaphore_t connSem = dispatch_semaphore_create(0);
+        NSObject *stateLock = [[NSObject alloc] init];
         __block NEVPNStatus observedStatus = session.status;
         __block BOOL sawConnecting = (session.status == NEVPNStatusConnecting ||
                                       session.status == NEVPNStatusReasserting);
+        __block BOOL startIssued = NO;
         id observer = [[NSNotificationCenter defaultCenter]
             addObserverForName:NEVPNStatusDidChangeNotification
                         object:session
@@ -604,16 +607,26 @@ int32_t proxytap_transparent_start(const char *config_json, char **out_error) {
                     usingBlock:^(NSNotification * _Nonnull note) {
             (void)note;
             NEVPNStatus st = session.status;
-            observedStatus = st;
-            if (st == NEVPNStatusConnecting || st == NEVPNStatusReasserting) {
-                sawConnecting = YES;
-            } else if (st == NEVPNStatusConnected) {
-                dispatch_semaphore_signal(connSem);
-            } else if (sawConnecting && (st == NEVPNStatusDisconnected || st == NEVPNStatusInvalid)) {
+            BOOL shouldSignal = NO;
+            @synchronized (stateLock) {
+                observedStatus = st;
+                if (st == NEVPNStatusConnecting || st == NEVPNStatusReasserting) {
+                    sawConnecting = YES;
+                } else if (st == NEVPNStatusConnected) {
+                    shouldSignal = YES;
+                } else if ((sawConnecting || startIssued) &&
+                           (st == NEVPNStatusDisconnected || st == NEVPNStatusInvalid)) {
+                    shouldSignal = YES;
+                }
+            }
+            if (shouldSignal) {
                 dispatch_semaphore_signal(connSem);
             }
         }];
 
+        @synchronized (stateLock) {
+            startIssued = YES;
+        }
         NSError *startErr = nil;
         BOOL started = [session startVPNTunnelWithOptions:@{ kConfigJsonKey: configStr }
                                            andReturnError:&startErr];
@@ -628,6 +641,10 @@ int32_t proxytap_transparent_start(const char *config_json, char **out_error) {
         }
         [[NSNotificationCenter defaultCenter] removeObserver:observer];
 
+        NEVPNStatus observedSnapshot = NEVPNStatusInvalid;
+        @synchronized (stateLock) {
+            observedSnapshot = observedStatus;
+        }
         NEVPNStatus finalStatus = session.status;
         if (finalStatus == NEVPNStatusConnected) {
             // `startProxy` already applied `configStr` from `startVPNTunnelWithOptions:` / `providerConfiguration`.
@@ -636,7 +653,7 @@ int32_t proxytap_transparent_start(const char *config_json, char **out_error) {
         if (finalStatus == NEVPNStatusConnecting || finalStatus == NEVPNStatusReasserting) {
             return PT_STATUS_STARTING;
         }
-        if (observedStatus == NEVPNStatusDisconnected ||
+        if (observedSnapshot == NEVPNStatusDisconnected ||
             finalStatus == NEVPNStatusDisconnected ||
             finalStatus == NEVPNStatusInvalid) {
             NSError *disconnectErr = pt_fetch_last_disconnect_error(session, 1.5);
@@ -678,6 +695,20 @@ int32_t proxytap_transparent_sync(const char *config_json, char **out_error) {
         if (!pt_send_message_sync(session, configStr, 3.0, &msgErr)) {
             pt_set_error(out_error, pt_format_error(msgErr, @"同步透明代理配置失败"));
             return PT_STATUS_ERROR;
+        }
+        // Best-effort persist the latest snapshot into `providerConfiguration` so a macOS
+        // system-initiated extension restart never boots with stale rules or MITM settings.
+        if ([mgr.protocolConfiguration isKindOfClass:[NETunnelProviderProtocol class]]) {
+            NETunnelProviderProtocol *proto =
+                (NETunnelProviderProtocol *)[mgr.protocolConfiguration copy];
+            proto.providerConfiguration = @{ kConfigJsonKey: configStr };
+            mgr.protocolConfiguration = proto;
+            dispatch_semaphore_t saveSem = dispatch_semaphore_create(0);
+            [mgr saveToPreferencesWithCompletionHandler:^(NSError * _Nullable error) {
+                (void)error;
+                dispatch_semaphore_signal(saveSem);
+            }];
+            (void)dispatch_semaphore_wait(saveSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2000 * NSEC_PER_MSEC)));
         }
         return PT_STATUS_OK;
     }

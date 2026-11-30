@@ -1,5 +1,6 @@
 pub mod config;
 pub mod controller;
+pub mod node_ca_env;
 pub mod tray;
 
 pub use config::{
@@ -8,6 +9,10 @@ pub use config::{
 };
 pub use controller::{
     ControllerError, MitmToggleOutcome, RealSysProxyBackend, SysProxyBackend, TrayAppController,
+};
+pub use node_ca_env::{
+    ENV_NODE_EXTRA_CA_CERTS, ENV_NODE_USE_SYSTEM_CA, LaunchEnvBackend, MacOsLaunchctlEnvBackend,
+    NoopLaunchEnvBackend,
 };
 pub use proxytap_mitm::{
     CaError, CaInfo, CaTrustStatus, MitmCaManager, MitmConfig, MitmRule, MitmRuleAction, MitmScope,

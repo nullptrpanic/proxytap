@@ -20,8 +20,8 @@ use proxytap_logger::{
 use proxytap_transparent::{RealTransparentProxyBackend, TransparentStatus};
 use proxytap_tray::config::{AppLanguage, ProxyMode};
 use proxytap_tray::{
-    ConfigStore, ControllerError, MitmToggleOutcome, RealSysProxyBackend, TrayAppController,
-    TrayController, TrayEvent,
+    ConfigStore, ControllerError, MacOsLaunchctlEnvBackend, MitmToggleOutcome, RealSysProxyBackend,
+    TrayAppController, TrayController, TrayEvent,
 };
 
 use crate::platform::{raise_nofile_limit, read_clipboard, show_hud_toast, write_clipboard};
@@ -80,7 +80,8 @@ fn main() {
             transparent,
             log_handle,
         )
-        .expect("init controller"),
+        .expect("init controller")
+        .with_launch_env(Arc::new(MacOsLaunchctlEnvBackend)),
     );
     engine.attach_mitm_runtime(controller.create_mitm_runtime());
     engine.attach_traffic_reporter(controller.traffic_reporter());
@@ -113,8 +114,8 @@ fn main() {
                 let (res, ca_revoked) = cx
                     .background_executor()
                     .spawn(async move {
-                        let res = task_ctrl.reconcile_on_launch();
                         let revoked = task_ctrl.verify_mitm_ca_or_disable();
+                        let res = task_ctrl.reconcile_on_launch();
                         (res, revoked)
                     })
                     .await;

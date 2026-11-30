@@ -276,7 +276,7 @@ impl ServersView {
     }
 
     fn select_index(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_idx == Some(idx) {
+        if self.saving || self.selected_idx == Some(idx) {
             return;
         }
         self.flush_inputs_into_selected(cx);
@@ -286,6 +286,9 @@ impl ServersView {
     }
 
     fn add_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
         self.flush_inputs_into_selected(cx);
         let lang = self.controller.config().language;
         let next_num = self.drafts.len() + 1;
@@ -307,6 +310,9 @@ impl ServersView {
     }
 
     fn remove_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
         let Some(idx) = self.selected_idx else {
             return;
         };
@@ -452,15 +458,16 @@ impl Render for ServersView {
                                                 } else {
                                                     gpui_kit::transparent_black()
                                                 })
-                                                .when(!is_sel, |el| {
+                                                .when(!is_sel && !self.saving, |el| {
                                                     el.hover(|s| s.bg(hover_tab_bg(is_dark)))
                                                 })
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.select_index(idx, window, cx);
-                                                    },
-                                                ))
+                                                .when(!self.saving, |el| {
+                                                    el.cursor_pointer().on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.select_index(idx, window, cx);
+                                                        },
+                                                    ))
+                                                })
                                                 .child(
                                                     div()
                                                         .flex()
@@ -532,12 +539,21 @@ impl Render for ServersView {
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .cursor_pointer()
-                                                    .text_color(theme.foreground)
-                                                    .hover(|s| s.bg(hover_tab_bg(is_dark)))
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.add_server(window, cx);
-                                                    }))
+                                                    .when(!self.saving, |el| {
+                                                        el.cursor_pointer()
+                                                            .text_color(theme.foreground)
+                                                            .hover(|s| s.bg(hover_tab_bg(is_dark)))
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.add_server(window, cx);
+                                                                },
+                                                            ))
+                                                    })
+                                                    .when(self.saving, |el| {
+                                                        el.text_color(
+                                                            theme.muted_foreground.opacity(0.4),
+                                                        )
+                                                    })
                                                     .child(Icon::new(IconName::Plus).size(px(14.))),
                                             )
                                             .child(
@@ -549,7 +565,7 @@ impl Render for ServersView {
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .when(has_selected, |el| {
+                                                    .when(has_selected && !self.saving, |el| {
                                                         el.cursor_pointer()
                                                             .text_color(theme.foreground)
                                                             .hover(|s| s.bg(hover_tab_bg(is_dark)))
@@ -561,7 +577,7 @@ impl Render for ServersView {
                                                                 },
                                                             ))
                                                     })
-                                                    .when(!has_selected, |el| {
+                                                    .when(!has_selected || self.saving, |el| {
                                                         el.text_color(
                                                             theme.muted_foreground.opacity(0.4),
                                                         )

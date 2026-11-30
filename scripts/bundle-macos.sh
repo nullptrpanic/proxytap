@@ -62,33 +62,59 @@ EXT_PROFILE="$APIKEY_DIR/profiles/ProxyTap_Extension_Developer_ID.provisionprofi
 EXT_ENTITLEMENTS="$ROOT_DIR/macos/ProxyTapExtension.entitlements"
 EXT_SRC_DIR="$ROOT_DIR/macos/ProxyTapExtension"
 
+find_identity_line() {
+  local identities="$1"
+  local query="$2"
+  printf '%s\n' "$identities" | awk -v q="$query" '
+    /^[[:space:]]*[0-9]+\)[[:space:]]+[0-9A-Fa-f]{40}[[:space:]]+"/ {
+      hash = $2
+      name = $0
+      sub(/^[^"]*"/, "", name)
+      sub(/"[^"]*$/, "", name)
+      if (hash == q || name == q) {
+        print $0
+        exit
+      }
+    }
+  '
+}
+
 resolve_identity() {
+  local identities hash matched_line matched_name
+  identities="$(security find-identity -v -p codesigning)"
   if [[ -n "${SIGN_IDENTITY:-}" ]]; then
-    echo "$SIGN_IDENTITY"
+    matched_line="$(find_identity_line "$identities" "$SIGN_IDENTITY")"
+    if [[ -z "$matched_line" ]]; then
+      echo "Error: SIGN_IDENTITY '$SIGN_IDENTITY' did not exactly match any valid codesigning identity hash or quoted name." >&2
+      exit 1
+    fi
+    matched_name="$(printf '%s\n' "$matched_line" | awk '{ name=$0; sub(/^[^"]*"/, "", name); sub(/"[^"]*$/, "", name); print name }')"
+    if [[ "$matched_name" != *"($TEAM_ID)" ]]; then
+      echo "Error: SIGN_IDENTITY does not belong to required Team '$TEAM_ID' (required by daemon XPC policy): $matched_line" >&2
+      exit 1
+    fi
+    hash="$(printf '%s\n' "$matched_line" | awk '{ print $2 }')"
+    echo "$hash"
     return 0
   fi
-  local identities hash
-  identities="$(security find-identity -v -p codesigning)"
   # Prefer Developer ID Application (required for distribution & notarization),
-  # then fall back to Apple Development for local development machines.
-  hash="$(printf '%s\n' "$identities" | awk -v team="$TEAM_ID" '/Developer ID Application/ && index($0, team) {print $2; exit}')"
+  # then fall back to Apple Development for local development machines — strictly scoped to TEAM_ID.
+  hash="$(printf '%s\n' "$identities" | awk -v team="($TEAM_ID)" '/^[[:space:]]*[0-9]+\)[[:space:]]+[0-9A-Fa-f]{40}[[:space:]]+"Developer ID Application:/ && index($0, team) {print $2; exit}')"
   if [[ -z "$hash" ]]; then
-    hash="$(printf '%s\n' "$identities" | awk '/Developer ID Application/{print $2; exit}')"
+    hash="$(printf '%s\n' "$identities" | awk -v team="($TEAM_ID)" '/^[[:space:]]*[0-9]+\)[[:space:]]+[0-9A-Fa-f]{40}[[:space:]]+"Apple Development:/ && index($0, team) {print $2; exit}')"
   fi
   if [[ -z "$hash" ]]; then
-    hash="$(printf '%s\n' "$identities" | awk '/Apple Development/{print $2; exit}')"
-  fi
-  if [[ -z "$hash" ]]; then
-    echo "Error: no valid Developer ID Application or Apple Development signing identity found." >&2
+    echo "Error: no valid Developer ID Application or Apple Development signing identity found for Team '$TEAM_ID'." >&2
     exit 1
   fi
   echo "$hash"
 }
 
+ALL_IDENTITIES="$(security find-identity -v -p codesigning)"
 IDENTITY="$(resolve_identity)"
-IDENTITY_LINE="$(security find-identity -v -p codesigning | grep -F "$IDENTITY" | head -n 1 || true)"
+IDENTITY_LINE="$(find_identity_line "$ALL_IDENTITIES" "$IDENTITY")"
 IS_DEVELOPER_ID=0
-if printf '%s\n' "$IDENTITY_LINE" | grep -q "Developer ID Application"; then
+if printf '%s\n' "$IDENTITY_LINE" | grep -q '"Developer ID Application:'; then
   IS_DEVELOPER_ID=1
 fi
 
@@ -194,18 +220,20 @@ chmod 755 \
 TIMESTAMP_FLAG="--timestamp=none"
 APP_SIGN_EXTRA=()
 EXT_SIGN_EXTRA=()
-if [[ "$IS_DEVELOPER_ID" -eq 1 ]]; then
+if [[ "$IS_DEVELOPER_ID" -eq 1 || "$NOTARIZE" -eq 1 ]]; then
+  for required_file in "$APP_PROFILE" "$APP_ENTITLEMENTS" "$EXT_PROFILE" "$EXT_ENTITLEMENTS"; do
+    if [[ ! -f "$required_file" ]]; then
+      echo "Error: required Developer ID signing file is missing: $required_file" >&2
+      exit 1
+    fi
+  done
   TIMESTAMP_FLAG="--timestamp"
-  if [[ -f "$APP_PROFILE" && -f "$APP_ENTITLEMENTS" ]]; then
-    cp "$APP_PROFILE" "$BUNDLE_DIR/Contents/embedded.provisionprofile"
-    APP_SIGN_EXTRA+=(--entitlements "$APP_ENTITLEMENTS")
-    echo "Embedded Developer ID provisioning profile for ProxyTap.app."
-  fi
-  if [[ -f "$EXT_PROFILE" && -f "$EXT_ENTITLEMENTS" ]]; then
-    cp "$EXT_PROFILE" "$EXT_BUNDLE_DIR/Contents/embedded.provisionprofile"
-    EXT_SIGN_EXTRA+=(--entitlements "$EXT_ENTITLEMENTS")
-    echo "Embedded Developer ID provisioning profile for $EXT_BUNDLE_ID.systemextension."
-  fi
+  cp "$APP_PROFILE" "$BUNDLE_DIR/Contents/embedded.provisionprofile"
+  APP_SIGN_EXTRA+=(--entitlements "$APP_ENTITLEMENTS")
+  echo "Embedded Developer ID provisioning profile for ProxyTap.app."
+  cp "$EXT_PROFILE" "$EXT_BUNDLE_DIR/Contents/embedded.provisionprofile"
+  EXT_SIGN_EXTRA+=(--entitlements "$EXT_ENTITLEMENTS")
+  echo "Embedded Developer ID provisioning profile for $EXT_BUNDLE_ID.systemextension."
 fi
 
 # Sign inside-out: System Extension first, then LaunchDaemon, then outer app bundle.

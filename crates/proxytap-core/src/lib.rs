@@ -1,5 +1,6 @@
 mod dns_resolve;
 pub mod engine;
+mod http_rewrite_relay;
 pub mod mitm_proxy;
 pub mod pac;
 pub mod process;

@@ -284,17 +284,17 @@ impl WindowShell {
             (WindowContent::Preferences(view), WindowTarget::Preferences(tab)) => {
                 view.update(cx, |v, cx| {
                     v.select_tab(tab, window, cx);
-                    v.reload_from_controller(window, cx);
+                    v.refresh_status_preserving_drafts(window, cx);
                 });
             }
             (WindowContent::Preferences(view), WindowTarget::PreferencesMitmCa) => {
                 view.update(cx, |v, cx| {
-                    v.reload_from_controller(window, cx);
+                    v.refresh_status_preserving_drafts(window, cx);
                     v.focus_mitm_ca(window, cx);
                 });
             }
             (WindowContent::Preferences(view), _) => {
-                view.update(cx, |v, cx| v.reload_from_controller(window, cx));
+                view.update(cx, |v, cx| v.refresh_status_preserving_drafts(window, cx));
             }
             (WindowContent::Pac(view), WindowTarget::Pac(tab)) => {
                 view.update(cx, |v, cx| {

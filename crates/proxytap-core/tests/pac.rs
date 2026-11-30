@@ -324,6 +324,7 @@ fn generate_pac_with_mitm_routes_mitm_hosts_through_local_proxy_in_jxa() {
                 apps: vec!["*".to_string()],
                 hosts: vec!["skip.baidu.com".to_string()],
                 action: MitmRuleAction::Bypass,
+                header_rewrites: Vec::new(),
             },
             MitmRule {
                 id: "dec".to_string(),
@@ -336,6 +337,7 @@ fn generate_pac_with_mitm_routes_mitm_hosts_through_local_proxy_in_jxa() {
                     "127.0.0.1".to_string(),
                 ],
                 action: MitmRuleAction::Decrypt,
+                header_rewrites: Vec::new(),
             },
         ],
         ..MitmConfig::default()
@@ -378,4 +380,162 @@ fn generate_pac_with_mitm_routes_mitm_hosts_through_local_proxy_in_jxa() {
             "PROXY 127.0.0.1:1087; DIRECT",
         ]
     );
+}
+
+#[test]
+fn generate_pac_routes_plain_http_rewrites_when_mitm_is_off_in_jxa() {
+    use proxytap_mitm::{HeaderRewriteAction, HeaderRewriteOp, HeaderRewriteTarget};
+
+    let compiled = compile_rules("||google.com\n", "");
+    let mitm = MitmConfig {
+        enabled: false, // MITM OFF!
+        rules: vec![
+            MitmRule {
+                id: "skip".to_string(),
+                name: "Skip Apple".to_string(),
+                enabled: true,
+                apps: Vec::new(),
+                hosts: vec!["*.apple.com".to_string()],
+                action: MitmRuleAction::Bypass,
+                header_rewrites: Vec::new(),
+            },
+            MitmRule {
+                id: "all".to_string(),
+                name: "All HTTP rewrite".to_string(),
+                enabled: true,
+                apps: Vec::new(),
+                hosts: vec!["*".to_string()],
+                action: MitmRuleAction::Decrypt,
+                header_rewrites: vec![HeaderRewriteAction {
+                    id: "rw1".to_string(),
+                    enabled: true,
+                    target: HeaderRewriteTarget::Request,
+                    op: HeaderRewriteOp::Set,
+                    name: "X-Debug".to_string(),
+                    value: "1".to_string(),
+                }],
+            },
+        ],
+        ..MitmConfig::default()
+    };
+    let pac = generate_pac_with_mitm(&compiled, Some(&mitm), "127.0.0.1", 1087);
+    let script = format!(
+        "{pac}\n\
+         JSON.stringify([\n\
+           FindProxyForURL('http://www.baidu.com/test', 'www.baidu.com'),\n\
+           FindProxyForURL('ws://127.0.0.1:8080/ws', '127.0.0.1'),\n\
+           FindProxyForURL('https://www.baidu.com/test', 'www.baidu.com'),\n\
+           FindProxyForURL('http://captive.apple.com/hotspot', 'captive.apple.com'),\n\
+           FindProxyForURL('http://127.0.0.1:1089/proxy.pac', '127.0.0.1'),\n\
+           FindProxyForURL('https://www.google.com/', 'www.google.com')\n\
+         ]);\n"
+    );
+    let output = Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", &script])
+        .output()
+        .expect("osascript runs on macOS");
+    assert!(
+        output.status.success(),
+        "osascript failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let res: Vec<String> =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).unwrap();
+    assert_eq!(
+        res,
+        vec![
+            "PROXY 127.0.0.1:1087; DIRECT", // plain HTTP -> intercepted even when MITM is OFF
+            "PROXY 127.0.0.1:1087; DIRECT", // plain WS -> intercepted
+            "DIRECT",                       // HTTPS domestic -> untouched when MITM is OFF
+            "DIRECT",                       // Apple skip stops catch-all `*`
+            "DIRECT",                       // Self PAC URL stays direct
+            "PROXY 127.0.0.1:1087; DIRECT", // HTTPS proxy domain still uses proxy
+        ]
+    );
+}
+
+#[test]
+fn generate_pac_with_mitm_supports_ipv6_exact_cidr_and_range_in_jxa() {
+    let compiled = compile_rules("", "");
+    let mitm = MitmConfig {
+        enabled: true,
+        rules: vec![
+            MitmRule {
+                id: "v6-bypass".to_string(),
+                name: "Skip specific v6".to_string(),
+                enabled: true,
+                apps: Vec::new(),
+                hosts: vec!["2001:db8::99".to_string()],
+                action: MitmRuleAction::Bypass,
+                header_rewrites: Vec::new(),
+            },
+            MitmRule {
+                id: "v6-cidr".to_string(),
+                name: "Decrypt v6 CIDR".to_string(),
+                enabled: true,
+                apps: Vec::new(),
+                hosts: vec!["2001:db8::/32".to_string(), "fd00::10-fd00::20".to_string()],
+                action: MitmRuleAction::Decrypt,
+                header_rewrites: Vec::new(),
+            },
+        ],
+        ..MitmConfig::default()
+    };
+    let pac = generate_pac_with_mitm(&compiled, Some(&mitm), "127.0.0.1", 1087);
+    let script = format!(
+        "{pac}\n\
+         JSON.stringify([\n\
+           FindProxyForURL('https://[2001:db8::1]/a', '[2001:db8::1]'),\n\
+           FindProxyForURL('https://[2001:0db8:0000:0000::99]/b', '2001:0db8:0000:0000::99'),\n\
+           FindProxyForURL('https://[fd00::15]/c', '[fd00::15%en0]'),\n\
+           FindProxyForURL('https://[fd00::25]/d', 'fd00::25')\n\
+         ]);\n"
+    );
+    let output = Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", &script])
+        .output()
+        .expect("osascript runs on macOS");
+    assert!(
+        output.status.success(),
+        "osascript failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let res: Vec<String> =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).unwrap();
+    assert_eq!(
+        res,
+        vec![
+            "PROXY 127.0.0.1:1087; DIRECT", // matches 2001:db8::/32
+            "DIRECT",                       // matches exact bypass 2001:db8::99 (expanded form!)
+            "PROXY 127.0.0.1:1087; DIRECT", // matches fd00::10-fd00::20 with brackets+zone stripped
+            "DIRECT",                       // outside range
+        ]
+    );
+}
+
+#[tokio::test]
+async fn fetch_gfwlist_rejects_oversized_response() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let oversized_len = 4 * 1024 * 1024 + 1024;
+    let task = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            let io = TokioIo::new(stream);
+            let _ = http1::Builder::new()
+                .serve_connection(
+                    io,
+                    service_fn(move |_req: Request<hyper::body::Incoming>| async move {
+                        let body = vec![b'A'; oversized_len];
+                        Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::from(body))))
+                    }),
+                )
+                .await;
+        }
+    });
+
+    let err = fetch_gfwlist(&format!("http://{addr}/huge"), None)
+        .await
+        .expect_err("oversized gfwlist must be rejected");
+    assert!(err.to_string().contains("体积"), "unexpected err: {err}");
+    task.abort();
 }

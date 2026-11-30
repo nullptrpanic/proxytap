@@ -17,8 +17,9 @@ use gpui_kit::component::table::{DataTable, TableDelegate, TableEvent, TableStat
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use proxytap_traffic::{
-    Direction, HttpExchangeSnapshot, HttpExchangeSummary, HttpKind, TcpConnectionSnapshot,
-    TcpGroupSnapshot, TcpProtocol, TrafficHub, TrafficSnapshot, TrafficSource, now_unix_ms,
+    Direction, HeaderRewriteRecord, HttpExchangeSnapshot, HttpExchangeSummary, HttpKind,
+    TcpConnectionSnapshot, TcpGroupSnapshot, TcpProtocol, TrafficHub, TrafficRewriteOp,
+    TrafficSnapshot, TrafficSource, now_unix_ms,
 };
 use proxytap_tray::AppLanguage;
 
@@ -28,8 +29,8 @@ use super::i18n::tr;
 use super::logs_view::{compute_json_fold_ranges, has_nested_fold_candidate, pretty_format_json};
 use super::selectable_text::{KvSelectionTracker, SelectableText};
 use super::theme::{
-    json_syntax_colors, section_card_bg, segmented_active_bg, segmented_track_bg, soft_border,
-    soft_pill_bg, success_color, warning_color,
+    danger_color, json_syntax_colors, section_card_bg, segmented_active_bg, segmented_track_bg,
+    soft_border, soft_pill_bg, success_color, warning_color,
 };
 use super::traffic_tables::{
     HttpDomainRow, HttpDomainTableDelegate, TcpTableDelegate, TcpTableRow, TimeSort, fmt_duration,
@@ -223,6 +224,7 @@ struct KvCardSpec {
     header_key_accent: bool,
     copy_row_with_key: bool,
     rows: Vec<(String, String)>,
+    rewrite_changes: Vec<HeaderRewriteRecord>,
     empty_placeholder: Option<String>,
 }
 
@@ -238,6 +240,7 @@ enum TcpFilter {
     Active,
     Tls,
     WithHttp,
+    Errors,
     OtherPorts,
 }
 
@@ -247,6 +250,7 @@ impl TcpFilter {
         Self::Active,
         Self::Tls,
         Self::WithHttp,
+        Self::Errors,
         Self::OtherPorts,
     ];
 
@@ -256,6 +260,7 @@ impl TcpFilter {
             Self::Active => tr(lang, "仅活跃", "Active"),
             Self::Tls => "TLS",
             Self::WithHttp => tr(lang, "含 HTTP", "With HTTP"),
+            Self::Errors => tr(lang, "报错", "Errors"),
             Self::OtherPorts => tr(lang, "其他端口", "Other Ports"),
         }
     }
@@ -267,6 +272,7 @@ enum HttpFilter {
     Json,
     Sse,
     WebSocket,
+    NetworkErrors,
     Errors,
 }
 
@@ -276,6 +282,7 @@ impl HttpFilter {
         Self::Json,
         Self::Sse,
         Self::WebSocket,
+        Self::NetworkErrors,
         Self::Errors,
     ];
 
@@ -285,7 +292,8 @@ impl HttpFilter {
             Self::Json => "JSON",
             Self::Sse => "SSE",
             Self::WebSocket => "WebSocket",
-            Self::Errors => "4xx/5xx",
+            Self::NetworkErrors => tr(lang, "网络报错", "Net Errors"),
+            Self::Errors => tr(lang, "报错 / 4xx+", "Errors / 4xx+"),
         }
     }
 }
@@ -1158,13 +1166,17 @@ impl TrafficView {
                 let matching: Vec<_> = g
                     .connections
                     .iter()
-                    .filter(|c| c.conn_id == cid)
+                    .filter(|c| {
+                        c.conn_id == cid
+                            && (self.tcp_filter != TcpFilter::Errors || c.error.is_some())
+                    })
                     .cloned()
                     .collect();
                 if matching.is_empty() {
                     continue;
                 }
                 let active_count = matching.iter().filter(|c| c.active).count();
+                let error_count = matching.iter().filter(|c| c.error.is_some()).count();
                 let total_sent_bytes = matching.iter().map(|c| c.sent_bytes).sum();
                 let total_recv_bytes = matching.iter().map(|c| c.recv_bytes).sum();
                 let mut domains = Vec::new();
@@ -1185,6 +1197,7 @@ impl TrafficView {
                     dest_port: g.dest_port,
                     ip_known: g.ip_known,
                     active_count,
+                    error_count,
                     total_count: matching.len(),
                     total_sent_bytes,
                     total_recv_bytes,
@@ -1200,6 +1213,7 @@ impl TrafficView {
                         .connections
                         .iter()
                         .any(|c| c.protocol == TcpProtocol::Http || c.http_count > 0),
+                    TcpFilter::Errors => g.error_count > 0,
                     TcpFilter::OtherPorts => g
                         .connections
                         .iter()
@@ -1208,7 +1222,29 @@ impl TrafficView {
                 if !matches_chip {
                     continue;
                 }
-                g.clone()
+                if self.tcp_filter == TcpFilter::Errors {
+                    let failing: Vec<_> = g
+                        .connections
+                        .iter()
+                        .filter(|c| c.error.is_some())
+                        .cloned()
+                        .collect();
+                    TcpGroupSnapshot {
+                        group_key: g.group_key.clone(),
+                        group_addr: g.group_addr.clone(),
+                        dest_port: g.dest_port,
+                        ip_known: g.ip_known,
+                        active_count: failing.iter().filter(|c| c.active).count(),
+                        error_count: failing.len(),
+                        total_count: failing.len(),
+                        total_sent_bytes: failing.iter().map(|c| c.sent_bytes).sum(),
+                        total_recv_bytes: failing.iter().map(|c| c.recv_bytes).sum(),
+                        domains: g.domains.clone(),
+                        connections: failing,
+                    }
+                } else {
+                    g.clone()
+                }
             };
 
             if !q.is_empty() {
@@ -1221,6 +1257,9 @@ impl TrafficView {
                         c.dest_host.to_ascii_lowercase().contains(&q)
                             || c.protocol.label().to_ascii_lowercase().contains(&q)
                             || c.route.as_str().to_ascii_lowercase().contains(&q)
+                            || c.error
+                                .as_deref()
+                                .is_some_and(|e| e.to_ascii_lowercase().contains(&q))
                             || c.process
                                 .as_ref()
                                 .is_some_and(|p| p.name.to_ascii_lowercase().contains(&q))
@@ -1285,7 +1324,8 @@ impl TrafficView {
                         .is_some_and(|ct| ct.to_ascii_lowercase().contains("json")),
                     HttpFilter::Sse => ex.kind == HttpKind::Sse,
                     HttpFilter::WebSocket => ex.kind == HttpKind::WebSocket,
-                    HttpFilter::Errors => ex.status.is_some_and(|s| s >= 400),
+                    HttpFilter::NetworkErrors => ex.has_network_error(),
+                    HttpFilter::Errors => ex.has_error(),
                 }
             })
             .filter(|ex| {
@@ -1296,6 +1336,10 @@ impl TrafficView {
                     || ex.method.to_ascii_lowercase().contains(&q)
                     || ex.protocol.to_ascii_lowercase().contains(&q)
                     || ex.status.is_some_and(|s| s.to_string().contains(&q))
+                    || ex
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| e.to_ascii_lowercase().contains(&q))
                     || ex
                         .process
                         .as_ref()
@@ -1630,6 +1674,7 @@ impl TrafficView {
                 header_key_accent,
                 copy_row_with_key,
                 rows,
+                rewrite_changes,
                 empty_placeholder,
             } = card;
 
@@ -1638,9 +1683,15 @@ impl TrafficView {
             } else {
                 theme.muted_foreground
             };
+            let green = success_color(is_dark);
+            let amber = warning_color(is_dark);
+            let red = danger_color(is_dark);
 
-            let row_elements: Vec<AnyElement> =
-                if rows.is_empty() {
+            let (row_badges, removed_rows) =
+                match_header_rewrite_annotations(&rows, &rewrite_changes);
+
+            let mut row_elements: Vec<AnyElement> =
+                if rows.is_empty() && removed_rows.is_empty() {
                     vec![
                         div()
                             .px_3()
@@ -1675,12 +1726,71 @@ impl TrafficView {
                                 AppLanguage::En => format!("Copied {k}"),
                             };
 
+                            let annotation = row_badges.get(i).and_then(|b| b.as_ref());
+                            let row_bg = match annotation.map(|(op, _)| *op) {
+                                Some(TrafficRewriteOp::Set) => Some(theme.primary.opacity(0.06)),
+                                Some(TrafficRewriteOp::Replace) => Some(amber.opacity(0.06)),
+                                Some(TrafficRewriteOp::Append) => Some(green.opacity(0.06)),
+                                _ => None,
+                            };
+                            let op_pill = annotation.map(|(op, _)| {
+                                let (lbl, color) = match op {
+                                    TrafficRewriteOp::Set => ("SET", theme.primary),
+                                    TrafficRewriteOp::Replace => ("EDIT", amber),
+                                    TrafficRewriteOp::Append => ("APPEND", green),
+                                    TrafficRewriteOp::Remove => ("DEL", red),
+                                };
+                                div()
+                                    .flex_shrink_0()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(4.))
+                                    .bg(color.opacity(0.15))
+                                    .font_family("Menlo")
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(color)
+                                    .child(lbl)
+                            });
+                            let old_val_note = match annotation {
+                                Some((
+                                    TrafficRewriteOp::Set | TrafficRewriteOp::Replace,
+                                    Some(old),
+                                )) => Some(
+                                    div()
+                                        .mt_0p5()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.muted_foreground)
+                                        .child(tr(lang, "原值：", "Was:"))
+                                        .child(
+                                            div()
+                                                .font_family("Menlo")
+                                                .line_through()
+                                                .child(old.clone()),
+                                        )
+                                        .into_any_element(),
+                                ),
+                                Some((TrafficRewriteOp::Set, None)) => Some(
+                                    div()
+                                        .mt_0p5()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.muted_foreground)
+                                        .child(tr(lang, "新增 Header", "Added header"))
+                                        .into_any_element(),
+                                ),
+                                _ => None,
+                            };
+
                             div()
                                 .group(group_name.clone())
                                 .px_3()
                                 .py_1p5()
                                 .border_b_1()
                                 .border_color(soft_border(is_dark))
+                                .when_some(row_bg, |el, bg| el.bg(bg))
                                 .hover(|s| s.bg(theme.table_hover))
                                 .flex()
                                 .items_start()
@@ -1707,42 +1817,125 @@ impl TrafficView {
                                     div()
                                         .flex_1()
                                         .min_w(px(0.))
-                                        .font_family("Menlo")
-                                        .text_xs()
-                                        .text_color(theme.foreground)
+                                        .flex()
+                                        .flex_col()
                                         .child(
-                                            SelectableText::new(
-                                                val_handle,
-                                                v,
-                                                doc_val,
-                                                sel_color,
-                                                self.kv_select_all,
-                                            )
-                                            .with_tracker(self.kv_tracker.clone(), row_ix, true),
-                                        ),
+                                            div()
+                                                .font_family("Menlo")
+                                                .text_xs()
+                                                .text_color(theme.foreground)
+                                                .child(
+                                                    SelectableText::new(
+                                                        val_handle,
+                                                        v,
+                                                        doc_val,
+                                                        sel_color,
+                                                        self.kv_select_all,
+                                                    )
+                                                    .with_tracker(
+                                                        self.kv_tracker.clone(),
+                                                        row_ix,
+                                                        true,
+                                                    ),
+                                                ),
+                                        )
+                                        .when_some(old_val_note, |el, note| el.child(note)),
                                 )
                                 .child(
                                     div()
-                                        .id((id_prefix, i))
                                         .flex_shrink_0()
-                                        .pl_2()
-                                        .cursor_pointer()
-                                        .opacity(0.0)
-                                        .group_hover(group_name, |s| s.opacity(1.0))
-                                        .text_size(px(11.))
-                                        .text_color(theme.primary)
-                                        .hover(|s| s.underline())
-                                        .on_click(cx.listener(move |_this, _, _window, cx| {
-                                            cx.stop_propagation();
-                                            write_clipboard(&row_copy);
-                                            show_hud_toast(&row_toast, cx);
-                                        }))
-                                        .child(tr(lang, "复制", "Copy")),
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .when_some(op_pill, |el, pill| el.child(pill))
+                                        .child(
+                                            div()
+                                                .id((id_prefix, i))
+                                                .cursor_pointer()
+                                                .opacity(0.0)
+                                                .group_hover(group_name, |s| s.opacity(1.0))
+                                                .text_size(px(11.))
+                                                .text_color(theme.primary)
+                                                .hover(|s| s.underline())
+                                                .on_click(cx.listener(
+                                                    move |_this, _, _window, cx| {
+                                                        cx.stop_propagation();
+                                                        write_clipboard(&row_copy);
+                                                        show_hud_toast(&row_toast, cx);
+                                                    },
+                                                ))
+                                                .child(tr(lang, "复制", "Copy")),
+                                        ),
                                 )
                                 .into_any_element()
                         })
                         .collect()
                 };
+
+            for rem in removed_rows {
+                let old_text = rem.old_value.clone().unwrap_or_default();
+                row_elements.push(
+                    div()
+                        .px_3()
+                        .py_1p5()
+                        .border_b_1()
+                        .border_color(soft_border(is_dark))
+                        .bg(red.opacity(0.05))
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w(px(148.))
+                                .flex_shrink_0()
+                                .font_family("Menlo")
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .line_through()
+                                .child(rem.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .font_family("Menlo")
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .line_through()
+                                        .child(old_text),
+                                )
+                                .child(
+                                    div()
+                                        .mt_0p5()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.muted_foreground)
+                                        .child(tr(
+                                            lang,
+                                            "已被规则删除（复制 Headers / cURL 时自动排除）",
+                                            "Removed by rule (excluded from Copy Headers / cURL)",
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(4.))
+                                .bg(red.opacity(0.15))
+                                .font_family("Menlo")
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(red)
+                                .child("DEL"),
+                        )
+                        .into_any_element(),
+                );
+            }
 
             card_elements.push(
                 div()
@@ -2182,6 +2375,7 @@ impl TrafficView {
                                     .child(render_conn_state_badge(
                                         ("tcp-card-dot", i),
                                         c.active,
+                                        c.error.as_deref(),
                                         lang,
                                         is_dark,
                                         theme.muted_foreground,
@@ -2248,6 +2442,7 @@ impl TrafficView {
                     header_key_accent: false,
                     copy_row_with_key: false,
                     rows: overview_rows,
+                    rewrite_changes: Vec::new(),
                     empty_placeholder: None,
                 }];
 
@@ -2268,6 +2463,7 @@ impl TrafficView {
                         header_key_accent: false,
                         copy_row_with_key: false,
                         rows: tls_rows,
+                        rewrite_changes: Vec::new(),
                         empty_placeholder: None,
                     });
                 }
@@ -2320,7 +2516,61 @@ impl TrafficView {
                         .into_any_element()
                     });
 
-                self.render_kv_panel("tcp-overview-kv", cards, footer, theme, window, cx)
+                let tcp_err_banner: Option<(String, String)> = if let Some(sc) = sel_conn.as_ref() {
+                    sc.error.as_ref().map(|err| {
+                        (
+                            tr(lang, "连接异常", "Connection Error").to_string(),
+                            err.clone(),
+                        )
+                    })
+                } else if grp.error_count > 0 {
+                    grp.connections
+                        .iter()
+                        .find_map(|c| c.error.as_ref().map(|e| (c.conn_id, e)))
+                        .map(|(cid, err)| {
+                            let title = match lang {
+                                AppLanguage::Zh => format!(
+                                    "组内有 {} 条异常连接（最近 #{}）",
+                                    grp.error_count, cid
+                                ),
+                                AppLanguage::En => format!(
+                                    "{} failed connection(s) in group (latest #{})",
+                                    grp.error_count, cid
+                                ),
+                            };
+                            (title, err.clone())
+                        })
+                } else {
+                    None
+                };
+
+                let kv_panel =
+                    self.render_kv_panel("tcp-overview-kv", cards, footer, theme, window, cx);
+                if let Some((title, err_msg)) = tcp_err_banner {
+                    div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(render_error_banner(
+                            "tcp-err-banner",
+                            &title,
+                            &err_msg,
+                            lang,
+                            is_dark,
+                            theme,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h(px(0.))
+                                .overflow_hidden()
+                                .child(kv_panel),
+                        )
+                        .into_any_element()
+                } else {
+                    kv_panel
+                }
             }
         };
 
@@ -2689,7 +2939,7 @@ impl TrafficView {
             HttpInspectorTab::Overview => {
                 let rows = http_overview_rows(&ex, lang, now_ms);
                 let overview_copy = format_headers_text(&rows, "");
-                self.render_kv_panel(
+                let kv_panel = self.render_kv_panel(
                     "http-overview-kv",
                     vec![KvCardSpec {
                         id_prefix: "http-ov",
@@ -2701,13 +2951,90 @@ impl TrafficView {
                         header_key_accent: false,
                         copy_row_with_key: false,
                         rows,
+                        rewrite_changes: Vec::new(),
                         empty_placeholder: None,
                     }],
                     None,
                     theme,
                     window,
                     cx,
-                )
+                );
+                let http_err_banner: Option<(&'static str, String, Option<&'static str>)> =
+                    if let Some(err_msg) = ex.error.as_deref() {
+                        let title = if ex.method == "TLS" {
+                            tr(lang, "TLS 握手失败", "TLS Handshake Failed")
+                        } else if ex.method == "CONNECT" {
+                            tr(lang, "代理建连失败", "Proxy Tunnel Failed")
+                        } else {
+                            tr(lang, "请求异常", "Request Error")
+                        };
+                        Some((
+                            title,
+                            err_msg.to_string(),
+                            diagnose_traffic_error(err_msg, lang),
+                        ))
+                    } else if !ex.active && ex.status.is_none() {
+                        Some((
+                            tr(
+                                lang,
+                                "请求中断（未收到响应）",
+                                "Request Aborted (No Response)",
+                            ),
+                            tr(
+                                lang,
+                                "连接在收到上游完整响应头前已关闭。",
+                                "Connection closed before receiving upstream response headers.",
+                            )
+                            .to_string(),
+                            Some(tr(
+                                lang,
+                                "常见原因：客户端主动取消请求、上游服务器提前断连，或网络/代理链路中途断开。",
+                                "Common causes: client cancelled the request, upstream server closed early, or the proxy/network link dropped mid-flight.",
+                            )),
+                        ))
+                    } else if !ex.active && ex.incomplete {
+                        Some((
+                            tr(lang, "响应不完整（连接提前中断）", "Incomplete Response"),
+                            tr(
+                                lang,
+                                "已收到响应头，但响应体传输完成前连接已断开。",
+                                "Response headers arrived, but the connection closed before the body completed.",
+                            )
+                            .to_string(),
+                            Some(tr(
+                                lang,
+                                "常见原因：客户端提前关闭流式连接（SSE/长连接）、网络抖动或上游提前终止传输。",
+                                "Common causes: client closed a streaming connection (SSE/long-poll), network jitter, or upstream terminated early.",
+                            )),
+                        ))
+                    } else {
+                        None
+                    };
+                if let Some((title, err_msg, hint)) = http_err_banner {
+                    div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(render_error_banner_with_hint(
+                            "http-err-banner",
+                            title,
+                            &err_msg,
+                            hint,
+                            is_dark,
+                            theme,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h(px(0.))
+                                .overflow_hidden()
+                                .child(kv_panel),
+                        )
+                        .into_any_element()
+                } else {
+                    kv_panel
+                }
             }
             HttpInspectorTab::Request => self.render_http_request_pane(&ex, theme, window, cx),
             HttpInspectorTab::Response => self.render_http_response_pane(&ex, theme, window, cx),
@@ -2764,6 +3091,30 @@ impl TrafficView {
                                         is_dark,
                                         theme.muted_foreground,
                                     ))
+                                    .when_some(
+                                        ex.rewrite
+                                            .as_ref()
+                                            .filter(|rw| !rw.is_empty())
+                                            .map(|rw| rw.total_changes()),
+                                        |el, count| {
+                                            let pill_text = match lang {
+                                                AppLanguage::Zh => format!("✎ 已改写 ({count})"),
+                                                AppLanguage::En => format!("✎ Rewritten ({count})"),
+                                            };
+                                            el.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_full()
+                                                    .bg(theme.primary.opacity(0.14))
+                                                    .text_size(px(11.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.primary)
+                                                    .child(pill_text),
+                                            )
+                                        },
+                                    )
                                     .child(
                                         div()
                                             .min_w(px(0.))
@@ -3017,6 +3368,11 @@ impl TrafficView {
                     header_key_accent: true,
                     copy_row_with_key: true,
                     rows: ex.request_headers.clone(),
+                    rewrite_changes: ex
+                        .rewrite
+                        .as_ref()
+                        .map(|r| r.request_changes.clone())
+                        .unwrap_or_default(),
                     empty_placeholder: Some(
                         tr(lang, "(无 Request Headers)", "(No Request Headers)").to_string(),
                     ),
@@ -3041,6 +3397,7 @@ impl TrafficView {
                     header_key_accent: true,
                     copy_row_with_key: false,
                     rows: query_pairs,
+                    rewrite_changes: Vec::new(),
                     empty_placeholder: Some(
                         tr(lang, "(无 Query 参数)", "(No Query Parameters)").to_string(),
                     ),
@@ -3147,6 +3504,11 @@ impl TrafficView {
                     header_key_accent: true,
                     copy_row_with_key: true,
                     rows: ex.response_headers.clone(),
+                    rewrite_changes: ex
+                        .rewrite
+                        .as_ref()
+                        .map(|r| r.response_changes.clone())
+                        .unwrap_or_default(),
                     empty_placeholder: Some(
                         tr(lang, "(无 Response Headers)", "(No Response Headers)").to_string(),
                     ),
@@ -3192,6 +3554,11 @@ impl TrafficView {
                             header_key_accent: true,
                             copy_row_with_key: true,
                             rows: ex.response_headers.clone(),
+                            rewrite_changes: ex
+                                .rewrite
+                                .as_ref()
+                                .map(|r| r.response_changes.clone())
+                                .unwrap_or_default(),
                             empty_placeholder: Some(
                                 tr(lang, "(无 Response Headers)", "(No Response Headers)")
                                     .to_string(),
@@ -4550,6 +4917,17 @@ impl Render for TrafficView {
                     .justify_between()
                     .gap_2()
                     .child(if self.area == TrafficArea::Tcp {
+                        let tcp_err_count: usize = if let Some(cid) = self.tcp_conn_filter {
+                            self.snapshot
+                                .tcp_groups
+                                .iter()
+                                .flat_map(|g| g.connections.iter())
+                                .filter(|c| c.conn_id == cid && c.error.is_some())
+                                .count()
+                        } else {
+                            self.snapshot.tcp_groups.iter().map(|g| g.error_count).sum()
+                        };
+                        let red = danger_color(is_dark);
                         div()
                             .flex()
                             .items_center()
@@ -4557,6 +4935,15 @@ impl Render for TrafficView {
                             .children(TcpFilter::ALL.iter().enumerate().map(|(i, flt)| {
                                 let on = self.tcp_filter == *flt;
                                 let target = *flt;
+                                let err_badge =
+                                    (*flt == TcpFilter::Errors && tcp_err_count > 0)
+                                        .then_some(tcp_err_count);
+                                let is_err_chip = *flt == TcpFilter::Errors;
+                                let accent = if is_err_chip && (on || err_badge.is_some()) {
+                                    red
+                                } else {
+                                    theme.primary
+                                };
                                 div()
                                     .id(("tcp-flt", i))
                                     .cursor_pointer()
@@ -4565,37 +4952,85 @@ impl Render for TrafficView {
                                     .rounded_full()
                                     .border_1()
                                     .border_color(if on {
-                                        theme.primary.opacity(0.32)
+                                        accent.opacity(0.36)
+                                    } else if err_badge.is_some() {
+                                        red.opacity(0.24)
                                     } else {
                                         gpui_kit::transparent_black()
                                     })
                                     .bg(if on {
-                                        theme.primary.opacity(0.12)
+                                        accent.opacity(0.14)
+                                    } else if err_badge.is_some() {
+                                        red.opacity(0.06)
                                     } else {
                                         gpui_kit::transparent_black()
                                     })
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
                                     .text_xs()
-                                    .font_weight(if on {
+                                    .font_weight(if on || err_badge.is_some() {
                                         FontWeight::MEDIUM
                                     } else {
                                         FontWeight::NORMAL
                                     })
-                                    .text_color(if on {
-                                        theme.primary
+                                    .text_color(if on || err_badge.is_some() {
+                                        accent
                                     } else {
                                         theme.muted_foreground
                                     })
                                     .hover(|s| s.bg(theme.table_hover))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.tcp_filter = target;
+                                        if target == TcpFilter::Errors {
+                                            for g in this
+                                                .snapshot
+                                                .tcp_groups
+                                                .iter()
+                                                .filter(|g| g.error_count > 0)
+                                                .take(50)
+                                            {
+                                                this.expanded_tcp_groups
+                                                    .insert(g.group_key.clone());
+                                            }
+                                        }
                                         this.rebuild_tables(window, cx);
                                         this.sync_editor_content(window, cx);
                                         cx.notify();
                                     }))
                                     .child(flt.label(lang))
+                                    .when_some(err_badge, |el, count| {
+                                        el.child(
+                                            div()
+                                                .px_1()
+                                                .rounded(px(4.))
+                                                .bg(red.opacity(0.18))
+                                                .font_family("Menlo")
+                                                .text_size(px(10.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(red)
+                                                .child(count.to_string()),
+                                        )
+                                    })
                             }))
                             .into_any_element()
                     } else {
+                        let (http_net_err_count, http_all_err_count) =
+                            self.snapshot.http_exchanges.iter().fold(
+                                (0usize, 0usize),
+                                |(net, all), ex| {
+                                    if let Some(ref flt) = self.http_conn_filter
+                                        && !flt.matches(ex.conn_id)
+                                    {
+                                        return (net, all);
+                                    }
+                                    (
+                                        net + usize::from(ex.has_network_error()),
+                                        all + usize::from(ex.has_error()),
+                                    )
+                                },
+                            );
+                        let red = danger_color(is_dark);
                         div()
                             .flex()
                             .items_center()
@@ -4603,6 +5038,24 @@ impl Render for TrafficView {
                             .children(HttpFilter::ALL.iter().enumerate().map(|(i, flt)| {
                                 let on = self.http_filter == *flt;
                                 let target = *flt;
+                                let err_badge = match *flt {
+                                    HttpFilter::NetworkErrors if http_net_err_count > 0 => {
+                                        Some(http_net_err_count)
+                                    }
+                                    HttpFilter::Errors if http_all_err_count > 0 => {
+                                        Some(http_all_err_count)
+                                    }
+                                    _ => None,
+                                };
+                                let is_err_chip = matches!(
+                                    *flt,
+                                    HttpFilter::NetworkErrors | HttpFilter::Errors
+                                );
+                                let accent = if is_err_chip && (on || err_badge.is_some()) {
+                                    red
+                                } else {
+                                    theme.primary
+                                };
                                 div()
                                     .id(("http-flt", i))
                                     .cursor_pointer()
@@ -4611,34 +5064,72 @@ impl Render for TrafficView {
                                     .rounded_full()
                                     .border_1()
                                     .border_color(if on {
-                                        theme.primary.opacity(0.32)
+                                        accent.opacity(0.36)
+                                    } else if err_badge.is_some() {
+                                        red.opacity(0.24)
                                     } else {
                                         gpui_kit::transparent_black()
                                     })
                                     .bg(if on {
-                                        theme.primary.opacity(0.12)
+                                        accent.opacity(0.14)
+                                    } else if err_badge.is_some() {
+                                        red.opacity(0.06)
                                     } else {
                                         gpui_kit::transparent_black()
                                     })
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
                                     .text_xs()
-                                    .font_weight(if on {
+                                    .font_weight(if on || err_badge.is_some() {
                                         FontWeight::MEDIUM
                                     } else {
                                         FontWeight::NORMAL
                                     })
-                                    .text_color(if on {
-                                        theme.primary
+                                    .text_color(if on || err_badge.is_some() {
+                                        accent
                                     } else {
                                         theme.muted_foreground
                                     })
                                     .hover(|s| s.bg(theme.table_hover))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.http_filter = target;
+                                        if matches!(
+                                            target,
+                                            HttpFilter::Errors | HttpFilter::NetworkErrors
+                                        ) {
+                                            for ex in &this.snapshot.http_exchanges {
+                                                let matches = match target {
+                                                    HttpFilter::NetworkErrors => {
+                                                        ex.has_network_error()
+                                                    }
+                                                    HttpFilter::Errors => ex.has_error(),
+                                                    _ => false,
+                                                };
+                                                if matches {
+                                                    this.collapsed_http_domains
+                                                        .remove(&ex.origin());
+                                                }
+                                            }
+                                        }
                                         this.rebuild_tables(window, cx);
                                         this.sync_editor_content(window, cx);
                                         cx.notify();
                                     }))
                                     .child(flt.label(lang))
+                                    .when_some(err_badge, |el, count| {
+                                        el.child(
+                                            div()
+                                                .px_1()
+                                                .rounded(px(4.))
+                                                .bg(red.opacity(0.18))
+                                                .font_family("Menlo")
+                                                .text_size(px(10.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(red)
+                                                .child(count.to_string()),
+                                        )
+                                    })
                             }))
                             .into_any_element()
                     })
@@ -5007,19 +5498,37 @@ fn tcp_overview_rows(
             tr(lang, "透明代理 (NETransparentProxy)", "Transparent Proxy").to_string()
         }
     };
-    let mut rows = vec![
-        (
-            tr(lang, "目的 IP", "Dest IP").to_string(),
-            if grp.ip_known {
-                grp.group_addr.clone()
-            } else {
-                format!(
-                    "{} ({})",
-                    grp.group_addr,
-                    tr(lang, "正在解析远端 IP", "Resolving remote IP")
+    let mut rows = vec![(
+        tr(lang, "目的 IP", "Dest IP").to_string(),
+        if let Some(ip) = c.dest_ip.as_deref() {
+            ip.to_string()
+        } else if grp.ip_known {
+            grp.group_addr.clone()
+        } else {
+            tr(
+                lang,
+                "未观测（由远端代理按域名解析）",
+                "Unknown (resolved remotely by proxy)",
+            )
+            .to_string()
+        },
+    )];
+    if c.dest_ip.is_none()
+        && let Some(ref_ip) = c.dns_reference_ip.as_deref()
+    {
+        rows.push((
+            tr(lang, "DNS 参考 IP", "DNS Reference IP").to_string(),
+            format!(
+                "{ref_ip} ({})",
+                tr(
+                    lang,
+                    "远端代理辅助查询，非实测连接地址",
+                    "remote DNS lookup, not observed peer"
                 )
-            },
-        ),
+            ),
+        ));
+    }
+    rows.extend([
         (
             tr(lang, "目的端口", "Dest Port").to_string(),
             grp.dest_port.to_string(),
@@ -5046,7 +5555,7 @@ fn tcp_overview_rows(
             tr(lang, "↓ 接收流量", "↓ Recv").to_string(),
             format!("{} ({} bytes)", format_byte_size(recv_total), recv_total),
         ),
-    ];
+    ]);
     if let Some(sc) = sel_conn {
         rows.push((
             tr(lang, "建立时间 / 耗时", "Started / Time").to_string(),
@@ -5058,18 +5567,44 @@ fn tcp_overview_rows(
         ));
         if let Some(err) = sc.error.as_deref() {
             rows.push((tr(lang, "错误信息", "Error").to_string(), err.to_string()));
+            if let Some(hint) = diagnose_traffic_error(err, lang) {
+                rows.push((tr(lang, "排查建议", "Hint").to_string(), hint.to_string()));
+            }
         }
     } else {
         rows.push((
             tr(lang, "连接数", "Connections").to_string(),
-            format!(
-                "{} {} / {} {}",
-                grp.active_count,
-                tr(lang, "活跃", "active"),
-                grp.total_count,
-                tr(lang, "总计", "total")
-            ),
+            if grp.error_count > 0 {
+                format!(
+                    "{} {} / {} {} / {} {}",
+                    grp.active_count,
+                    tr(lang, "活跃", "active"),
+                    grp.error_count,
+                    tr(lang, "异常", "failed"),
+                    grp.total_count,
+                    tr(lang, "总计", "total")
+                )
+            } else {
+                format!(
+                    "{} {} / {} {}",
+                    grp.active_count,
+                    tr(lang, "活跃", "active"),
+                    grp.total_count,
+                    tr(lang, "总计", "total")
+                )
+            },
         ));
+        if grp.error_count > 0
+            && let Some((cid, err)) = grp
+                .connections
+                .iter()
+                .find_map(|c| c.error.as_deref().map(|e| (c.conn_id, e)))
+        {
+            rows.push((
+                tr(lang, "最近异常", "Latest Error").to_string(),
+                format!("#{cid}: {err}"),
+            ));
+        }
     }
     rows
 }
@@ -5177,7 +5712,13 @@ fn http_overview_rows(
             }
         }
         None if !ex.active => {
-            tr(lang, "连接中断（未收到响应）", "Aborted (no response)").to_string()
+            if ex.method == "TLS" {
+                tr(lang, "TLS 握手失败", "TLS Handshake Failed").to_string()
+            } else if ex.error.is_some() {
+                tr(lang, "请求失败", "Request Failed").to_string()
+            } else {
+                tr(lang, "连接中断（未收到响应）", "Aborted (no response)").to_string()
+            }
         }
         None => tr(lang, "等待响应", "Pending").to_string(),
     };
@@ -5205,12 +5746,45 @@ fn http_overview_rows(
         .ttfb_ms
         .map(fmt_duration)
         .unwrap_or_else(|| "—".to_string());
-    vec![
+    let mut rows = vec![
         ("URL".to_string(), ex.full_url()),
         (
             tr(lang, "方法 / 状态", "Method / Status").to_string(),
             format!("{}  →  {status_str}", ex.method),
         ),
+    ];
+    if let Some(err) = ex.error.as_deref() {
+        rows.push((tr(lang, "错误信息", "Error").to_string(), err.to_string()));
+        if let Some(hint) = diagnose_traffic_error(err, lang) {
+            rows.push((tr(lang, "排查建议", "Hint").to_string(), hint.to_string()));
+        }
+    }
+    if let Some(rw) = ex.rewrite.as_ref().filter(|r| !r.is_empty()) {
+        let rule_label = rw
+            .matched_rule_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| tr(lang, "中间人规则", "MITM Rule"));
+        let summary_text = match lang {
+            AppLanguage::Zh => format!(
+                "{rule_label}（请求 {} · 响应 {}，共 {} 处变更）",
+                rw.request_changes.len(),
+                rw.response_changes.len(),
+                rw.total_changes()
+            ),
+            AppLanguage::En => format!(
+                "{rule_label} (req {} · resp {}, {} total)",
+                rw.request_changes.len(),
+                rw.response_changes.len(),
+                rw.total_changes()
+            ),
+        };
+        rows.push((
+            tr(lang, "Header 改写", "Header Rewrite").to_string(),
+            summary_text,
+        ));
+    }
+    rows.extend(vec![
         (
             tr(lang, "协议", "Protocol").to_string(),
             match ex.stream_id {
@@ -5249,7 +5823,91 @@ fn http_overview_rows(
                 format_byte_size(ex.resp_bytes)
             ),
         ),
-    ]
+    ]);
+    rows
+}
+
+type RowRewriteBadge = Option<(TrafficRewriteOp, Option<String>)>;
+
+fn match_header_rewrite_annotations<'a>(
+    rows: &[(String, String)],
+    changes: &'a [HeaderRewriteRecord],
+) -> (Vec<RowRewriteBadge>, Vec<&'a HeaderRewriteRecord>) {
+    let mut badges: Vec<RowRewriteBadge> = vec![None; rows.len()];
+    if changes.is_empty() {
+        return (badges, Vec::new());
+    }
+
+    // Track last effective Set/Replace per lowercase header name.
+    let mut last_set: std::collections::HashMap<String, (TrafficRewriteOp, &str, Option<String>)> =
+        std::collections::HashMap::new();
+    let mut appends: Vec<&HeaderRewriteRecord> = Vec::new();
+    let mut removes: Vec<&HeaderRewriteRecord> = Vec::new();
+
+    for rec in changes {
+        let key = rec.name.to_ascii_lowercase();
+        match rec.op {
+            TrafficRewriteOp::Set | TrafficRewriteOp::Replace => {
+                // Overwriting a header supersedes any earlier Append on the same header name.
+                appends.retain(|a| !a.name.eq_ignore_ascii_case(&rec.name));
+                let first_old = last_set
+                    .get(&key)
+                    .and_then(|(_, _, old)| old.clone())
+                    .or_else(|| rec.old_value.clone());
+                last_set.insert(key, (rec.op, rec.value.as_deref().unwrap_or(""), first_old));
+            }
+            TrafficRewriteOp::Append => {
+                appends.push(rec);
+            }
+            TrafficRewriteOp::Remove => {
+                appends.retain(|a| !a.name.eq_ignore_ascii_case(&rec.name));
+                last_set.remove(&key);
+                removes.push(rec);
+            }
+        }
+    }
+
+    // Match Append entries from the tail backward so original earlier headers stay untagged.
+    for rec in appends.into_iter().rev() {
+        let target_val = rec.value.as_deref().unwrap_or("");
+        for (i, (k, v)) in rows.iter().enumerate().rev() {
+            if badges[i].is_none() && k.eq_ignore_ascii_case(&rec.name) && v == target_val {
+                badges[i] = Some((TrafficRewriteOp::Append, None));
+                break;
+            }
+        }
+    }
+
+    // Tag rows whose value came from Set/Replace (handling HTTP/2 `:authority` alias for `Host`).
+    for (i, (k, v)) in rows.iter().enumerate() {
+        if badges[i].is_some() {
+            continue;
+        }
+        let lookup_key = if k == ":authority" {
+            "host".to_string()
+        } else {
+            k.to_ascii_lowercase()
+        };
+        if let Some((op, set_val, old_val)) = last_set.get(&lookup_key)
+            && v == set_val
+        {
+            badges[i] = Some((*op, old_val.clone()));
+        }
+    }
+
+    // Collect deleted headers whose name is no longer present in the final header list (deduped).
+    let mut seen_removed: HashSet<String> = HashSet::new();
+    let mut removed_rows: Vec<&HeaderRewriteRecord> = Vec::new();
+    for rec in removes.into_iter().rev() {
+        let key = rec.name.to_ascii_lowercase();
+        let still_present = rows.iter().any(|(k, _)| k.eq_ignore_ascii_case(&rec.name));
+        if !still_present && seen_removed.insert(key) {
+            removed_rows.push(rec);
+        }
+    }
+    removed_rows.reverse();
+
+    (badges, removed_rows)
 }
 
 fn percent_decode_query_component(raw: &str) -> String {
@@ -5383,13 +6041,188 @@ fn assemble_sse_text(ex: &HttpExchangeSnapshot) -> String {
     }
 }
 
+fn diagnose_traffic_error(err: &str, lang: AppLanguage) -> Option<&'static str> {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("downstream tls handshake")
+        || lower.contains("client tls clienthello")
+        || lower.contains("read client tls")
+        || lower.contains("mitm leaf cert")
+    {
+        Some(tr(
+            lang,
+            "客户端拒绝了代理证书或中断了 TLS 握手。常见原因：该进程不读系统钥匙串根证书（如 Electron/Node.js 需读取 NODE_USE_SYSTEM_CA / NODE_EXTRA_CA_CERTS，开启 MITM 后请重启该应用一次）或启用了 SSL Pinning；也可在 MITM 规则中对该域名添加 Bypass 放行。",
+            "Client rejected the MITM certificate or aborted the TLS handshake. Common causes: the process ignores macOS Keychain roots (restart Electron/Node.js apps once after enabling MITM so NODE_USE_SYSTEM_CA / NODE_EXTRA_CA_CERTS takes effect) or enforces SSL pinning; you can also add a MITM Bypass rule for this host.",
+        ))
+    } else if lower.contains("upstream tls handshake") {
+        Some(tr(
+            lang,
+            "ProxyTap 连接上游服务器时 TLS 握手失败（可能是上游证书过期/不受信任、代理链路中断，或目标站点要求客户端证书 mTLS）。",
+            "Upstream TLS handshake failed from ProxyTap to the target server (invalid upstream cert, proxy disconnect, or mTLS required).",
+        ))
+    } else if lower.contains("shadowsocks connect") {
+        Some(tr(
+            lang,
+            "通过 Shadowsocks 代理节点建连失败。请检查服务器地址、端口、密码与加密方式是否正确，或节点当前是否可达。",
+            "Failed to connect through the Shadowsocks server. Verify the server address, port, password, cipher, and node reachability.",
+        ))
+    } else if lower.contains("upstream http proxy")
+        || lower.contains("socks5")
+        || lower.contains("rejected connect")
+    {
+        Some(tr(
+            lang,
+            "连接自定义上游代理失败（上游代理未启动、认证失败，或拒绝了对目标地址的 CONNECT 隧道）。",
+            "Failed to connect through the configured upstream proxy (proxy unreachable, authentication failed, or CONNECT rejected).",
+        ))
+    } else if lower.contains("upstream http/") {
+        Some(tr(
+            lang,
+            "与目标服务器的 HTTP 协议握手或请求传输失败（可能是上游提前断连、协议版本不兼容或代理链路抖动）。",
+            "HTTP protocol handshake or request exchange with the upstream server failed (early close, protocol mismatch, or unstable proxy link).",
+        ))
+    } else if lower.contains("failed to resolve")
+        || lower.contains("nodename nor servname")
+        || lower.contains("no such host")
+        || lower.contains("name or service not known")
+        || lower.contains("no address")
+        || lower.contains("dns")
+    {
+        Some(tr(
+            lang,
+            "域名 DNS 解析失败。请检查域名是否正确、本地 DNS/网络是否可用，或将该域名加入代理规则走远端解析。",
+            "DNS resolution failed. Check the hostname, local DNS/network connectivity, or route the host via Proxy for remote resolution.",
+        ))
+    } else if lower.contains("connection refused") || lower.contains("os error 61") {
+        Some(tr(
+            lang,
+            "目标主机拒绝了连接（目标服务未在对应端口监听，或被本机/远端防火墙拦截）。",
+            "Target refused the TCP connection (service is not listening on that port, or blocked by a firewall).",
+        ))
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        Some(tr(
+            lang,
+            "网络建连或读取响应超时。请检查目标服务是否可达、网络是否丢包，或代理节点延迟是否过高。",
+            "Connection or response timed out. Check target reachability, network packet loss, or proxy server latency.",
+        ))
+    } else if lower.contains("response body") {
+        Some(tr(
+            lang,
+            "接收响应体时流式连接异常中断，已捕获的响应内容可能不完整。",
+            "Response body stream was interrupted before completion; captured payload may be truncated.",
+        ))
+    } else if lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("rst_stream")
+        || lower.contains("closed before")
+        || lower.contains("peer closed")
+    {
+        Some(tr(
+            lang,
+            "网络连接被对端重置或中途断开（常见于防火墙干扰、上游超时踢线，或客户端主动取消请求）。",
+            "Network connection was reset or closed mid-flight (firewall interference, upstream idle timeout, or client cancellation).",
+        ))
+    } else if lower.contains("direct connect") {
+        Some(tr(
+            lang,
+            "直连目标服务器失败。请检查目标地址是否可达，或尝试将该域名配置为走代理访问。",
+            "Direct TCP connection to the target failed. Check target reachability or route this host through Proxy.",
+        ))
+    } else {
+        None
+    }
+}
+
+fn render_error_banner(
+    id: &'static str,
+    title: &str,
+    error: &str,
+    lang: AppLanguage,
+    is_dark: bool,
+    theme: &gpui_kit::component::Theme,
+) -> AnyElement {
+    render_error_banner_with_hint(
+        id,
+        title,
+        error,
+        diagnose_traffic_error(error, lang),
+        is_dark,
+        theme,
+    )
+}
+
+fn render_error_banner_with_hint(
+    id: &'static str,
+    title: &str,
+    error: &str,
+    hint: Option<&str>,
+    is_dark: bool,
+    theme: &gpui_kit::component::Theme,
+) -> AnyElement {
+    let red = danger_color(is_dark);
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .mx_3()
+        .mt_2p5()
+        .px_3()
+        .py_2()
+        .rounded(px(10.))
+        .border_1()
+        .border_color(red.opacity(0.38))
+        .bg(red.opacity(if is_dark { 0.14 } else { 0.08 }))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .w(px(6.))
+                        .h(px(6.))
+                        .rounded_full()
+                        .bg(red)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(red)
+                        .child(title.to_string()),
+                ),
+        )
+        .child(
+            div()
+                .font_family("Menlo")
+                .text_size(px(11.))
+                .text_color(theme.foreground)
+                .child(error.to_string()),
+        )
+        .when_some(hint, |el, h| {
+            el.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(theme.muted_foreground)
+                    .child(h.to_string()),
+            )
+        })
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    use super::{HttpConnFilter, HttpRawHighlighter, RawHttpTokenKind, scroll_offset_is_at_latest};
+    use super::{
+        HeaderRewriteRecord, HttpConnFilter, HttpRawHighlighter, RawHttpTokenKind,
+        TrafficRewriteOp, match_header_rewrite_annotations, scroll_offset_is_at_latest,
+    };
 
     #[test]
     fn scroll_offset_is_at_latest_pauses_when_scrolled_away_from_edge() {
@@ -5437,5 +6270,146 @@ mod tests {
         assert!(group.matches(12));
         assert!(!group.matches(99));
         assert_eq!(group.chip_label(), "104.18.32.47:443 ×");
+    }
+
+    #[test]
+    fn match_header_rewrite_annotations_tags_set_append_and_removed_accurately() {
+        let rows = vec![
+            ("host".to_string(), "api.example.com".to_string()),
+            ("x-env".to_string(), "staging".to_string()),
+            ("x-lgw-os-type".to_string(), "0".to_string()),
+            ("set-cookie".to_string(), "orig=1".to_string()),
+            ("set-cookie".to_string(), "canary=1".to_string()),
+        ];
+        let changes = vec![
+            HeaderRewriteRecord {
+                name: "X-Env".to_string(),
+                op: TrafficRewriteOp::Set,
+                value: Some("staging".to_string()),
+                old_value: Some("prod".to_string()),
+            },
+            HeaderRewriteRecord {
+                name: "x-lgw-os-type".to_string(),
+                op: TrafficRewriteOp::Replace,
+                value: Some("0".to_string()),
+                old_value: Some("2".to_string()),
+            },
+            HeaderRewriteRecord {
+                name: "Set-Cookie".to_string(),
+                op: TrafficRewriteOp::Append,
+                value: Some("canary=1".to_string()),
+                old_value: None,
+            },
+            HeaderRewriteRecord {
+                name: "X-Fingerprint".to_string(),
+                op: TrafficRewriteOp::Remove,
+                value: None,
+                old_value: Some("fp-999".to_string()),
+            },
+        ];
+
+        let (badges, removed) = match_header_rewrite_annotations(&rows, &changes);
+        assert_eq!(badges[0], None);
+        assert_eq!(
+            badges[1],
+            Some((TrafficRewriteOp::Set, Some("prod".to_string())))
+        );
+        assert_eq!(
+            badges[2],
+            Some((TrafficRewriteOp::Replace, Some("2".to_string())))
+        );
+        assert_eq!(badges[3], None); // Original Set-Cookie remains untagged!
+        assert_eq!(badges[4], Some((TrafficRewriteOp::Append, None)));
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].name, "X-Fingerprint");
+        assert_eq!(removed[0].old_value.as_deref(), Some("fp-999"));
+
+        // Append followed by Set on the same header must NOT leave a stale Append badge!
+        let rows2 = vec![("x-tag".to_string(), "v1".to_string())];
+        let changes2 = vec![
+            HeaderRewriteRecord {
+                name: "X-Tag".to_string(),
+                op: TrafficRewriteOp::Append,
+                value: Some("v1".to_string()),
+                old_value: None,
+            },
+            HeaderRewriteRecord {
+                name: "X-Tag".to_string(),
+                op: TrafficRewriteOp::Set,
+                value: Some("v1".to_string()),
+                old_value: Some("orig, v1".to_string()),
+            },
+        ];
+        let (badges2, _) = match_header_rewrite_annotations(&rows2, &changes2);
+        assert_eq!(
+            badges2[0],
+            Some((TrafficRewriteOp::Set, Some("orig, v1".to_string())))
+        );
+    }
+
+    #[test]
+    fn diagnose_traffic_error_gives_actionable_hint_for_common_network_failures() {
+        let zh_down = super::diagnose_traffic_error(
+            "downstream TLS handshake failed for chatgpt.com: tls handshake eof",
+            super::AppLanguage::Zh,
+        )
+        .expect("downstream TLS error must produce Chinese hint");
+        assert!(zh_down.contains("NODE_USE_SYSTEM_CA"));
+
+        let en_up = super::diagnose_traffic_error(
+            "upstream TLS handshake failed for example.com: invalid peer certificate",
+            super::AppLanguage::En,
+        )
+        .expect("upstream TLS error must produce English hint");
+        assert!(en_up.contains("Upstream TLS handshake failed"));
+
+        let ss = super::diagnose_traffic_error(
+            "shadowsocks connect to example.com:443 failed: connection refused",
+            super::AppLanguage::Zh,
+        )
+        .expect("Shadowsocks failure must produce hint");
+        assert!(ss.contains("Shadowsocks"));
+
+        let dns = super::diagnose_traffic_error(
+            "failed to resolve upstream HTTP proxy proxy.local:8080",
+            super::AppLanguage::Zh,
+        )
+        .expect("upstream proxy / DNS error must produce hint");
+        assert!(!dns.is_empty());
+
+        let pure_dns = super::diagnose_traffic_error(
+            "direct connect to nope.invalid:443 failed: failed to lookup address information: nodename nor servname provided",
+            super::AppLanguage::Zh,
+        )
+        .expect("DNS lookup failure must produce DNS hint");
+        assert!(pure_dns.contains("DNS"));
+
+        let refused = super::diagnose_traffic_error(
+            "direct connect to 127.0.0.1:9999 failed: Connection refused (os error 61)",
+            super::AppLanguage::Zh,
+        )
+        .expect("connection refused must produce hint");
+        assert!(refused.contains("拒绝"));
+
+        let timeout = super::diagnose_traffic_error(
+            "upstream HTTP/2 handshake failed: timed out",
+            super::AppLanguage::Zh,
+        )
+        .expect("upstream HTTP/2 error must produce hint");
+        assert!(timeout.contains("HTTP"));
+
+        let reset =
+            super::diagnose_traffic_error("connection reset by peer", super::AppLanguage::Zh)
+                .expect("connection reset must produce hint");
+        assert!(reset.contains("重置"));
+
+        let body = super::diagnose_traffic_error(
+            "response body error: unexpected EOF",
+            super::AppLanguage::Zh,
+        )
+        .expect("response body error must produce hint");
+        assert!(body.contains("响应体"));
+
+        assert!(super::diagnose_traffic_error("plain tcp reset", super::AppLanguage::En).is_none());
     }
 }

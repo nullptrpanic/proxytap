@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -16,7 +17,7 @@ use proxytap_tray::config::{AppLanguage, HttpConfig, PacConfig};
 use crate::platform::{format_byte_size, show_hud_toast};
 
 use super::i18n::{format_controller_error, tr};
-use super::prefs_mitm::{MitmRuleDraft, MitmSubTab};
+use super::prefs_mitm::{MitmRuleDraft, MitmSubTab, RewriteActionInputs};
 use super::prefs_transparent::{
     BUILTIN_SERVER_ID, ProxyChoice, ProxyServerDraft, RuleDraft, RuleSelection, ServerSelection,
     TransparentSubTab,
@@ -130,6 +131,7 @@ pub struct PrefsView {
     pub(super) mitm_rule_name_input: Entity<InputState>,
     pub(super) mitm_rule_hosts_input: Entity<InputState>,
     pub(super) mitm_rule_apps_input: Entity<InputState>,
+    pub(super) mitm_rewrite_inputs: HashMap<String, RewriteActionInputs>,
     pub(super) mitm_ca_info: Option<CaInfo>,
     pub(super) mitm_ca_busy: bool,
     pub(super) mitm_syncing_inputs: bool,
@@ -276,10 +278,10 @@ impl PrefsView {
         let mitm_test_host_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder(tr(
                 initial_lang,
-                "域名或 IP（如 www.baidu.com）",
-                "Domain or IP (e.g. www.baidu.com)",
+                "URL 或域名（支持 http:// / https://）",
+                "URL or host (http:// or https://)",
             ));
-            s.set_value("www.baidu.com", window, cx);
+            s.set_value("http://www.baidu.com", window, cx);
             s
         });
         let mitm_rule_name_input = cx.new(|cx| {
@@ -712,6 +714,7 @@ impl PrefsView {
             mitm_rule_name_input,
             mitm_rule_hosts_input,
             mitm_rule_apps_input,
+            mitm_rewrite_inputs: HashMap::new(),
             mitm_ca_info: None,
             mitm_ca_busy: false,
             mitm_syncing_inputs: false,
@@ -835,16 +838,31 @@ impl PrefsView {
         cx.notify();
     }
 
+    /// Refreshes read-only live runtime status when re-focusing an already-open Preferences
+    /// window without wiping any unsaved form/rule drafts the user is currently editing.
+    pub fn refresh_status_preserving_drafts(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cfg = self.controller.config();
+        let tray_snap = self.controller.tray_snapshot();
+        self.log_size_bytes = self.controller.log_size_bytes();
+        self.pac_last_updated = cfg.pac.last_updated;
+        self.pac_rule_count = cfg.pac.rule_count;
+        self.tp_status = tray_snap.transparent_status;
+        self.mitm_enabled = cfg.mitm.enabled;
+        self.refresh_mitm_ca_info_async(window, cx);
+        cx.notify();
+    }
+
     fn load_transparent_from_config(
         &mut self,
         tp: TransparentConfig,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.tp_default_action = match tp.default_action {
-            TransparentAction::Direct => TransparentAction::Direct,
-            TransparentAction::Proxy | TransparentAction::Block => TransparentAction::Proxy,
-        };
+        self.tp_default_action = tp.default_action;
         self.tp_default_proxy_id = tp.default_proxy_id;
         self.tp_servers = tp
             .proxies
@@ -897,6 +915,21 @@ impl PrefsView {
                         lang,
                         "HTTP 监听地址不能为空",
                         "HTTP listen address cannot be empty",
+                    )
+                    .to_string(),
+                ),
+                true,
+                cx,
+            );
+            return;
+        }
+        if !proxytap_transparent::is_valid_proxy_host(&http_host) {
+            (self.on_saved)(
+                Some(
+                    tr(
+                        lang,
+                        "HTTP 监听地址包含非法空白或控制字符",
+                        "HTTP listen address contains invalid whitespace or control characters",
                     )
                     .to_string(),
                 ),

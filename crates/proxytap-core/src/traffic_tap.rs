@@ -1,5 +1,7 @@
 use std::io;
 use std::pin::Pin;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -64,11 +66,13 @@ enum PlaintextTapMode {
 }
 
 /// RAII guard guaranteeing `ConnClosed` is emitted even when a connection errors, cancels, or drops.
+/// Uses interior mutability so an `Arc<ConnTelemetryGuard>` can be shared with spawned WebSocket
+/// upgrade bridges, deferring `ConnClosed` until both HTTP handling and the upgraded tunnel end.
 pub struct ConnTelemetryGuard {
     conn_id: u64,
     reporter: TrafficReporter,
-    error: Option<String>,
-    emitted: bool,
+    error: Mutex<Option<String>>,
+    emitted: AtomicBool,
 }
 
 impl ConnTelemetryGuard {
@@ -76,24 +80,26 @@ impl ConnTelemetryGuard {
         Self {
             conn_id,
             reporter,
-            error: None,
-            emitted: false,
+            error: Mutex::new(None),
+            emitted: AtomicBool::new(false),
         }
     }
 
-    pub fn set_error(&mut self, err: String) {
-        self.error = Some(err);
+    pub fn set_error(&self, err: String) {
+        if let Ok(mut guard) = self.error.lock() {
+            *guard = Some(err);
+        }
     }
 
-    fn emit_now(&mut self) {
-        if self.emitted {
+    fn emit_now(&self) {
+        if self.emitted.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.emitted = true;
+        let error = self.error.lock().ok().and_then(|mut g| g.take());
         self.reporter.emit_lifecycle(TrafficEvent::ConnClosed {
             conn_id: self.conn_id,
             ended_at_ms: now_unix_ms(),
-            error: self.error.take(),
+            error,
         });
     }
 }
@@ -169,13 +175,14 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ClientHelloWireTap<S> {
     }
 }
 
-/// Non-blocking stream tap wrapping the client-facing side of a proxied connection:
-/// - `poll_read` observes client -> server (`Direction::Outbound`)
-/// - `poll_write` observes server -> client (`Direction::Inbound`)
+/// Non-blocking stream tap wrapping either the client-facing side (`upstream_side = false`:
+/// `poll_read` = Outbound, `poll_write` = Inbound) or the upstream-facing side
+/// (`upstream_side = true`: `poll_write` = Outbound, `poll_read` = Inbound) of a connection.
 pub struct MeteredTapStream<S> {
     inner: S,
     conn_id: u64,
     reporter: TrafficReporter,
+    upstream_side: bool,
     capture_wire_samples: bool,
     outbound_wire_captured: usize,
     inbound_wire_captured: usize,
@@ -195,6 +202,7 @@ impl<S> MeteredTapStream<S> {
             inner,
             conn_id,
             reporter,
+            upstream_side: false,
             capture_wire_samples: true,
             outbound_wire_captured: 0,
             inbound_wire_captured: 0,
@@ -208,12 +216,12 @@ impl<S> MeteredTapStream<S> {
         }
     }
 
-    pub fn plaintext(
+    /// Meters wire byte counts (and optional initial wire samples) without running passive
+    /// HTTP/1.1 or HTTP/2 decoding, for relays that emit structured `HttpDirectAction` events.
+    pub fn bytes_only(
         inner: S,
         conn_id: u64,
         reporter: TrafficReporter,
-        protocol: PlaintextProtocol,
-        scheme: &'static str,
         capture_wire_samples: bool,
     ) -> Self {
         let now = Instant::now();
@@ -221,10 +229,11 @@ impl<S> MeteredTapStream<S> {
             inner,
             conn_id,
             reporter,
+            upstream_side: false,
             capture_wire_samples,
             outbound_wire_captured: 0,
             inbound_wire_captured: 0,
-            plaintext_tap: PlaintextTapMode::Active(protocol, scheme),
+            plaintext_tap: PlaintextTapMode::Disabled,
             next_out_chunk_seq: 0,
             next_in_chunk_seq: 0,
             pending_out_bytes: 0,
@@ -232,6 +241,19 @@ impl<S> MeteredTapStream<S> {
             last_out_flush: now,
             last_in_flush: now,
         }
+    }
+
+    /// Upstream-facing variant of [`Self::bytes_only`] where `poll_write` writes outbound
+    /// client-to-server bytes and `poll_read` reads inbound server-to-client bytes.
+    pub fn upstream_bytes_only(
+        inner: S,
+        conn_id: u64,
+        reporter: TrafficReporter,
+        capture_wire_samples: bool,
+    ) -> Self {
+        let mut s = Self::bytes_only(inner, conn_id, reporter, capture_wire_samples);
+        s.upstream_side = true;
+        s
     }
 
     fn emit_plaintext_outbound(
@@ -402,8 +424,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for MeteredTapStream<S> {
         if let Poll::Ready(Ok(())) = &res {
             let filled = buf.filled();
             if filled.len() > before {
-                let slice = filled[before..].to_vec();
-                self.record_outbound(&slice);
+                let slice = &filled[before..];
+                if self.upstream_side {
+                    self.record_inbound(slice);
+                } else {
+                    self.record_outbound(slice);
+                }
             }
         }
         res
@@ -420,13 +446,21 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for MeteredTapStream<S> {
         if let Poll::Ready(Ok(n)) = &res
             && *n > 0
         {
-            self.record_inbound(&buf[..*n]);
+            if self.upstream_side {
+                self.record_outbound(&buf[..*n]);
+            } else {
+                self.record_inbound(&buf[..*n]);
+            }
         }
         res
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.flush_inbound_bytes();
+        if self.upstream_side {
+            self.flush_outbound_bytes();
+        } else {
+            self.flush_inbound_bytes();
+        }
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 
@@ -439,6 +473,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for MeteredTapStream<S> {
 
 /// Extracts `(host, port)` strictly from the HTTP request header block (never failing on binary
 /// request body bytes concatenated into the same initial read buffer).
+#[cfg(test)]
 pub fn extract_plain_http_target(buf: &[u8]) -> Option<(String, u16)> {
     let header_slice = buf
         .windows(4)
@@ -483,6 +518,7 @@ pub fn extract_plain_http_target(buf: &[u8]) -> Option<(String, u16)> {
     None
 }
 
+#[cfg(test)]
 fn split_host_port(authority: &str, default_port: u16) -> (String, u16) {
     let trimmed = authority.trim();
     if let Some(rest) = trimmed.strip_prefix('[')

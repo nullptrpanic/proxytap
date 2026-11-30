@@ -271,7 +271,7 @@ pub fn format_controller_error(lang: AppLanguage, err: &ControllerError) -> Stri
             SysProxyError::ServiceManagement(m) => {
                 format!("Background helper registration failed: {m}")
             }
-            SysProxyError::Xpc(m) => {
+            SysProxyError::Xpc(m) | SysProxyError::XpcTransport(m) => {
                 format!(
                     "Failed to communicate with system proxy helper: {}",
                     format_sysproxy_detail_en(m)

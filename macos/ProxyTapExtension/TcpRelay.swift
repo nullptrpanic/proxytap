@@ -25,14 +25,29 @@ enum RelayQueuePool {
 final class RelayRegistry {
     private let lock = NSLock()
     private var nextId: UInt64 = 1
+    private var accepting = true
     private var sessions: [UInt64: RelaySession] = [:]
 
-    func register(_ session: RelaySession) -> UInt64 {
+    func beginAccepting() {
         lock.lock()
+        accepting = true
+        lock.unlock()
+    }
+
+    func isAccepting() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return accepting
+    }
+
+    func register(_ session: RelaySession, assignId: (UInt64) -> Void = { _ in }) -> UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard accepting else { return nil }
         let id = nextId
         nextId += 1
+        assignId(id)
         sessions[id] = session
-        lock.unlock()
         return id
     }
 
@@ -51,6 +66,26 @@ final class RelayRegistry {
             session.cancel()
         }
     }
+
+    /// Atomically stops accepting new sessions and cancels every registered relay so concurrent
+    /// `handleNewFlow` invocations cannot register orphaned sessions during provider shutdown.
+    func cancelAllAndStop() {
+        lock.lock()
+        accepting = false
+        let active = Array(sessions.values)
+        sessions.removeAll()
+        lock.unlock()
+        for session in active {
+            session.cancel()
+        }
+    }
+}
+
+struct ProxyConnectPlan: Equatable {
+    let dialProxy: ResolvedProxy
+    let upstreamProxy: ResolvedProxy?
+    let internalRoute: String
+    let internalToken: String?
 }
 
 /// Handles a single intercepted `NEAppProxyTCPFlow`, supporting both fast-path (known `remoteHostname`)
@@ -62,7 +97,8 @@ final class RelaySession {
             target: ResolvedProxy,
             targetHost: String,
             appIdentities: [String],
-            internalToken: String?
+            internalToken: String?,
+            localProxy: ResolvedProxy?
         )
         case peekAndRoute(baseInput: FlowInput, ruleEngine: RuleEngine)
     }
@@ -135,8 +171,13 @@ final class RelaySession {
         return NWParameters(tls: nil, tcp: tcpOptions)
     }
 
-    func start() {
-        sessionId = registry.register(self)
+    @discardableResult
+    func start() -> Bool {
+        guard registry.register(self, assignId: { id in
+            self.sessionId = id
+        }) != nil else {
+            return false
+        }
         openFlow { [weak self] error in
             guard let self = self else { return }
             self.queue.async {
@@ -149,25 +190,32 @@ final class RelaySession {
                     return
                 }
                 switch self.mode {
-                case .fastPathProxy(let target, let targetHost, let appIdentities, let internalToken):
+                case .fastPathProxy(let target, let targetHost, let appIdentities, let internalToken, let localProxy):
                     self.routeResolved = true
-                    self.connectViaHttpProxy(
+                    let plan = Self.resolveConnectPlan(
                         target: target,
-                        connectHost: targetHost,
-                        appIdentities: appIdentities,
+                        localProxy: localProxy,
                         internalToken: internalToken,
                         internalRoute: "proxy"
+                    )
+                    self.connectViaHttpProxy(
+                        plan: plan,
+                        connectHost: targetHost,
+                        appIdentities: appIdentities
                     )
                 case .peekAndRoute:
                     self.startPeekPhase()
                 }
             }
         }
+        return true
     }
 
     func cancel() {
-        queue.async { [weak self] in
-            self?.teardown(error: nil)
+        // Strongly capture `self` so `RelayRegistry.cancelAll()` removing the last map reference
+        // never allows deallocation before `teardown` runs on `queue`.
+        queue.async {
+            self.teardown(error: nil)
         }
     }
 
@@ -276,6 +324,7 @@ final class RelaySession {
 
         let fullInput = FlowInput(
             pid: baseInput.pid,
+            signingIdentifier: baseInput.signingIdentifier,
             appIdentities: baseInput.appIdentities,
             hostname: resolvedHost,
             remoteIP: baseInput.remoteIP,
@@ -288,49 +337,153 @@ final class RelaySession {
             teardown(error: NSError(domain: NEAppProxyErrorDomain, code: NEAppProxyFlowError.refused.rawValue))
         case .direct:
             let looksLikeTls = peekBuffer.count >= 2 && peekBuffer[0] == 0x16 && peekBuffer[1] == 0x03
-            if looksLikeTls,
-               ruleEngine.shouldMitmDecrypt(fullInput),
+            let looksLikeHttp = ProtocolSniffer.looksLikePlainHttp(peekBuffer)
+            let hairpinForMitm = looksLikeTls && ruleEngine.shouldMitmDecrypt(fullInput)
+            let hairpinForHttpRewrite = looksLikeHttp && ruleEngine.shouldHttpRewrite(fullInput)
+            if (hairpinForMitm || hairpinForHttpRewrite),
                let localProxy = ruleEngine.localBuiltinProxy(),
                let token = ruleEngine.mitmInternalToken() {
                 let connectHost = resolvedHost ?? remoteIP
-                connectViaHttpProxy(
+                let plan = Self.resolveConnectPlan(
                     target: localProxy,
-                    connectHost: connectHost,
-                    appIdentities: baseInput.appIdentities,
+                    localProxy: localProxy,
                     internalToken: token,
                     internalRoute: "direct"
+                )
+                connectViaHttpProxy(
+                    plan: plan,
+                    connectHost: connectHost,
+                    appIdentities: baseInput.appIdentities
                 )
             } else {
                 connectDirect()
             }
         case .proxy(let target):
-            let connectHost = extractedHost ?? remoteIP
-            connectViaHttpProxy(
+            let connectHost = extractedHost ?? baseInput.hostname ?? remoteIP
+            let plan = Self.resolveConnectPlan(
                 target: target,
-                connectHost: connectHost,
-                appIdentities: baseInput.appIdentities,
-                internalToken: target.isLocalBuiltin ? ruleEngine.mitmInternalToken() : nil,
+                localProxy: ruleEngine.localBuiltinProxy(),
+                internalToken: ruleEngine.mitmInternalToken(),
                 internalRoute: "proxy"
+            )
+            connectViaHttpProxy(
+                plan: plan,
+                connectHost: connectHost,
+                appIdentities: baseInput.appIdentities
             )
         }
     }
 
     // MARK: - Outbound Connections (HTTP CONNECT or Direct)
 
-    private func connectViaHttpProxy(
+    /// Resolves how an intercepted `.proxy(target)` or `.direct`-hairpin flow dials out:
+    /// when routed to a third-party custom HTTP proxy (`!target.isLocalBuiltin`) and ProxyTap's
+    /// local MITM/rewrite proxy is running, hairpin through `localProxy` FIRST (`route=upstream`)
+    /// so ProxyTap's local MITM/Header-Rewrite rules and Traffic Dashboard apply before chaining
+    /// onward to the third-party upstream proxy.
+    static func resolveConnectPlan(
         target: ResolvedProxy,
-        connectHost: String,
-        appIdentities: [String],
+        localProxy: ResolvedProxy?,
         internalToken: String?,
         internalRoute: String
+    ) -> ProxyConnectPlan {
+        if internalRoute == "proxy",
+           !target.isLocalBuiltin,
+           let local = localProxy,
+           let token = internalToken,
+           !token.isEmpty {
+            return ProxyConnectPlan(
+                dialProxy: local,
+                upstreamProxy: target,
+                internalRoute: "upstream",
+                internalToken: token
+            )
+        }
+        return ProxyConnectPlan(
+            dialProxy: target,
+            upstreamProxy: nil,
+            internalRoute: internalRoute,
+            internalToken: target.isLocalBuiltin ? internalToken : nil
+        )
+    }
+
+    static func buildHttpConnectRequest(
+        plan: ProxyConnectPlan,
+        connectHost: String,
+        remotePort: UInt16,
+        remoteIP: String,
+        appIdentities: [String]
+    ) -> String? {
+        guard IPAddressUtil.isValidConnectHost(connectHost) else {
+            return nil
+        }
+        if let upstream = plan.upstreamProxy, !IPAddressUtil.isValidConnectHost(upstream.host) {
+            return nil
+        }
+        if plan.internalRoute.contains("\r") || plan.internalRoute.contains("\n") {
+            return nil
+        }
+        if let token = plan.internalToken, (token.contains("\r") || token.contains("\n")) {
+            return nil
+        }
+
+        let formattedHost = connectHost.contains(":") && !connectHost.hasPrefix("[")
+            ? "[\(connectHost)]"
+            : connectHost
+        let authority = "\(formattedHost):\(remotePort)"
+        var req = "CONNECT \(authority) HTTP/1.1\r\nHost: \(authority)\r\n"
+        if !plan.dialProxy.isLocalBuiltin, let user = plan.dialProxy.username, !user.isEmpty {
+            let pass = plan.dialProxy.password ?? ""
+            let creds = "\(user):\(pass)"
+            if let credData = creds.data(using: .utf8) {
+                req += "Proxy-Authorization: Basic \(credData.base64EncodedString())\r\n"
+            }
+        }
+        if plan.dialProxy.isLocalBuiltin, let token = plan.internalToken, !token.isEmpty {
+            req += "X-ProxyTap-Token: \(token)\r\n"
+            req += "X-ProxyTap-Route: \(plan.internalRoute)\r\n"
+            if let upstream = plan.upstreamProxy {
+                let upHost = upstream.host.contains(":") && !upstream.host.hasPrefix("[")
+                    ? "[\(upstream.host)]"
+                    : upstream.host
+                req += "X-ProxyTap-Upstream: \(upHost):\(upstream.port)\r\n"
+                if let user = upstream.username, !user.isEmpty {
+                    let pass = upstream.password ?? ""
+                    let creds = "\(user):\(pass)"
+                    if let credData = creds.data(using: .utf8) {
+                        req += "X-ProxyTap-Upstream-Auth: Basic \(credData.base64EncodedString())\r\n"
+                    }
+                }
+            }
+            let normRemoteIP = IPAddressUtil.normalize(remoteIP)
+            if !normRemoteIP.isEmpty && IPAddressUtil.isIPLiteral(normRemoteIP) {
+                req += "X-ProxyTap-Remote-IP: \(normRemoteIP)\r\n"
+            }
+            let sanitizedApps = sanitizeHeaderAppList(appIdentities)
+            if !sanitizedApps.isEmpty {
+                req += "X-ProxyTap-App: \(sanitizedApps)\r\n"
+            }
+        }
+        req += "\r\n"
+        return req
+    }
+
+    private func connectViaHttpProxy(
+        plan: ProxyConnectPlan,
+        connectHost: String,
+        appIdentities: [String]
     ) {
-        activeTargetDesc = "proxy(\(target.host):\(target.port))->\(connectHost):\(remotePort)"
-        guard let nwPort = Network.NWEndpoint.Port(rawValue: target.port) else {
+        if let upstream = plan.upstreamProxy {
+            activeTargetDesc = "proxy(\(plan.dialProxy.host):\(plan.dialProxy.port))->upstream(\(upstream.host):\(upstream.port))->\(connectHost):\(remotePort)"
+        } else {
+            activeTargetDesc = "proxy(\(plan.dialProxy.host):\(plan.dialProxy.port))->\(connectHost):\(remotePort)"
+        }
+        guard let nwPort = Network.NWEndpoint.Port(rawValue: plan.dialProxy.port) else {
             teardown(error: NSError(domain: NEAppProxyErrorDomain, code: NEAppProxyFlowError.invalidArgument.rawValue))
             return
         }
         let conn = NWConnection(
-            host: Network.NWEndpoint.Host(target.host),
+            host: Network.NWEndpoint.Host(plan.dialProxy.host),
             port: nwPort,
             using: Self.makeTcpParameters()
         )
@@ -342,11 +495,9 @@ final class RelaySession {
             switch state {
             case .ready:
                 self.sendHttpConnectHandshake(
-                    target: target,
+                    plan: plan,
                     connectHost: connectHost,
-                    appIdentities: appIdentities,
-                    internalToken: internalToken,
-                    internalRoute: internalRoute
+                    appIdentities: appIdentities
                 )
             case .waiting(let err):
                 if Self.isFastFailWaitingError(err) {
@@ -366,37 +517,20 @@ final class RelaySession {
     }
 
     private func sendHttpConnectHandshake(
-        target: ResolvedProxy,
+        plan: ProxyConnectPlan,
         connectHost: String,
-        appIdentities: [String],
-        internalToken: String?,
-        internalRoute: String
+        appIdentities: [String]
     ) {
         guard let conn = connection, !closed else { return }
-        let formattedHost = connectHost.contains(":") && !connectHost.hasPrefix("[")
-            ? "[\(connectHost)]"
-            : connectHost
-        let authority = "\(formattedHost):\(remotePort)"
-        var req = "CONNECT \(authority) HTTP/1.1\r\nHost: \(authority)\r\n"
-        if let user = target.username, !user.isEmpty {
-            let pass = target.password ?? ""
-            let creds = "\(user):\(pass)"
-            if let credData = creds.data(using: .utf8) {
-                req += "Proxy-Authorization: Basic \(credData.base64EncodedString())\r\n"
-            }
-        }
-        if target.isLocalBuiltin, let token = internalToken, !token.isEmpty {
-            req += "X-ProxyTap-Token: \(token)\r\n"
-            req += "X-ProxyTap-Route: \(internalRoute)\r\n"
-            let sanitizedApps = Self.sanitizeHeaderAppList(appIdentities)
-            if !sanitizedApps.isEmpty {
-                req += "X-ProxyTap-App: \(sanitizedApps)\r\n"
-            }
-        }
-        req += "\r\n"
-
-        guard let reqData = req.data(using: .utf8) else {
-            teardown(error: nil)
+        guard let req = Self.buildHttpConnectRequest(
+            plan: plan,
+            connectHost: connectHost,
+            remotePort: remotePort,
+            remoteIP: remoteIP,
+            appIdentities: appIdentities
+        ), let reqData = req.data(using: .utf8) else {
+            Self.logger.warning("rejected invalid CONNECT target or upstream host")
+            teardown(error: NSError(domain: NEAppProxyErrorDomain, code: NEAppProxyFlowError.invalidArgument.rawValue))
             return
         }
 

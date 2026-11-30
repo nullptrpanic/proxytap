@@ -235,3 +235,11 @@ pub fn warning_color(is_dark: bool) -> Hsla {
         rgb(0xC26600).into()
     }
 }
+
+pub fn danger_color(is_dark: bool) -> Hsla {
+    if is_dark {
+        rgb(0xFF453A).into()
+    } else {
+        rgb(0xD70015).into()
+    }
+}

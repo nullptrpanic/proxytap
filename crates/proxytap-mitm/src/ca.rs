@@ -6,10 +6,11 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-    Issuer, KeyIdMethod, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SanType,
+    Issuer, KeyIdMethod, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PublicKeyData, SanType,
 };
 use rustls_pki_types::{CertificateDer, pem::PemObject};
 use serde::{Deserialize, Serialize};
@@ -58,6 +59,16 @@ pub struct CaMetadata {
     pub not_before_date: String,
     pub not_after_date: String,
     pub sha256_fingerprint: String,
+}
+
+/// Authoritative single-file atomic representation of the Root CA (mode `0600`).
+/// Persisted in a single atomic rename BEFORE projecting `mitm-ca.crt`, `mitm-ca.key`, and
+/// `mitm-ca.json` so a crash mid-update can never leave an unrecoverable torn cert/key pair.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedCaBundle {
+    cert_pem: String,
+    key_pem: String,
+    metadata: CaMetadata,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,6 +193,8 @@ struct LeafCacheState {
 
 pub struct MitmCaManager {
     dir: PathBuf,
+    ca_io_lock: Mutex<()>,
+    ca_generation: AtomicU64,
     cache: Mutex<LeafCacheState>,
 }
 
@@ -189,6 +202,8 @@ impl MitmCaManager {
     pub fn new(app_support_dir: PathBuf) -> Self {
         Self {
             dir: app_support_dir,
+            ca_io_lock: Mutex::new(()),
+            ca_generation: AtomicU64::new(0),
             cache: Mutex::new(LeafCacheState::default()),
         }
     }
@@ -205,36 +220,132 @@ impl MitmCaManager {
         self.dir.join("mitm-ca.json")
     }
 
-    /// Loads existing 10-year Root CA from disk, or generates and persists a new one if absent.
+    pub fn bundle_path(&self) -> PathBuf {
+        self.dir.join("mitm-ca-bundle.json")
+    }
+
+    /// Loads existing 10-year Root CA from disk, or generates and persists a new one ONLY when no
+    /// CA files exist yet. Holds `ca_io_lock` across the entire check-and-generate path so
+    /// concurrent initialization never races, self-heals projected `.crt`/`.key`/`.json` from the
+    /// authoritative atomic `mitm-ca-bundle.json` after a crash, and fails closed if existing files
+    /// are corrupted/mismatched without a valid authoritative bundle.
     pub fn ensure_ca(&self) -> Result<CaInfo, CaError> {
         let cert_path = self.cert_path();
         let key_path = self.key_path();
         let meta_path = self.meta_path();
+        let bundle_path = self.bundle_path();
 
-        if cert_path.exists()
-            && key_path.exists()
-            && meta_path.exists()
-            && let Ok(raw_meta) = fs::read_to_string(&meta_path)
-            && let Ok(metadata) = serde_json::from_str::<CaMetadata>(&raw_meta)
-        {
-            let trust_status = self.check_trust_status();
-            return Ok(CaInfo {
-                cert_path,
-                key_path,
-                metadata,
-                trust_status,
-            });
-        }
+        let metadata = {
+            let io_guard = self.ca_io_lock.lock().map_err(|_| CaError::LockPoisoned)?;
+            let bundle_exists = bundle_path.exists();
+            let cert_exists = cert_path.exists();
+            let key_exists = key_path.exists();
 
-        self.regenerate_ca()
+            if !bundle_exists && !cert_exists && !key_exists {
+                self.regenerate_ca_locked(&io_guard)?
+            } else if let Some((bundle, _cert_der)) = load_valid_ca_bundle(&bundle_path) {
+                // Authoritative atomic bundle is intact: self-heal projected files if missing or
+                // torn from an interrupted write.
+                self.heal_projected_files_from_bundle(&bundle)?;
+                bundle.metadata
+            } else if cert_exists && key_exists {
+                // Legacy directory (no `mitm-ca-bundle.json` yet) or corrupt bundle file while
+                // `.crt` and `.key` remain intact and key-matched: verify and upgrade cleanly.
+                let cert_pem = fs::read_to_string(&cert_path).map_err(|e| {
+                    CaError::Keychain(format!("读取现有根证书失败（不会自动覆盖）：{e}"))
+                })?;
+                let key_pem = fs::read_to_string(&key_path).map_err(|e| {
+                    CaError::Keychain(format!("读取现有根证书私钥失败（不会自动覆盖）：{e}"))
+                })?;
+                let ca_cert_der =
+                    CertificateDer::from_pem_slice(cert_pem.as_bytes()).map_err(|e| {
+                        CaError::Keychain(format!(
+                            "现有根证书 PEM 已损坏（不会自动覆盖，请手动重新生成）：{e}"
+                        ))
+                    })?;
+                let ca_key = KeyPair::from_pem(&key_pem).map_err(|e| {
+                    CaError::Keychain(format!(
+                        "现有根证书私钥已损坏（不会自动覆盖，请手动重新生成）：{e}"
+                    ))
+                })?;
+                if !verify_ca_cert_matches_key(ca_cert_der.as_ref(), &ca_key) {
+                    return Err(CaError::Keychain(
+                        "ProxyTap 根证书与私钥不匹配（不会自动覆盖，请手动重新生成根证书）"
+                            .to_string(),
+                    ));
+                }
+                let actual_fp = format_sha256_fingerprint(ca_cert_der.as_ref());
+                let metadata = fs::read_to_string(&meta_path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<CaMetadata>(&raw).ok())
+                    .filter(|m| m.sha256_fingerprint == actual_fp)
+                    .unwrap_or_else(|| {
+                        rebuild_ca_metadata_from_der(ca_cert_der.as_ref(), actual_fp)
+                    });
+                let bundle = PersistedCaBundle {
+                    cert_pem,
+                    key_pem,
+                    metadata: metadata.clone(),
+                };
+                if let Ok(bundle_bytes) = serde_json::to_vec(&bundle) {
+                    let _ = write_atomic(&bundle_path, &bundle_bytes, 0o600);
+                }
+                if let Ok(meta_bytes) = serde_json::to_vec_pretty(&metadata) {
+                    let _ = write_atomic(&meta_path, &meta_bytes, 0o644);
+                }
+                metadata
+            } else {
+                return Err(CaError::Keychain(
+                    "ProxyTap 根证书文件不完整或已损坏（不会自动覆盖，请手动重新生成根证书）"
+                        .to_string(),
+                ));
+            }
+        };
+
+        let trust_status = self.check_trust_status();
+        Ok(CaInfo {
+            cert_path,
+            key_path,
+            metadata,
+            trust_status,
+        })
     }
 
-    /// Generates a fresh 10-year ECDSA P-256 Root CA, replaces files atomically (`0600` key),
-    /// and clears all cached leaf certificates.
-    pub fn regenerate_ca(&self) -> Result<CaInfo, CaError> {
-        fs::create_dir_all(&self.dir)?;
-        let _ = fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700));
+    fn heal_projected_files_from_bundle(&self, bundle: &PersistedCaBundle) -> Result<(), CaError> {
+        let cert_path = self.cert_path();
+        let key_path = self.key_path();
+        let meta_path = self.meta_path();
+        let meta_bytes = serde_json::to_vec_pretty(&bundle.metadata)?;
 
+        let cert_matches = fs::read(&cert_path)
+            .map(|b| b == bundle.cert_pem.as_bytes())
+            .unwrap_or(false);
+        if !cert_matches {
+            write_atomic(&cert_path, bundle.cert_pem.as_bytes(), 0o644)?;
+        }
+
+        let key_matches = fs::read(&key_path)
+            .map(|b| b == bundle.key_pem.as_bytes())
+            .unwrap_or(false);
+        if !key_matches {
+            write_atomic(&key_path, bundle.key_pem.as_bytes(), 0o600)?;
+        }
+
+        let meta_matches = fs::read_to_string(&meta_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<CaMetadata>(&raw).ok())
+            .is_some_and(|m| m == bundle.metadata);
+        if !meta_matches {
+            write_atomic(&meta_path, &meta_bytes, 0o644)?;
+        }
+
+        Ok(())
+    }
+
+    fn regenerate_ca_locked(
+        &self,
+        _io_guard: &std::sync::MutexGuard<'_, ()>,
+    ) -> Result<CaMetadata, CaError> {
         let now = OffsetDateTime::now_utc();
         let not_before = now - Duration::hours(1);
         let not_after = now + Duration::days(CA_VALIDITY_DAYS);
@@ -255,13 +366,50 @@ impl MitmCaManager {
             not_after_date: format_ymd(not_after),
             sha256_fingerprint: fingerprint,
         };
-
-        write_atomic(&self.cert_path(), cert_pem.as_bytes(), 0o644)?;
-        write_atomic(&self.key_path(), key_pem.as_bytes(), 0o600)?;
         let meta_bytes = serde_json::to_vec_pretty(&metadata)?;
-        write_atomic(&self.meta_path(), &meta_bytes, 0o600)?;
+        let bundle = PersistedCaBundle {
+            cert_pem: cert_pem.clone(),
+            key_pem: key_pem.clone(),
+            metadata: metadata.clone(),
+        };
+        let bundle_bytes = serde_json::to_vec(&bundle)?;
 
+        fs::create_dir_all(&self.dir)?;
+        let _ = fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700));
+
+        if let Err((err, disk_dirty)) = persist_ca_bundle_with(
+            &self.bundle_path(),
+            &self.cert_path(),
+            &self.key_path(),
+            &self.meta_path(),
+            &bundle_bytes,
+            cert_pem.as_bytes(),
+            key_pem.as_bytes(),
+            &meta_bytes,
+            write_atomic,
+        ) {
+            if disk_dirty {
+                // Rollback failed so on-disk CA files may have diverged: invalidate cached leaves
+                // immediately so stale certificates cannot continue being served.
+                self.ca_generation.fetch_add(1, Ordering::AcqRel);
+                self.clear_leaf_cache();
+            }
+            return Err(err);
+        }
+
+        self.ca_generation.fetch_add(1, Ordering::AcqRel);
         self.clear_leaf_cache();
+        Ok(metadata)
+    }
+
+    /// Generates a fresh 10-year ECDSA P-256 Root CA, replaces files atomically (`0600` bundle
+    /// and key), and clears all cached leaf certificates.
+    pub fn regenerate_ca(&self) -> Result<CaInfo, CaError> {
+        let metadata = {
+            let io_guard = self.ca_io_lock.lock().map_err(|_| CaError::LockPoisoned)?;
+            self.regenerate_ca_locked(&io_guard)?
+        };
+
         let trust_status = self.check_trust_status();
 
         Ok(CaInfo {
@@ -293,21 +441,43 @@ impl MitmCaManager {
             cache.misses += 1;
         }
 
-        // Load persisted Root CA from disk; refuse to silently mint a fresh untrusted CA
-        // if the user deleted the CA files while MITM was active.
-        if !self.cert_path().exists() || !self.key_path().exists() {
+        // Load persisted Root CA cert+key atomically under `ca_io_lock` WITHOUT calling
+        // `ensure_ca()` (which would scan macOS Keychain). Prefer the single authoritative atomic
+        // `mitm-ca-bundle.json` (self-healing torn projected files if needed), falling back to
+        // `.crt` + `.key` for legacy directories.
+        let (ca_cert_der, key_pem, ca_fingerprint, ca_gen) = {
+            let _io_guard = self.ca_io_lock.lock().map_err(|_| CaError::LockPoisoned)?;
+            let bundle_path = self.bundle_path();
+            if let Some((bundle, cert_der)) = load_valid_ca_bundle(&bundle_path) {
+                let _ = self.heal_projected_files_from_bundle(&bundle);
+                let fingerprint = format_sha256_fingerprint(&cert_der);
+                let generation = self.ca_generation.load(Ordering::Acquire);
+                (cert_der, bundle.key_pem, fingerprint, generation)
+            } else {
+                let cert_path = self.cert_path();
+                let key_path = self.key_path();
+                if !cert_path.exists() || !key_path.exists() {
+                    return Err(CaError::Keychain(
+                        "ProxyTap 根证书文件不存在，无法签发站点证书".to_string(),
+                    ));
+                }
+                let cert_pem = fs::read_to_string(&cert_path)?;
+                let key_pem = fs::read_to_string(&key_path)?;
+                let ca_cert_der = CertificateDer::from_pem_slice(cert_pem.as_bytes())
+                    .map_err(|e| CaError::Keychain(format!("invalid CA PEM: {e}")))?
+                    .as_ref()
+                    .to_vec();
+                let fingerprint = format_sha256_fingerprint(&ca_cert_der);
+                let generation = self.ca_generation.load(Ordering::Acquire);
+                (ca_cert_der, key_pem, fingerprint, generation)
+            }
+        };
+        let ca_key = KeyPair::from_pem(&key_pem)?;
+        if !verify_ca_cert_matches_key(&ca_cert_der, &ca_key) {
             return Err(CaError::Keychain(
-                "ProxyTap 根证书文件不存在，无法签发站点证书".to_string(),
+                "ProxyTap 根证书与私钥不匹配，请重新生成根证书".to_string(),
             ));
         }
-        let ca_info = self.ensure_ca()?;
-        let cert_pem = fs::read_to_string(&ca_info.cert_path)?;
-        let key_pem = fs::read_to_string(&ca_info.key_path)?;
-        let ca_cert_der = CertificateDer::from_pem_slice(cert_pem.as_bytes())
-            .map_err(|e| CaError::Keychain(format!("invalid CA PEM: {e}")))?
-            .as_ref()
-            .to_vec();
-        let ca_key = KeyPair::from_pem(&key_pem)?;
         let issuer = Issuer::new(build_ca_params(), ca_key);
 
         let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
@@ -338,7 +508,7 @@ impl MitmCaManager {
         let bundle = LeafCertBundle {
             cache_key: plan.cache_key.clone(),
             common_name: plan.common_name,
-            ca_fingerprint: ca_info.metadata.sha256_fingerprint,
+            ca_fingerprint,
             cert_der: cert.der().as_ref().to_vec(),
             ca_cert_der,
             key_der: leaf_key.serialize_der(),
@@ -349,21 +519,26 @@ impl MitmCaManager {
             expires_at_unix: not_after.unix_timestamp(),
         };
 
+        // Re-check `ca_generation` under `cache` lock (serialized against `regenerate_ca`'s
+        // `ca_generation.fetch_add` + `clear_leaf_cache`) so a concurrent CA regeneration never
+        // gets polluted by a leaf signed under the previous CA.
         let mut cache = self.cache.lock().map_err(|_| CaError::LockPoisoned)?;
-        if cache.entries.len() >= MAX_LEAF_CACHE_ENTRIES {
-            cache
-                .entries
-                .retain(|_, v| v.bundle.expires_at_unix > now_unix + 600);
+        if self.ca_generation.load(Ordering::Acquire) == ca_gen {
             if cache.entries.len() >= MAX_LEAF_CACHE_ENTRIES {
-                cache.entries.clear();
+                cache
+                    .entries
+                    .retain(|_, v| v.bundle.expires_at_unix > now_unix + 600);
+                if cache.entries.len() >= MAX_LEAF_CACHE_ENTRIES {
+                    cache.entries.clear();
+                }
             }
+            cache.entries.insert(
+                plan.cache_key,
+                CachedLeaf {
+                    bundle: bundle.clone(),
+                },
+            );
         }
-        cache.entries.insert(
-            plan.cache_key,
-            CachedLeaf {
-                bundle: bundle.clone(),
-            },
-        );
 
         Ok(bundle)
     }
@@ -399,7 +574,7 @@ impl MitmCaManager {
     pub fn terminal_trust_env_command(&self) -> String {
         let p = self.cert_path().display().to_string();
         format!(
-            "export SSL_CERT_FILE=\"{p}\" NODE_EXTRA_CA_CERTS=\"{p}\" REQUESTS_CA_BUNDLE=\"{p}\""
+            "export SSL_CERT_FILE=\"{p}\" NODE_USE_SYSTEM_CA=1 NODE_EXTRA_CA_CERTS=\"{p}\" REQUESTS_CA_BUNDLE=\"{p}\""
         )
     }
 
@@ -783,21 +958,292 @@ fn format_ymd(dt: OffsetDateTime) -> String {
     )
 }
 
+struct DerTlv<'a> {
+    tag: u8,
+    raw: &'a [u8],
+    value: &'a [u8],
+    rest: &'a [u8],
+}
+
+/// Parses one ASN.1 DER TLV element from `input`.
+fn read_der_tlv(input: &[u8]) -> Option<DerTlv<'_>> {
+    let &tag = input.first()?;
+    let &len_byte = input.get(1)?;
+    let (len, header_len) = if len_byte & 0x80 == 0 {
+        (len_byte as usize, 2usize)
+    } else {
+        let num_bytes = (len_byte & 0x7f) as usize;
+        if num_bytes == 0 || num_bytes > 4 {
+            return None;
+        }
+        let len_slice = input.get(2..2 + num_bytes)?;
+        let mut len = 0usize;
+        for &b in len_slice {
+            len = (len << 8) | (b as usize);
+        }
+        (len, 2 + num_bytes)
+    };
+    let end = header_len.checked_add(len)?;
+    if end > input.len() {
+        return None;
+    }
+    Some(DerTlv {
+        tag,
+        raw: &input[..end],
+        value: &input[header_len..end],
+        rest: &input[end..],
+    })
+}
+
+/// Extracts the DER-encoded `SubjectPublicKeyInfo` field from an X.509 certificate.
+fn extract_x509_spki(cert_der: &[u8]) -> Option<&[u8]> {
+    let cert = read_der_tlv(cert_der)?;
+    if cert.tag != 0x30 {
+        return None;
+    }
+    let tbs = read_der_tlv(cert.value)?;
+    if tbs.tag != 0x30 {
+        return None;
+    }
+    let mut cursor = tbs.value;
+    // Optional `[0] EXPLICIT version` tag.
+    if cursor.first() == Some(&0xA0) {
+        cursor = read_der_tlv(cursor)?.rest;
+    }
+    // Skip serialNumber, signature, issuer, validity, subject.
+    for _ in 0..5 {
+        cursor = read_der_tlv(cursor)?.rest;
+    }
+    let spki = read_der_tlv(cursor)?;
+    (spki.tag == 0x30).then_some(spki.raw)
+}
+
+fn verify_ca_cert_matches_key(cert_der: &[u8], ca_key: &KeyPair) -> bool {
+    let expected_spki = ca_key.subject_public_key_info();
+    extract_x509_spki(cert_der) == Some(expected_spki.as_slice())
+}
+
+fn parse_x509_time_ymd(tlv: &DerTlv<'_>) -> Option<String> {
+    let text = std::str::from_utf8(tlv.value).ok()?;
+    match tlv.tag {
+        // UTCTime: YYMMDDHHMMSSZ
+        0x17 if text.len() >= 6 => {
+            let yy: u16 = text.get(0..2)?.parse().ok()?;
+            let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+            let mm = text.get(2..4)?;
+            let dd = text.get(4..6)?;
+            Some(format!("{year:04}-{mm}-{dd}"))
+        }
+        // GeneralizedTime: YYYYMMDDHHMMSSZ
+        0x18 if text.len() >= 8 => {
+            let yyyy = text.get(0..4)?;
+            let mm = text.get(4..6)?;
+            let dd = text.get(6..8)?;
+            Some(format!("{yyyy}-{mm}-{dd}"))
+        }
+        _ => None,
+    }
+}
+
+fn extract_x509_validity_dates(cert_der: &[u8]) -> Option<(String, String)> {
+    let cert = read_der_tlv(cert_der)?;
+    if cert.tag != 0x30 {
+        return None;
+    }
+    let tbs = read_der_tlv(cert.value)?;
+    if tbs.tag != 0x30 {
+        return None;
+    }
+    let mut cursor = tbs.value;
+    if cursor.first() == Some(&0xA0) {
+        cursor = read_der_tlv(cursor)?.rest;
+    }
+    // Skip serialNumber, signature, issuer.
+    for _ in 0..3 {
+        cursor = read_der_tlv(cursor)?.rest;
+    }
+    let validity = read_der_tlv(cursor)?;
+    if validity.tag != 0x30 {
+        return None;
+    }
+    let not_before = read_der_tlv(validity.value)?;
+    let not_after = read_der_tlv(not_before.rest)?;
+    Some((
+        parse_x509_time_ymd(&not_before)?,
+        parse_x509_time_ymd(&not_after)?,
+    ))
+}
+
+fn rebuild_ca_metadata_from_der(cert_der: &[u8], sha256_fingerprint: String) -> CaMetadata {
+    let (not_before_date, not_after_date) =
+        extract_x509_validity_dates(cert_der).unwrap_or_else(|| {
+            let now = OffsetDateTime::now_utc();
+            (
+                format_ymd(now),
+                format_ymd(now + Duration::days(CA_VALIDITY_DAYS)),
+            )
+        });
+    CaMetadata {
+        common_name: CA_COMMON_NAME.to_string(),
+        not_before_date,
+        not_after_date,
+        sha256_fingerprint,
+    }
+}
+
+fn load_valid_ca_bundle(bundle_path: &Path) -> Option<(PersistedCaBundle, Vec<u8>)> {
+    let raw = fs::read_to_string(bundle_path).ok()?;
+    let mut bundle: PersistedCaBundle = serde_json::from_str(&raw).ok()?;
+    let ca_cert_der = CertificateDer::from_pem_slice(bundle.cert_pem.as_bytes()).ok()?;
+    let ca_key = KeyPair::from_pem(&bundle.key_pem).ok()?;
+    if !verify_ca_cert_matches_key(ca_cert_der.as_ref(), &ca_key) {
+        return None;
+    }
+    let actual_fp = format_sha256_fingerprint(ca_cert_der.as_ref());
+    if bundle.metadata.sha256_fingerprint != actual_fp {
+        bundle.metadata = rebuild_ca_metadata_from_der(ca_cert_der.as_ref(), actual_fp);
+    }
+    Some((bundle, ca_cert_der.as_ref().to_vec()))
+}
+
+fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>, CaError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(CaError::Io(err)),
+    }
+}
+
+fn restore_optional_bytes_with<F>(
+    path: &Path,
+    prev: Option<&[u8]>,
+    mode: u32,
+    writer: &mut F,
+) -> Result<(), CaError>
+where
+    F: FnMut(&Path, &[u8], u32) -> Result<(), CaError>,
+{
+    match prev {
+        Some(bytes) => writer(path, bytes, mode),
+        None => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(CaError::Io(err)),
+        },
+    }
+}
+
+/// Persists the authoritative single-file `mitm-ca-bundle.json` (`0600`) FIRST in a single atomic
+/// rename, then projects `mitm-ca.crt` (`0644`), `mitm-ca.key` (`0600`), and `mitm-ca.json`
+/// (`0644`). On partial write failure, rolls back every modified file and propagates any rollback
+/// failure along with `disk_dirty = true` so callers can invalidate in-memory leaf caches.
+#[allow(clippy::too_many_arguments)]
+fn persist_ca_bundle_with<F>(
+    bundle_path: &Path,
+    cert_path: &Path,
+    key_path: &Path,
+    meta_path: &Path,
+    bundle_bytes: &[u8],
+    cert_bytes: &[u8],
+    key_bytes: &[u8],
+    meta_bytes: &[u8],
+    mut writer: F,
+) -> Result<(), (CaError, bool)>
+where
+    F: FnMut(&Path, &[u8], u32) -> Result<(), CaError>,
+{
+    let prev_bundle = read_optional_bytes(bundle_path).map_err(|e| (e, false))?;
+    let prev_cert = read_optional_bytes(cert_path).map_err(|e| (e, false))?;
+    let prev_key = read_optional_bytes(key_path).map_err(|e| (e, false))?;
+
+    struct WriteStep<'a> {
+        path: &'a Path,
+        bytes: &'a [u8],
+        prev: Option<&'a [u8]>,
+        mode: u32,
+    }
+
+    let steps = [
+        WriteStep {
+            path: bundle_path,
+            bytes: bundle_bytes,
+            prev: prev_bundle.as_deref(),
+            mode: 0o600,
+        },
+        WriteStep {
+            path: cert_path,
+            bytes: cert_bytes,
+            prev: prev_cert.as_deref(),
+            mode: 0o644,
+        },
+        WriteStep {
+            path: key_path,
+            bytes: key_bytes,
+            prev: prev_key.as_deref(),
+            mode: 0o600,
+        },
+        WriteStep {
+            path: meta_path,
+            bytes: meta_bytes,
+            prev: None,
+            mode: 0o644,
+        },
+    ];
+
+    for (idx, step) in steps.iter().enumerate() {
+        if let Err(err) = writer(step.path, step.bytes, step.mode) {
+            let mut rollback_errs = Vec::new();
+            for prev_step in steps[..idx].iter().rev() {
+                if let Err(rb_err) = restore_optional_bytes_with(
+                    prev_step.path,
+                    prev_step.prev,
+                    prev_step.mode,
+                    &mut writer,
+                ) {
+                    rollback_errs.push(format!("{}: {rb_err}", prev_step.path.display()));
+                }
+            }
+            if !rollback_errs.is_empty() {
+                return Err((
+                    CaError::Keychain(format!(
+                        "写入根证书失败（{err}），且回滚失败（{}）",
+                        rollback_errs.join("; ")
+                    )),
+                    true,
+                ));
+            }
+            return Err((err, false));
+        }
+    }
+    Ok(())
+}
+
+static WRITE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), CaError> {
-    let tmp = path.with_extension("tmp");
-    {
+    let seq = WRITE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mitm-ca");
+    let tmp = path.with_file_name(format!(".{file_name}.{pid}.{seq}.tmp"));
+    let write_res = (|| -> Result<(), CaError> {
         let mut f = OpenOptions::new()
-            .create(true)
+            .create_new(true)
             .write(true)
-            .truncate(true)
             .mode(mode)
             .open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    write_res
 }
 
 #[cfg(test)]
@@ -898,6 +1344,300 @@ mod tests {
             "macOS SecTrust rejected leaf cert:\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn issue_leaf_cert_does_not_regenerate_ca_when_metadata_json_is_corrupt_or_missing() {
+        let dir = tempdir().unwrap();
+        let mgr = MitmCaManager::new(dir.path().to_path_buf());
+        let ca = mgr.ensure_ca().expect("generate CA");
+        let orig_cert = fs::read_to_string(&ca.cert_path).unwrap();
+        let orig_key = fs::read_to_string(&ca.key_path).unwrap();
+
+        // Delete / corrupt `mitm-ca.json` while `.crt` and `.key` remain intact.
+        fs::write(mgr.meta_path(), b"{broken-json").unwrap();
+        let leaf = mgr
+            .issue_leaf_cert("api.example.com")
+            .expect("must sign leaf directly from .crt/.key without regenerating CA");
+        assert_eq!(leaf.ca_fingerprint, ca.metadata.sha256_fingerprint);
+        assert_eq!(fs::read_to_string(&ca.cert_path).unwrap(), orig_cert);
+        assert_eq!(fs::read_to_string(&ca.key_path).unwrap(), orig_key);
+    }
+
+    #[test]
+    fn concurrent_regenerate_and_issue_leaf_never_collide_or_cache_stale_leaf() {
+        use std::sync::Arc;
+
+        let dir = tempdir().unwrap();
+        let mgr = Arc::new(MitmCaManager::new(dir.path().to_path_buf()));
+        let _ = mgr.ensure_ca().expect("init CA");
+
+        let mut handles = Vec::new();
+        for idx in 0..4 {
+            let mgr = Arc::clone(&mgr);
+            handles.push(std::thread::spawn(move || {
+                for n in 0..8 {
+                    let host = format!("sub{idx}-{n}.example.com");
+                    let _ = mgr.issue_leaf_cert(&host).expect("issue leaf concurrently");
+                }
+            }));
+        }
+        let regen_mgr = Arc::clone(&mgr);
+        let regen_handle = std::thread::spawn(move || {
+            let mut latest = None;
+            for _ in 0..4 {
+                latest = Some(regen_mgr.regenerate_ca().expect("regenerate concurrently"));
+            }
+            latest.unwrap()
+        });
+
+        for h in handles {
+            h.join().expect("issuer thread panicked");
+        }
+        let final_ca = regen_handle.join().expect("regen thread panicked");
+
+        // After all threads settle, every newly requested host must match the final CA fingerprint.
+        let post = mgr
+            .issue_leaf_cert("post-check.example.com")
+            .expect("post leaf");
+        assert_eq!(post.ca_fingerprint, final_ca.metadata.sha256_fingerprint);
+    }
+
+    #[test]
+    fn persist_ca_bundle_rolls_back_all_prior_files_on_partial_write_failure() {
+        let dir = tempdir().unwrap();
+        let mgr = MitmCaManager::new(dir.path().to_path_buf());
+        let orig = mgr.ensure_ca().expect("init CA");
+        let orig_bundle = fs::read(mgr.bundle_path()).unwrap();
+        let orig_cert = fs::read(&orig.cert_path).unwrap();
+        let orig_key = fs::read(&orig.key_path).unwrap();
+        let orig_meta = fs::read(mgr.meta_path()).unwrap();
+
+        // Failure on step 3 (`key_path`) must roll back `bundle_path` and `cert_path`.
+        let err_key = persist_ca_bundle_with(
+            &mgr.bundle_path(),
+            &mgr.cert_path(),
+            &mgr.key_path(),
+            &mgr.meta_path(),
+            b"NEW-BUNDLE",
+            b"NEW-CERT",
+            b"NEW-KEY",
+            b"NEW-META",
+            |path, bytes, mode| {
+                if path == mgr.key_path() {
+                    return Err(CaError::Io(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "injected key write failure",
+                    )));
+                }
+                write_atomic(path, bytes, mode)
+            },
+        );
+        assert!(matches!(err_key, Err((_, false))));
+        assert_eq!(fs::read(mgr.bundle_path()).unwrap(), orig_bundle);
+        assert_eq!(fs::read(&orig.cert_path).unwrap(), orig_cert);
+        assert_eq!(fs::read(&orig.key_path).unwrap(), orig_key);
+        assert_eq!(fs::read(mgr.meta_path()).unwrap(), orig_meta);
+
+        // Failure on step 4 (`meta_path`) must roll back bundle, cert, and key.
+        let err_meta = persist_ca_bundle_with(
+            &mgr.bundle_path(),
+            &mgr.cert_path(),
+            &mgr.key_path(),
+            &mgr.meta_path(),
+            b"NEW-BUNDLE-2",
+            b"NEW-CERT-2",
+            b"NEW-KEY-2",
+            b"NEW-META-2",
+            |path, bytes, mode| {
+                if path == mgr.meta_path() {
+                    return Err(CaError::Io(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "injected meta write failure",
+                    )));
+                }
+                write_atomic(path, bytes, mode)
+            },
+        );
+        assert!(matches!(err_meta, Err((_, false))));
+        assert_eq!(fs::read(mgr.bundle_path()).unwrap(), orig_bundle);
+        assert_eq!(fs::read(&orig.cert_path).unwrap(), orig_cert);
+        assert_eq!(fs::read(&orig.key_path).unwrap(), orig_key);
+        assert_eq!(fs::read(mgr.meta_path()).unwrap(), orig_meta);
+
+        // Rollback failure itself must be propagated with `disk_dirty = true`.
+        let mut fail_cert_restore = false;
+        let err_rb = persist_ca_bundle_with(
+            &mgr.bundle_path(),
+            &mgr.cert_path(),
+            &mgr.key_path(),
+            &mgr.meta_path(),
+            b"NEW-BUNDLE-3",
+            b"NEW-CERT-3",
+            b"NEW-KEY-3",
+            b"NEW-META-3",
+            |path, bytes, mode| {
+                if path == mgr.key_path() {
+                    fail_cert_restore = true;
+                    return Err(CaError::Io(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "injected key write failure",
+                    )));
+                }
+                if fail_cert_restore && path == mgr.cert_path() {
+                    return Err(CaError::Io(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "injected rollback failure",
+                    )));
+                }
+                write_atomic(path, bytes, mode)
+            },
+        );
+        let (rb_err, disk_dirty) = err_rb.expect_err("rollback failure must return Err");
+        assert!(disk_dirty, "rollback failure must flag disk_dirty=true");
+        assert!(
+            rb_err.to_string().contains("回滚失败"),
+            "rollback failure must be surfaced: {rb_err}"
+        );
+    }
+
+    #[test]
+    fn torn_projected_files_self_heal_from_authoritative_bundle_preserving_ca() {
+        let dir1 = tempdir().unwrap();
+        let mgr1 = MitmCaManager::new(dir1.path().to_path_buf());
+        let ca1 = mgr1.ensure_ca().expect("CA 1");
+        let orig_cert = fs::read_to_string(&ca1.cert_path).unwrap();
+
+        let dir2 = tempdir().unwrap();
+        let mgr2 = MitmCaManager::new(dir2.path().to_path_buf());
+        let ca2 = mgr2.ensure_ca().expect("CA 2");
+
+        // Simulate crash tear: `.crt` was replaced with CA 2's cert while `mitm-ca-bundle.json`
+        // still holds intact authoritative CA 1.
+        fs::copy(&ca2.cert_path, &ca1.cert_path).unwrap();
+        mgr1.clear_leaf_cache();
+
+        let healed = mgr1
+            .ensure_ca()
+            .expect("ensure_ca must self-heal torn .crt from mitm-ca-bundle.json");
+        assert_eq!(
+            healed.metadata.sha256_fingerprint, ca1.metadata.sha256_fingerprint,
+            "self-healing from authoritative bundle must preserve the existing Root CA"
+        );
+        assert_eq!(fs::read_to_string(&ca1.cert_path).unwrap(), orig_cert);
+
+        let leaf = mgr1
+            .issue_leaf_cert("healed.example.com")
+            .expect("healed CA must issue valid leaves");
+        assert_eq!(leaf.ca_fingerprint, ca1.metadata.sha256_fingerprint);
+    }
+
+    #[test]
+    fn mismatched_ca_without_bundle_fails_closed_instead_of_silently_regenerating() {
+        let dir1 = tempdir().unwrap();
+        let mgr1 = MitmCaManager::new(dir1.path().to_path_buf());
+        let ca1 = mgr1.ensure_ca().expect("CA 1");
+
+        let dir2 = tempdir().unwrap();
+        let mgr2 = MitmCaManager::new(dir2.path().to_path_buf());
+        let ca2 = mgr2.ensure_ca().expect("CA 2");
+
+        // Remove authoritative bundle and replace ONLY `mitm-ca.crt` with CA 2's cert while
+        // keeping CA 1's key (unrecoverable corruption/mismatch).
+        fs::remove_file(mgr1.bundle_path()).unwrap();
+        fs::copy(&ca2.cert_path, &ca1.cert_path).unwrap();
+        let corrupted_cert_before = fs::read(&ca1.cert_path).unwrap();
+        let key_before = fs::read(&ca1.key_path).unwrap();
+        mgr1.clear_leaf_cache();
+
+        // `issue_leaf_cert` must reject the mismatched pair.
+        let err = mgr1
+            .issue_leaf_cert("broken.example.com")
+            .expect_err("mismatched CA cert and key must fail leaf issuance");
+        assert!(err.to_string().contains("不匹配"), "err={err}");
+
+        // `ensure_ca` must FAIL CLOSED instead of silently regenerating & wiping on-disk CA files.
+        let ensure_err = mgr1
+            .ensure_ca()
+            .expect_err("ensure_ca must fail closed on corrupt/mismatched CA without bundle");
+        assert!(
+            ensure_err.to_string().contains("不匹配"),
+            "err={ensure_err}"
+        );
+        assert_eq!(fs::read(&ca1.cert_path).unwrap(), corrupted_cert_before);
+        assert_eq!(fs::read(&ca1.key_path).unwrap(), key_before);
+
+        // Explicit `regenerate_ca` cleanly replaces the corrupted CA with a fresh matching bundle.
+        let repaired = mgr1
+            .regenerate_ca()
+            .expect("explicit regenerate_ca repairs");
+        assert_ne!(
+            repaired.metadata.sha256_fingerprint,
+            ca2.metadata.sha256_fingerprint
+        );
+        let leaf = mgr1
+            .issue_leaf_cert("repaired.example.com")
+            .expect("repaired CA must sign valid leaves");
+        assert_eq!(leaf.ca_fingerprint, repaired.metadata.sha256_fingerprint);
+    }
+
+    #[test]
+    fn concurrent_ensure_ca_on_empty_dir_generates_single_root_ca() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempdir().unwrap();
+        let mgr = Arc::new(MitmCaManager::new(dir.path().to_path_buf()));
+        let barrier = Arc::new(Barrier::new(6));
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let mgr = Arc::clone(&mgr);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                mgr.ensure_ca()
+                    .expect("concurrent ensure_ca must succeed")
+                    .metadata
+                    .sha256_fingerprint
+            }));
+        }
+        let fps: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let first = &fps[0];
+        assert!(
+            fps.iter().all(|fp| fp == first),
+            "concurrent ensure_ca calls must converge to one identical CA (fps={fps:?})"
+        );
+    }
+
+    #[test]
+    fn ensure_ca_rebuilds_missing_or_corrupt_metadata_without_regenerating_root_ca() {
+        let dir = tempdir().unwrap();
+        let mgr = MitmCaManager::new(dir.path().to_path_buf());
+        let original = mgr.ensure_ca().expect("initial CA");
+
+        // Case 1: Delete only `mitm-ca.json` while `.crt` and `.key` remain intact & matched.
+        fs::remove_file(mgr.meta_path()).unwrap();
+        let recovered = mgr.ensure_ca().expect("recover missing metadata");
+        assert_eq!(
+            recovered.metadata.sha256_fingerprint, original.metadata.sha256_fingerprint,
+            "missing mitm-ca.json must NOT regenerate an already valid Root CA"
+        );
+        assert_eq!(
+            recovered.metadata.not_before_date,
+            original.metadata.not_before_date
+        );
+        assert_eq!(
+            recovered.metadata.not_after_date,
+            original.metadata.not_after_date
+        );
+        assert!(mgr.meta_path().exists(), "mitm-ca.json should be rewritten");
+
+        // Case 2: Corrupt `mitm-ca.json` with invalid JSON.
+        fs::write(mgr.meta_path(), b"{broken json").unwrap();
+        let recovered2 = mgr.ensure_ca().expect("recover corrupt metadata");
+        assert_eq!(
+            recovered2.metadata.sha256_fingerprint,
+            original.metadata.sha256_fingerprint
         );
     }
 }

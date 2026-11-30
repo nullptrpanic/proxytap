@@ -1,7 +1,8 @@
 use crate::model::{HttpKind, SseEvent, WsFrame};
 
-/// Protocol-agnostic HTTP/1.1 & HTTP/2 stream events emitted by passive decoders to `TrafficStore`.
-#[derive(Debug)]
+/// Protocol-agnostic HTTP/1.1 & HTTP/2 stream events emitted by passive decoders or
+/// HTTP-layer rewriting relays to `TrafficStore`.
+#[derive(Debug, Clone)]
 pub enum HttpAction {
     RequestStarted {
         exchange_id: u64,
@@ -44,9 +45,34 @@ pub enum HttpAction {
         sse_events: Vec<SseEvent>,
         sse_truncated: bool,
         aborted: bool,
+        error: Option<String>,
     },
     WsFrames {
         exchange_id: u64,
         frames: Vec<WsFrame>,
     },
+}
+
+impl HttpAction {
+    pub fn exchange_id(&self) -> u64 {
+        match self {
+            Self::RequestStarted { exchange_id, .. }
+            | Self::RequestBodyChunk { exchange_id, .. }
+            | Self::ResponseStarted { exchange_id, .. }
+            | Self::ResponseBodyChunk { exchange_id, .. }
+            | Self::ResponseFinished { exchange_id, .. }
+            | Self::WsFrames { exchange_id, .. } => *exchange_id,
+        }
+    }
+
+    pub fn set_exchange_id(&mut self, id: u64) {
+        match self {
+            Self::RequestStarted { exchange_id, .. }
+            | Self::RequestBodyChunk { exchange_id, .. }
+            | Self::ResponseStarted { exchange_id, .. }
+            | Self::ResponseBodyChunk { exchange_id, .. }
+            | Self::ResponseFinished { exchange_id, .. }
+            | Self::WsFrames { exchange_id, .. } => *exchange_id = id,
+        }
+    }
 }

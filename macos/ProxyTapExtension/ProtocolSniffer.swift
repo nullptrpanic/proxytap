@@ -9,9 +9,11 @@ enum SniffResult: Equatable {
 enum ProtocolSniffer {
     static let maxPeekBytes = 8192
 
-    private static let httpMethods: [String] = [
-        "GET ", "POST ", "HEAD ", "PUT ", "DELETE ", "OPTIONS ", "PATCH ", "TRACE ", "CONNECT "
-    ]
+    private enum RequestLineVerdict {
+        case valid(method: String)
+        case needMore
+        case invalid
+    }
 
     /// Read-only parser that inspects initial TCP client payload bytes for TLS ClientHello SNI
     /// or HTTP/1.x `Host:` header without modifying any bytes.
@@ -25,6 +27,81 @@ enum ProtocolSniffer {
             return parseTLSClientHelloSNI(from: data)
         }
         return parseHTTPHostHeader(from: data)
+    }
+
+    /// Returns true when the initial TCP client bytes contain a valid RFC 9110 HTTP/1.x request
+    /// line (`<tchar-method> <target> HTTP/1.[01]\r\n`), supporting standard and WebDAV methods
+    /// while excluding `CONNECT`/`PRI` and non-HTTP inline protocols (such as Redis `GET key\r\n`).
+    static func looksLikePlainHttp(_ data: Data) -> Bool {
+        guard case .valid(let method) = classifyHttpRequestLine(from: data) else {
+            return false
+        }
+        return method.caseInsensitiveCompare("CONNECT") != .orderedSame && method != "PRI"
+    }
+
+    private static func isHttpTokenByte(_ b: UInt8) -> Bool {
+        if (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) {
+            return true
+        }
+        switch b {
+        case 0x21, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2A, 0x2B, 0x2D, 0x2E, 0x5E, 0x5F, 0x60, 0x7C, 0x7E:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func classifyHttpRequestLine(from data: Data) -> RequestLineVerdict {
+        guard !data.isEmpty else { return .needMore }
+        let limit = min(data.count, maxPeekBytes)
+        let bytes = Array(data.prefix(limit))
+
+        var seenSpace = false
+        var lineEnd: Int? = nil
+        for i in 0..<bytes.count {
+            let b = bytes[i]
+            if b == 0x0A { // \n
+                lineEnd = i
+                break
+            }
+            if b == 0x00 || (b < 0x20 && b != 0x0D) || b == 0x7F {
+                return .invalid
+            }
+            if !seenSpace {
+                if b == 0x20 {
+                    if i == 0 { return .invalid }
+                    seenSpace = true
+                } else if i >= 32 || !isHttpTokenByte(b) {
+                    return .invalid
+                }
+            }
+        }
+
+        guard let lfIdx = lineEnd else {
+            return data.count < maxPeekBytes ? .needMore : .invalid
+        }
+        var lineBytes = bytes[..<lfIdx]
+        if lineBytes.last == 0x0D {
+            lineBytes = lineBytes.dropLast()
+        }
+        guard let line = String(bytes: lineBytes, encoding: .isoLatin1) else {
+            return .invalid
+        }
+        let parts = line.split(separator: " ", omittingEmptySubsequences: false)
+        guard parts.count == 3 else {
+            return .invalid
+        }
+        let method = String(parts[0])
+        let target = parts[1]
+        let version = parts[2]
+        guard !method.isEmpty,
+              method.count <= 32,
+              method.utf8.allSatisfy(isHttpTokenByte),
+              !target.isEmpty,
+              version == "HTTP/1.1" || version == "HTTP/1.0" else {
+            return .invalid
+        }
+        return .valid(method: method)
     }
 
     static func parseTLSClientHelloSNI(from data: Data) -> SniffResult {
@@ -147,33 +224,31 @@ enum ProtocolSniffer {
     }
 
     static func parseHTTPHostHeader(from data: Data) -> SniffResult {
+        switch classifyHttpRequestLine(from: data) {
+        case .invalid:
+            return .notDetected
+        case .needMore:
+            return .needMoreData
+        case .valid:
+            break
+        }
+
         guard let text = String(data: data, encoding: .isoLatin1) else {
             return .notDetected
         }
 
-        // Check whether the buffer starts with (or is a valid prefix of) an HTTP/1.x request method.
-        var matchesMethod = false
-        var matchesPrefix = false
-        for method in httpMethods {
-            if text.hasPrefix(method) {
-                matchesMethod = true
-                break
-            }
-            if text.count < method.count && method.hasPrefix(text) {
-                matchesPrefix = true
-            }
-        }
-        if !matchesMethod {
-            return matchesPrefix && data.count < maxPeekBytes ? .needMoreData : .notDetected
-        }
-
         // Scan HTTP header lines using Unicode scalars so `\r\n` is never treated as a single
-        // grapheme cluster that misses `\n` splitting.
+        // grapheme cluster that misses `\n` splitting. Never inspect an incomplete trailing line
+        // that has not yet received its terminating `\n` across a TCP segment boundary.
         let scalarLines = text.unicodeScalars.split(separator: "\n", omittingEmptySubsequences: false)
+        let endsWithNewline = text.unicodeScalars.last == "\n"
         let reachedHeaderEnd = text.contains("\r\n\r\n") || text.contains("\n\n")
         for (idx, rawScalars) in scalarLines.enumerated() {
             if idx == 0 {
                 continue // request line
+            }
+            if idx == scalarLines.count - 1 && !endsWithNewline {
+                break
             }
             var line = String(rawScalars)
             if line.hasSuffix("\r") {

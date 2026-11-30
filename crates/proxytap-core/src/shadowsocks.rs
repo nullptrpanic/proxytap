@@ -5,6 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -121,6 +122,87 @@ pub enum ShadowsocksError {
 }
 
 const HALF_CLOSE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const FLAG_READ_EOF: u8 = 1 << 0;
+const FLAG_WRITE_SHUTDOWN: u8 = 1 << 1;
+
+/// Shared half-close state observed outside `CancellableStream` so the connection task can
+/// enforce `HALF_CLOSE_IDLE_TIMEOUT` and `CancellationToken` even when `copy_bidirectional`
+/// stops polling the client half (e.g. client sent FIN while upstream remains completely silent).
+#[derive(Default)]
+struct HalfCloseMonitor {
+    flags: AtomicU8,
+    activity: AtomicU64,
+    changed: tokio::sync::Notify,
+}
+
+impl HalfCloseMonitor {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn is_half_closed(&self) -> bool {
+        let f = self.flags.load(Ordering::Acquire);
+        (f & FLAG_READ_EOF != 0) != (f & FLAG_WRITE_SHUTDOWN != 0)
+    }
+
+    fn mark_read_eof(&self) {
+        let prev = self.flags.fetch_or(FLAG_READ_EOF, Ordering::AcqRel);
+        if prev & FLAG_READ_EOF == 0 {
+            self.activity.fetch_add(1, Ordering::AcqRel);
+            self.changed.notify_one();
+        }
+    }
+
+    fn mark_write_shutdown(&self) {
+        let prev = self.flags.fetch_or(FLAG_WRITE_SHUTDOWN, Ordering::AcqRel);
+        if prev & FLAG_WRITE_SHUTDOWN == 0 {
+            self.activity.fetch_add(1, Ordering::AcqRel);
+            self.changed.notify_one();
+        }
+    }
+
+    fn record_activity(&self) {
+        self.activity.fetch_add(1, Ordering::AcqRel);
+        self.changed.notify_one();
+    }
+
+    async fn wait_for_idle_timeout(&self, timeout: Duration) {
+        loop {
+            let notified = self.changed.notified();
+            if !self.is_half_closed() {
+                notified.await;
+                continue;
+            }
+            let seq = self.activity.load(Ordering::Acquire);
+            tokio::select! {
+                _ = tokio::time::sleep(timeout) => {
+                    if self.is_half_closed() && self.activity.load(Ordering::Acquire) == seq {
+                        return;
+                    }
+                }
+                _ = notified => {}
+            }
+        }
+    }
+}
+
+async fn drive_with_cancellable_guard<F>(
+    cancel: CancellationToken,
+    monitor: Arc<HalfCloseMonitor>,
+    half_close_timeout: Duration,
+    fut: F,
+) -> Result<(), String>
+where
+    F: Future<Output = Result<(), String>>,
+{
+    tokio::select! {
+        res = fut => res,
+        _ = cancel.cancelled() => Err("local proxy stopped".to_string()),
+        _ = monitor.wait_for_idle_timeout(half_close_timeout) => {
+            Err("half-closed tunnel idle timeout".to_string())
+        }
+    }
+}
 
 /// Wraps an accepted client TCP stream so:
 /// 1. Cancelling `conn_cancel` immediately wakes and aborts both plain HTTP connections and
@@ -132,6 +214,7 @@ struct CancellableStream<S> {
     inner: S,
     cancel: CancellationToken,
     cancelled: Pin<Box<WaitForCancellationFutureOwned>>,
+    monitor: Arc<HalfCloseMonitor>,
     half_close_timeout: Duration,
     read_eof: bool,
     write_shutdown: bool,
@@ -139,13 +222,14 @@ struct CancellableStream<S> {
 }
 
 impl<S> CancellableStream<S> {
-    fn new(inner: S, cancel: CancellationToken) -> Self {
-        Self::with_half_close_timeout(inner, cancel, HALF_CLOSE_IDLE_TIMEOUT)
+    fn new(inner: S, cancel: CancellationToken, monitor: Arc<HalfCloseMonitor>) -> Self {
+        Self::with_half_close_timeout(inner, cancel, monitor, HALF_CLOSE_IDLE_TIMEOUT)
     }
 
     fn with_half_close_timeout(
         inner: S,
         cancel: CancellationToken,
+        monitor: Arc<HalfCloseMonitor>,
         half_close_timeout: Duration,
     ) -> Self {
         let cancelled = Box::pin(cancel.clone().cancelled_owned());
@@ -153,6 +237,7 @@ impl<S> CancellableStream<S> {
             inner,
             cancel,
             cancelled,
+            monitor,
             half_close_timeout,
             read_eof: false,
             write_shutdown: false,
@@ -212,9 +297,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for CancellableStream<S> {
             if had_capacity && read_bytes == 0 {
                 if !self.read_eof {
                     self.read_eof = true;
+                    self.monitor.mark_read_eof();
                     self.arm_or_reset_half_close_timer();
                 }
             } else if read_bytes > 0 && self.write_shutdown {
+                self.monitor.record_activity();
                 self.arm_or_reset_half_close_timer();
             }
         }
@@ -239,6 +326,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CancellableStream<S> {
             && *n > 0
             && self.read_eof
         {
+            self.monitor.record_activity();
             self.arm_or_reset_half_close_timer();
         }
         res
@@ -263,6 +351,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CancellableStream<S> {
             && !self.write_shutdown
         {
             self.write_shutdown = true;
+            self.monitor.mark_write_shutdown();
             self.arm_or_reset_half_close_timer();
         }
         res
@@ -343,7 +432,6 @@ impl ShadowsocksHttpServer {
 
         let listener = TcpListener::bind(bind_addr).await?;
         let local_addr = listener.local_addr()?;
-        let local_http_port = local_addr.port();
         let handler = HttpConnectionHandler::new(
             Arc::clone(&context),
             balancer.clone(),
@@ -371,17 +459,29 @@ impl ShadowsocksHttpServer {
                                 let conn_dns = Arc::clone(&dns_cache);
                                 let per_conn_cancel = loop_conn_cancel.clone();
                                 tokio::spawn(async move {
-                                    let wrapped = CancellableStream::new(stream, per_conn_cancel.clone());
-                                    if let Err(err) = serve_http_or_mitm_connection(
+                                    let monitor = HalfCloseMonitor::new();
+                                    let wrapped = CancellableStream::new(
+                                        stream,
+                                        per_conn_cancel.clone(),
+                                        Arc::clone(&monitor),
+                                    );
+                                    let conn_fut = serve_http_or_mitm_connection(
                                         wrapped,
                                         peer_addr,
-                                        local_http_port,
+                                        local_addr,
                                         conn_handler,
                                         conn_ctx,
                                         conn_balancer,
                                         conn_mitm,
                                         conn_reporter,
                                         conn_dns,
+                                        per_conn_cancel.clone(),
+                                    );
+                                    if let Err(err) = drive_with_cancellable_guard(
+                                        per_conn_cancel.clone(),
+                                        monitor,
+                                        HALF_CLOSE_IDLE_TIMEOUT,
+                                        conn_fut,
                                     )
                                     .await
                                         && !per_conn_cancel.is_cancelled()
@@ -494,6 +594,7 @@ mod tests {
         let mut wrapped = CancellableStream::with_half_close_timeout(
             server_end,
             CancellationToken::new(),
+            HalfCloseMonitor::new(),
             Duration::from_millis(60),
         );
 
@@ -513,6 +614,7 @@ mod tests {
         let mut wrapped = CancellableStream::with_half_close_timeout(
             server_end,
             CancellationToken::new(),
+            HalfCloseMonitor::new(),
             Duration::from_millis(120),
         );
 
@@ -542,5 +644,74 @@ mod tests {
             .expect("active half-close upload must complete cleanly");
         writer.await.unwrap();
         assert_eq!(received, b"part1part2part3");
+    }
+
+    #[tokio::test]
+    async fn drive_guard_reaps_client_fin_silent_upstream_and_honors_cancellation() {
+        // Case 1: Client sends FIN, upstream stays open & silent forever. `copy_bidirectional`
+        // stops polling the client stream altogether, yet `drive_with_cancellable_guard` MUST
+        // reap the stalled half-closed tunnel promptly.
+        let (proxy_client, mut client) = tokio::io::duplex(256);
+        let (mut proxy_upstream, _silent_upstream) = tokio::io::duplex(256);
+        let monitor = HalfCloseMonitor::new();
+        let cancel = CancellationToken::new();
+        let mut wrapped = CancellableStream::with_half_close_timeout(
+            proxy_client,
+            cancel.clone(),
+            Arc::clone(&monitor),
+            Duration::from_millis(70),
+        );
+
+        client.shutdown().await.unwrap();
+        let res = tokio::time::timeout(
+            Duration::from_secs(1),
+            drive_with_cancellable_guard(cancel, monitor, Duration::from_millis(70), async move {
+                tokio::io::copy_bidirectional(&mut wrapped, &mut proxy_upstream)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }),
+        )
+        .await
+        .expect("half-closed copy_bidirectional must be reaped promptly");
+        assert!(
+            res.as_ref()
+                .is_err_and(|m| m.contains("half-closed tunnel idle timeout")),
+            "unexpected result: {res:?}"
+        );
+
+        // Case 2: Cancellation aborts a client-FIN + silent-upstream tunnel immediately.
+        let (proxy_client2, mut client2) = tokio::io::duplex(256);
+        let (mut proxy_upstream2, _silent_upstream2) = tokio::io::duplex(256);
+        let monitor2 = HalfCloseMonitor::new();
+        let cancel2 = CancellationToken::new();
+        let mut wrapped2 = CancellableStream::with_half_close_timeout(
+            proxy_client2,
+            cancel2.clone(),
+            Arc::clone(&monitor2),
+            Duration::from_secs(60),
+        );
+        client2.shutdown().await.unwrap();
+        let cancel_trigger = cancel2.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            cancel_trigger.cancel();
+        });
+        let res2 = tokio::time::timeout(
+            Duration::from_secs(1),
+            drive_with_cancellable_guard(cancel2, monitor2, Duration::from_secs(60), async move {
+                tokio::io::copy_bidirectional(&mut wrapped2, &mut proxy_upstream2)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }),
+        )
+        .await
+        .expect("cancellation must abort stalled half-closed copy_bidirectional promptly");
+        assert!(
+            res2.as_ref()
+                .is_err_and(|m| m.contains("local proxy stopped")),
+            "unexpected cancel result: {res2:?}"
+        );
     }
 }

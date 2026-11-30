@@ -1,16 +1,19 @@
+use std::collections::HashSet;
 use std::net::IpAddr;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::Input;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::{Disableable, Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use proxytap_mitm::{
-    CaTrustStatus, MitmConfig, MitmFlowContext, MitmMatchOrigin, MitmMatchResult, MitmRule,
-    MitmRuleAction, compute_wildcard_cert_plan, evaluate_mitm,
+    CaTrustStatus, HeaderRewriteAction, HeaderRewriteOp, HeaderRewritePlan, HeaderRewriteTarget,
+    HeaderValidationError, MitmConfig, MitmFlowContext, MitmMatchOrigin, MitmMatchResult, MitmRule,
+    MitmRuleAction, compute_wildcard_cert_plan, evaluate_header_rewrite, evaluate_mitm,
+    validate_header_action,
 };
 use proxytap_transparent::{HostTokenKind, classify_host_token, validate_app_token};
 use proxytap_tray::config::AppLanguage;
@@ -20,8 +23,7 @@ use crate::platform::{show_hud_toast, write_clipboard};
 
 use super::i18n::{format_controller_error, tr};
 use super::prefs_transparent::{
-    count_chip, field_label, hit_badge, soft_badge, summary_card, toolbar_action_btn,
-    toolbar_icon_btn,
+    count_chip, field_label, hit_badge, soft_badge, summary_card, toolbar_icon_btn,
 };
 use super::prefs_view::PrefsView;
 use super::tag_input::{
@@ -29,8 +31,8 @@ use super::tag_input::{
     model_tokens_from_chips, render_tag_input_box, summarize_chips,
 };
 use super::theme::{
-    elevated_card_bg, section_card_bg, segmented_active_bg, segmented_track_bg, soft_border,
-    soft_pill_bg, success_color, warning_color,
+    danger_color, elevated_card_bg, section_card_bg, segmented_active_bg, segmented_track_bg,
+    soft_border, soft_pill_bg, success_color, warning_color,
 };
 use super::window_shell::restore_window_focus;
 
@@ -38,6 +40,12 @@ use super::window_shell::restore_window_focus;
 pub enum MitmSubTab {
     Rules,
     Ca,
+}
+
+pub(super) struct RewriteActionInputs {
+    pub name: Entity<InputState>,
+    pub value: Entity<InputState>,
+    pub _subs: Vec<Subscription>,
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +56,7 @@ pub struct MitmRuleDraft {
     pub apps: Vec<String>,
     pub hosts: Vec<String>,
     pub action: MitmRuleAction,
+    pub header_rewrites: Vec<HeaderRewriteAction>,
 }
 
 impl MitmRuleDraft {
@@ -59,6 +68,7 @@ impl MitmRuleDraft {
             apps: chips_from_model_tokens(rule.apps),
             hosts: chips_from_model_tokens(rule.hosts),
             action: rule.action,
+            header_rewrites: rule.header_rewrites,
         }
     }
 
@@ -71,6 +81,13 @@ impl MitmRuleDraft {
         }
     }
 
+    pub fn active_rewrite_count(&self) -> usize {
+        self.header_rewrites
+            .iter()
+            .filter(|a| a.is_active_and_valid())
+            .count()
+    }
+
     pub fn to_model(&self, lang: AppLanguage) -> MitmRule {
         MitmRule {
             id: self.id.clone(),
@@ -79,8 +96,27 @@ impl MitmRuleDraft {
             apps: model_tokens_from_chips(&self.apps),
             hosts: model_tokens_from_chips(&self.hosts),
             action: self.action,
+            header_rewrites: self
+                .header_rewrites
+                .iter()
+                .map(|a| HeaderRewriteAction {
+                    id: a.id.clone(),
+                    enabled: a.enabled,
+                    target: a.target,
+                    op: a.op,
+                    name: a.name.trim().to_string(),
+                    value: a.value.clone(),
+                })
+                .collect(),
         }
     }
+}
+
+struct MitmRuleSimulation {
+    is_plain_http: bool,
+    mitm: MitmMatchResult,
+    cert_cn: Option<String>,
+    rewrite: HeaderRewritePlan,
 }
 
 impl PrefsView {
@@ -109,6 +145,17 @@ impl PrefsView {
         let pending_name = self.mitm_rule_name_input.read(cx).value().to_string();
         let pending_hosts = self.mitm_rule_hosts_input.read(cx).value().to_string();
         let pending_apps = self.mitm_rule_apps_input.read(cx).value().to_string();
+        let rewrite_vals: Vec<(String, String, String)> = self
+            .mitm_rewrite_inputs
+            .iter()
+            .map(|(aid, inp)| {
+                (
+                    aid.clone(),
+                    inp.name.read(cx).value().to_string(),
+                    inp.value.read(cx).value().to_string(),
+                )
+            })
+            .collect();
 
         if let Some(idx) = self.selected_mitm_rule_index()
             && let Some(rule) = self.mitm_rules.get_mut(idx)
@@ -116,6 +163,12 @@ impl PrefsView {
             rule.name = pending_name;
             commit_tag_tokens(&mut rule.hosts, &pending_hosts);
             commit_tag_tokens(&mut rule.apps, &pending_apps);
+            for (aid, hname, hval) in rewrite_vals {
+                if let Some(act) = rule.header_rewrites.iter_mut().find(|a| a.id == aid) {
+                    act.name = hname;
+                    act.value = hval;
+                }
+            }
         }
 
         let prev = self.mitm_syncing_inputs;
@@ -129,6 +182,120 @@ impl PrefsView {
                 .update(cx, |s, cx| s.set_value("", window, cx));
         }
         self.mitm_syncing_inputs = prev;
+    }
+
+    fn sync_selected_mitm_rewrite_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.language;
+        let actions: Vec<HeaderRewriteAction> = self
+            .selected_mitm_rule_index()
+            .and_then(|i| self.mitm_rules.get(i))
+            .map(|r| r.header_rewrites.clone())
+            .unwrap_or_default();
+
+        let keep_ids: HashSet<&str> = actions.iter().map(|a| a.id.as_str()).collect();
+        self.mitm_rewrite_inputs
+            .retain(|id, _| keep_ids.contains(id.as_str()));
+
+        let prev = self.mitm_syncing_inputs;
+        self.mitm_syncing_inputs = true;
+        for act in actions {
+            if self.mitm_rewrite_inputs.contains_key(&act.id) {
+                continue;
+            }
+            let init_name = act.name.clone();
+            let init_val = act.value.clone();
+            let val_ph = rewrite_value_placeholder(act.op, lang);
+            let name_input = cx.new(|cx| {
+                let mut s =
+                    InputState::new(window, cx).placeholder(tr(lang, "Header 名称", "Header Name"));
+                s.set_value(init_name, window, cx);
+                s
+            });
+            let value_input = cx.new(|cx| {
+                let mut s = InputState::new(window, cx).placeholder(val_ph);
+                s.set_value(init_val, window, cx);
+                s
+            });
+
+            let aid_name = act.id.clone();
+            let sub_name = cx.subscribe_in(
+                &name_input,
+                window,
+                move |this, input, event: &InputEvent, _window, cx| {
+                    if matches!(event, InputEvent::Change) && !this.mitm_syncing_inputs {
+                        let val = input.read(cx).value().to_string();
+                        if let Some(rule) = this.selected_mitm_rule_mut()
+                            && let Some(a) =
+                                rule.header_rewrites.iter_mut().find(|a| a.id == aid_name)
+                        {
+                            a.name = val;
+                            cx.notify();
+                        }
+                    }
+                },
+            );
+
+            let aid_val = act.id.clone();
+            let sub_val = cx.subscribe_in(
+                &value_input,
+                window,
+                move |this, input, event: &InputEvent, _window, cx| {
+                    if matches!(event, InputEvent::Change) && !this.mitm_syncing_inputs {
+                        let val = input.read(cx).value().to_string();
+                        if let Some(rule) = this.selected_mitm_rule_mut()
+                            && let Some(a) =
+                                rule.header_rewrites.iter_mut().find(|a| a.id == aid_val)
+                        {
+                            a.value = val;
+                            cx.notify();
+                        }
+                    }
+                },
+            );
+
+            self.mitm_rewrite_inputs.insert(
+                act.id,
+                RewriteActionInputs {
+                    name: name_input,
+                    value: value_input,
+                    _subs: vec![sub_name, sub_val],
+                },
+            );
+        }
+        self.mitm_syncing_inputs = prev;
+    }
+
+    fn add_mitm_rewrite_action(
+        &mut self,
+        target: HeaderRewriteTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(rule) = self.selected_mitm_rule_mut() {
+            rule.header_rewrites.push(HeaderRewriteAction {
+                id: format!("rw-{}", Uuid::new_v4()),
+                enabled: true,
+                target,
+                op: HeaderRewriteOp::Set,
+                name: String::new(),
+                value: String::new(),
+            });
+            self.sync_selected_mitm_rewrite_inputs(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn remove_mitm_rewrite_action(
+        &mut self,
+        action_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(rule) = self.selected_mitm_rule_mut() {
+            rule.header_rewrites.retain(|a| a.id != action_id);
+            self.sync_selected_mitm_rewrite_inputs(window, cx);
+            cx.notify();
+        }
     }
 
     pub(super) fn load_selected_mitm_rule_into_inputs(
@@ -153,6 +320,8 @@ impl PrefsView {
         }
 
         self.mitm_syncing_inputs = prev;
+        self.mitm_rewrite_inputs.clear();
+        self.sync_selected_mitm_rewrite_inputs(window, cx);
     }
 
     fn select_mitm_rule(&mut self, rule_id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -174,12 +343,13 @@ impl PrefsView {
             AppLanguage::Zh => format!("中间人规则 {num}"),
             AppLanguage::En => format!("MITM Rule {num}"),
         };
-        // Insert before a trailing catch-all `*` rule if one exists so new rules take effect immediately.
+        // Insert before a trailing catch-all (`*` or empty hosts) rule if one exists so new rules take effect immediately.
         let insert_idx = self
             .mitm_rules
             .last()
             .filter(|last| {
-                last.hosts.len() == 1 && last.hosts[0].trim() == "*" && last.apps.is_empty()
+                (last.hosts.is_empty() || (last.hosts.len() == 1 && last.hosts[0].trim() == "*"))
+                    && last.apps.is_empty()
             })
             .map(|_| self.mitm_rules.len() - 1)
             .unwrap_or(self.mitm_rules.len());
@@ -192,6 +362,7 @@ impl PrefsView {
                 apps: Vec::new(),
                 hosts: vec!["*.example.com".to_string()],
                 action: MitmRuleAction::Decrypt,
+                header_rewrites: Vec::new(),
             },
         );
         self.mitm_selected_rule_id = Some(id);
@@ -297,6 +468,14 @@ impl PrefsView {
                     });
                 }
             }
+            for action in &rule.header_rewrites {
+                if !action.enabled {
+                    continue;
+                }
+                if let Err(err) = validate_header_action(action) {
+                    return Err(format_header_validation_error(idx + 1, &label, err, lang));
+                }
+            }
             rules.push(rule.to_model(lang));
         }
         Ok(MitmConfig {
@@ -351,7 +530,7 @@ impl PrefsView {
         .detach();
     }
 
-    fn simulate_mitm_match(&self, cx: &App) -> (MitmMatchResult, Option<String>) {
+    fn simulate_mitm_match(&self, cx: &App) -> MitmRuleSimulation {
         let lang = self.language;
         let cfg = self.build_preview_mitm_config(lang);
 
@@ -366,17 +545,13 @@ impl PrefsView {
             }
         }
 
-        let raw_host = self
+        let raw_input = self
             .mitm_test_host_input
             .read(cx)
             .value()
             .trim()
             .to_string();
-        let effective_host = if raw_host.is_empty() {
-            "www.google.com".to_string()
-        } else {
-            raw_host
-        };
+        let (is_plain_http, effective_host) = parse_test_scheme_and_host(&raw_input);
         let stripped_host = effective_host
             .strip_prefix('[')
             .and_then(|s| s.strip_suffix(']'))
@@ -387,21 +562,24 @@ impl PrefsView {
             (Some(effective_host.clone()), None)
         };
 
-        let result = evaluate_mitm(
-            &cfg,
-            &MitmFlowContext {
-                pid: None,
-                app_identities,
-                hostname,
-                remote_ip,
-                enforce_app_filter: !raw_app.is_empty(),
-            },
-            0,
-        );
-        let cert_cn = result
-            .decrypt
+        let flow = MitmFlowContext {
+            pid: None,
+            app_identities,
+            hostname,
+            remote_ip,
+            enforce_app_filter: !raw_app.is_empty(),
+        };
+        let mitm = evaluate_mitm(&cfg, &flow, 0);
+        let rewrite = evaluate_header_rewrite(&cfg, &flow, 0);
+        let cert_cn = (!is_plain_http && mitm.decrypt)
             .then(|| compute_wildcard_cert_plan(&effective_host).common_name);
-        (result, cert_cn)
+
+        MitmRuleSimulation {
+            is_plain_http,
+            mitm,
+            cert_cn,
+            rewrite,
+        }
     }
 
     pub(super) fn render_mitm_tab(
@@ -477,7 +655,7 @@ impl PrefsView {
                                         this.mitm_sub_tab = MitmSubTab::Rules;
                                         cx.notify();
                                     }))
-                                    .child(tr(lang, "解密规则", "Decryption Rules"))
+                                    .child(tr(lang, "规则", "Rules"))
                                     .child(count_chip(self.mitm_rules.len(), is_dark, theme)),
                             )
                             .child(
@@ -593,18 +771,18 @@ impl PrefsView {
                                         cx.notify();
                                     }))
                                     .child(Icon::new(LucideIcon::FlaskConical).size(px(12.5)))
-                                    .child(tr(lang, "解密测试器", "Tester")),
+                                    .child(tr(lang, "规则测试器", "Tester")),
                             ),
                     ),
             )
-            // Collapsible Decryption Tester Bar
-            .when_some(sim_result.as_ref(), |el, (res, cert_cn)| {
-                el.child(self.render_mitm_tester_bar(res, cert_cn.as_deref(), lang, theme))
+            // Collapsible Unified Rule Tester Bar (Decryption + Header Rewrite)
+            .when_some(sim_result.as_ref(), |el, sim| {
+                el.child(self.render_mitm_tester_bar(sim, ca_trusted, lang, theme))
             })
             // Active Sub-Tab Body
             .child(if is_rules {
                 self.render_mitm_rules_view(
-                    sim_result.as_ref().map(|(r, _)| r),
+                    sim_result.as_ref(),
                     ca_trusted,
                     lang,
                     theme,
@@ -619,23 +797,38 @@ impl PrefsView {
 
     fn render_mitm_tester_bar(
         &self,
-        res: &MitmMatchResult,
-        cert_cn: Option<&str>,
+        sim: &MitmRuleSimulation,
+        ca_trusted: bool,
         lang: AppLanguage,
         theme: &gpui_kit::component::Theme,
     ) -> Div {
         let is_dark = theme.is_dark();
         let green = success_color(is_dark);
         let amber = warning_color(is_dark);
+        let red = danger_color(is_dark);
 
-        let matched_name = match &res.origin {
-            MitmMatchOrigin::Disabled => tr(lang, "总开关已关闭", "Master Switch Off").to_string(),
-            MitmMatchOrigin::SelfProcess => {
-                tr(lang, "ProxyTap 自身进程", "ProxyTap Self Process").to_string()
+        let matched_name = if let (Some(idx), Some(name)) = (
+            sim.rewrite.matched_rule_index,
+            sim.rewrite.matched_rule_name.as_deref(),
+        ) {
+            format!("#{} {name}", idx + 1)
+        } else if sim.is_plain_http {
+            match &sim.mitm.origin {
+                MitmMatchOrigin::SelfProcess => {
+                    tr(lang, "ProxyTap 自身进程", "ProxyTap Self Process").to_string()
+                }
+                _ => tr(lang, "未命中改写规则", "No Rewrite Rule Matched").to_string(),
             }
-            MitmMatchOrigin::CustomRule { index, name, .. } => format!("#{} {name}", index + 1),
-            MitmMatchOrigin::NoMatch => {
-                tr(lang, "未命中规则（不解密）", "No Rule Matched").to_string()
+        } else {
+            match &sim.mitm.origin {
+                MitmMatchOrigin::Disabled => {
+                    tr(lang, "总开关已关闭", "Master Switch Off").to_string()
+                }
+                MitmMatchOrigin::SelfProcess => {
+                    tr(lang, "ProxyTap 自身进程", "ProxyTap Self Process").to_string()
+                }
+                MitmMatchOrigin::CustomRule { index, name, .. } => format!("#{} {name}", index + 1),
+                MitmMatchOrigin::NoMatch => tr(lang, "未命中规则", "No Rule Matched").to_string(),
             }
         };
 
@@ -643,6 +836,112 @@ impl PrefsView {
             AppLanguage::Zh => format!("命中「{matched_name}」"),
             AppLanguage::En => format!("Matched \"{matched_name}\""),
         };
+
+        let can_rewrite = if sim.is_plain_http {
+            !sim.rewrite.is_empty()
+        } else {
+            sim.mitm.decrypt && ca_trusted && !sim.rewrite.is_empty()
+        };
+
+        let status_badge = if sim.is_plain_http {
+            div()
+                .flex_shrink_0()
+                .px_2()
+                .py_0p5()
+                .rounded_full()
+                .bg(theme.primary.opacity(0.14))
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.primary)
+                .child(if can_rewrite {
+                    tr(lang, "明文 HTTP · 直接改写", "Plain HTTP · Rewrite")
+                } else {
+                    tr(lang, "明文 HTTP · 原样转发", "Plain HTTP · Pass-through")
+                })
+                .into_any_element()
+        } else if sim.mitm.decrypt && ca_trusted {
+            div()
+                .flex_shrink_0()
+                .px_2()
+                .py_0p5()
+                .rounded_full()
+                .bg(amber.opacity(0.15))
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(amber)
+                .child(Icon::new(LucideIcon::LockOpen).size(px(10.5)))
+                .child(if can_rewrite {
+                    tr(lang, "HTTPS 解密 + 改写", "HTTPS Decrypt + Rewrite")
+                } else {
+                    tr(lang, "解密 (MITM)", "Decrypt")
+                })
+                .into_any_element()
+        } else {
+            div()
+                .flex_shrink_0()
+                .px_2()
+                .py_0p5()
+                .rounded_full()
+                .bg(green.opacity(0.13))
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(green)
+                .child(Icon::new(LucideIcon::Lock).size(px(10.5)))
+                .child(if !self.mitm_enabled {
+                    tr(lang, "MITM 未开 · HTTPS 透传", "MITM Off · HTTPS Bypass")
+                } else if !ca_trusted {
+                    tr(lang, "证书未信任 · HTTPS 透传", "CA Untrusted · Bypass")
+                } else {
+                    tr(lang, "HTTPS 原样透传", "HTTPS Bypass")
+                })
+                .into_any_element()
+        };
+
+        let mut op_badges: Vec<AnyElement> = Vec::new();
+        if can_rewrite {
+            for (prefix, ops) in [
+                ("Req", &sim.rewrite.request_ops),
+                ("Resp", &sim.rewrite.response_ops),
+            ] {
+                for op in ops {
+                    let (tag, color) = match op.op {
+                        HeaderRewriteOp::Set => ("SET", theme.primary),
+                        HeaderRewriteOp::Replace => ("EDIT", amber),
+                        HeaderRewriteOp::Append => ("APPEND", green),
+                        HeaderRewriteOp::Remove => ("DEL", red),
+                    };
+                    let desc = if op.op == HeaderRewriteOp::Remove {
+                        format!("{prefix} · {tag} {}", op.name)
+                    } else {
+                        let val_preview = if op.value.is_empty() {
+                            "(空)"
+                        } else {
+                            op.value.as_str()
+                        };
+                        format!("{prefix} · {tag} {}: {val_preview}", op.name)
+                    };
+                    op_badges.push(
+                        div()
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(5.))
+                            .bg(color.opacity(0.12))
+                            .font_family("Menlo")
+                            .text_size(px(10.5))
+                            .text_color(color)
+                            .child(desc)
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
 
         div()
             .flex_shrink_0()
@@ -652,107 +951,97 @@ impl PrefsView {
             .border_color(soft_border(is_dark))
             .bg(section_card_bg(is_dark))
             .flex()
-            .items_center()
-            .gap_2()
+            .flex_col()
+            .gap_1p5()
             .text_xs()
             .child(
                 div()
-                    .flex_shrink_0()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.muted_foreground)
-                    .child(tr(lang, "模拟解密：", "Test:")),
-            )
-            .child(
-                div()
-                    .w(px(140.))
-                    .flex_shrink_0()
-                    .child(Input::new(&self.mitm_test_app_input).small()),
-            )
-            .child(
-                div()
-                    .w(px(176.))
-                    .flex_shrink_0()
-                    .font_family("Menlo")
-                    .child(Input::new(&self.mitm_test_host_input).small()),
-            )
-            .child(
-                Icon::new(LucideIcon::ArrowRight)
-                    .size(px(12.))
-                    .text_color(theme.muted_foreground),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
                     .flex()
                     .items_center()
-                    .gap_1p5()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.muted_foreground)
+                            .child(tr(lang, "模拟请求：", "Test:")),
+                    )
+                    .child(
+                        div()
+                            .w(px(128.))
+                            .flex_shrink_0()
+                            .child(Input::new(&self.mitm_test_app_input).small()),
+                    )
+                    .child(
+                        div()
+                            .w(px(210.))
+                            .flex_shrink_0()
+                            .font_family("Menlo")
+                            .child(Input::new(&self.mitm_test_host_input).small()),
+                    )
+                    .child(
+                        Icon::new(LucideIcon::ArrowRight)
+                            .size(px(12.))
+                            .text_color(theme.muted_foreground),
+                    )
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(0.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.foreground)
-                            .truncate()
-                            .child(hit_label),
-                    )
-                    .child(if res.decrypt {
-                        div()
-                            .flex_shrink_0()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_full()
-                            .bg(amber.opacity(0.15))
                             .flex()
                             .items_center()
-                            .gap_1()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(amber)
-                            .child(Icon::new(LucideIcon::LockOpen).size(px(10.5)))
-                            .child(tr(lang, "解密 (MITM)", "Decrypt"))
-                            .into_any_element()
-                    } else {
-                        div()
-                            .flex_shrink_0()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_full()
-                            .bg(green.opacity(0.13))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(green)
-                            .child(Icon::new(LucideIcon::Lock).size(px(10.5)))
-                            .child(tr(lang, "原样透传", "Bypass"))
-                            .into_any_element()
-                    })
-                    .when_some(cert_cn, |el, cn| {
-                        let cert_text = match lang {
-                            AppLanguage::Zh => format!("签发 {cn} · 1天"),
-                            AppLanguage::En => format!("Cert {cn} · 1d"),
-                        };
-                        el.child(
-                            div()
-                                .flex_shrink_0()
-                                .font_family("Menlo")
-                                .text_size(px(10.5))
-                                .px_2()
-                                .py_0p5()
-                                .rounded_full()
-                                .bg(soft_pill_bg(is_dark))
-                                .text_color(theme.muted_foreground)
-                                .child(cert_text),
-                        )
-                    }),
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .truncate()
+                                    .child(hit_label),
+                            )
+                            .child(status_badge)
+                            .when_some(sim.cert_cn.as_deref(), |el, cn| {
+                                let cert_text = match lang {
+                                    AppLanguage::Zh => format!("签发 {cn} · 1天"),
+                                    AppLanguage::En => format!("Cert {cn} · 1d"),
+                                };
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family("Menlo")
+                                        .text_size(px(10.5))
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_full()
+                                        .bg(soft_pill_bg(is_dark))
+                                        .text_color(theme.muted_foreground)
+                                        .child(cert_text),
+                                )
+                            }),
+                    ),
             )
+            .when(!op_badges.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme.muted_foreground)
+                                .child(tr(lang, "Header 改写：", "Rewrites:")),
+                        )
+                        .children(op_badges),
+                )
+            })
     }
 
     fn render_mitm_rules_view(
         &self,
-        sim_result: Option<&MitmMatchResult>,
+        sim_result: Option<&MitmRuleSimulation>,
         ca_trusted: bool,
         lang: AppLanguage,
         theme: &gpui_kit::component::Theme,
@@ -769,10 +1058,20 @@ impl PrefsView {
             .trim()
             .to_ascii_lowercase();
 
-        let matched_custom_id = sim_result.and_then(|r| match &r.origin {
-            MitmMatchOrigin::CustomRule { id, .. } => Some(id.as_str()),
-            _ => None,
+        let matched_custom_id = sim_result.and_then(|s| {
+            s.rewrite
+                .matched_rule_id
+                .as_deref()
+                .or(match &s.mitm.origin {
+                    MitmMatchOrigin::CustomRule { id, .. } => Some(id.as_str()),
+                    _ => None,
+                })
         });
+
+        let has_any_enabled_rewrites = self
+            .mitm_rules
+            .iter()
+            .any(|r| r.enabled && r.active_rewrite_count() > 0);
 
         let sel_idx = self.selected_mitm_rule_index();
         let can_del = sel_idx.is_some();
@@ -787,11 +1086,18 @@ impl PrefsView {
 
         for (idx, rule) in self.mitm_rules.iter().enumerate() {
             if !q.is_empty() {
+                let rw_hay: String = rule
+                    .header_rewrites
+                    .iter()
+                    .map(|a| format!("{} {}", a.name, a.value))
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 let hay = format!(
-                    "{} {} {}",
+                    "{} {} {} {}",
                     rule.name,
                     rule.apps.join(" "),
-                    rule.hosts.join(" ")
+                    rule.hosts.join(" "),
+                    rw_hay,
                 )
                 .to_ascii_lowercase();
                 if !hay.contains(q.as_str()) {
@@ -803,6 +1109,7 @@ impl PrefsView {
             let selected = self.mitm_selected_rule_id.as_deref() == Some(rule.id.as_str());
             let hit = matched_custom_id == Some(rule.id.as_str());
             let is_decrypt = rule.action == MitmRuleAction::Decrypt;
+            let rw_count = rule.active_rewrite_count();
             let (badge_text, badge_color) = if is_decrypt {
                 (tr(lang, "解密", "Decrypt").to_string(), amber)
             } else {
@@ -900,7 +1207,21 @@ impl PrefsView {
                                         el.child(hit_badge(tr(lang, "命中", "Hit"), amber))
                                     }),
                             )
-                            .child(soft_badge(badge_text, badge_color)),
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .when(rw_count > 0, |el| {
+                                        let rw_label = match lang {
+                                            AppLanguage::Zh => format!("改写 {rw_count}"),
+                                            AppLanguage::En => format!("RW {rw_count}"),
+                                        };
+                                        el.child(soft_badge(rw_label, theme.primary))
+                                    })
+                                    .child(soft_badge(badge_text, badge_color)),
+                            ),
                     )
                     .child(
                         div()
@@ -928,8 +1249,8 @@ impl PrefsView {
                     .text_color(theme.muted_foreground)
                     .child(tr(
                         lang,
-                        "当前没有规则（默认全部原样透传）。点击左下角「新建」添加需要解密或跳过的规则。",
-                        "No rules configured (all traffic passes through). Click \"New\" below to add rules.",
+                        "当前没有规则（默认全部原样透传）。点击左下角「+」添加规则。",
+                        "No rules configured (all traffic passes through). Click \"+\" below to add rules.",
                     ))
                     .into_any_element(),
             );
@@ -976,8 +1297,8 @@ impl PrefsView {
                                         .truncate()
                                         .child(tr(
                                             lang,
-                                            "尚未信任 ProxyTap 根证书，需先信任根证书后中间人解密才能生效。",
-                                            "ProxyTap Root CA is not trusted yet. Trust the Root CA to enable MITM decryption.",
+                                            "尚未信任 ProxyTap 根证书：当前仅改写明文 http://，HTTPS 解密与改写需先信任根证书。",
+                                            "ProxyTap Root CA is not trusted yet: plain http:// rewrites still work, while HTTPS decryption & rewrite require trusting the Root CA.",
                                         )),
                                 ),
                         )
@@ -1001,6 +1322,39 @@ impl PrefsView {
                                     cx.notify();
                                 }))
                                 .child(tr(lang, "前往信任根证书 →", "Trust Root CA →")),
+                        ),
+                )
+            })
+            // Subtle HTTP-only info bar when MITM is OFF but Header Rewrites are configured
+            .when(!self.mitm_enabled && has_any_enabled_rewrites, |el| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .px_4()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(amber.opacity(0.30))
+                        .bg(amber.opacity(0.08))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(LucideIcon::Info)
+                                .size(px(13.5))
+                                .text_color(amber),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .truncate()
+                                .child(tr(
+                                    lang,
+                                    "当前未开启中间人 (MITM)：规则中的 Header 改写仍对全部命中的明文 http:// 生效；https:// 原样透传，需从托盘开启 MITM 后生效。",
+                                    "MITM is off: Header Rewrites still apply to all matching plain http:// traffic; https:// passes through untouched until MITM is enabled.",
+                                )),
                         ),
                 )
             })
@@ -1080,10 +1434,9 @@ impl PrefsView {
                                             .items_center()
                                             .gap_1()
                                             .child(
-                                                toolbar_action_btn(
+                                                toolbar_icon_btn(
                                                     "mitm-rule-add",
                                                     LucideIcon::Plus,
-                                                    tr(lang, "新建", "New"),
                                                     true,
                                                     is_dark,
                                                     theme,
@@ -1200,8 +1553,8 @@ impl PrefsView {
                 .text_color(theme.muted_foreground)
                 .child(tr(
                     lang,
-                    "请在左侧选择一条规则，或点击「新建」添加规则",
-                    "Select a rule on the left or click \"New\" to add one",
+                    "请在左侧选择一条规则，或点击左下角「+」添加规则",
+                    "Select a rule on the left or click \"+\" below to add one",
                 ));
         };
 
@@ -1210,6 +1563,8 @@ impl PrefsView {
         let rule_name_title = rule.display_name(lang);
         let host_chips = rule.hosts.clone();
         let app_chips = rule.apps.clone();
+        let header_rewrites = rule.header_rewrites.clone();
+        let ca_trusted = self.is_mitm_ca_trusted();
         let pick_prompt = tr(lang, "选择应用程序", "Choose Application");
 
         div()
@@ -1325,10 +1680,30 @@ impl PrefsView {
                                     .items_center()
                                     .justify_between()
                                     .gap_3()
-                                    .child(field_label(
-                                        tr(lang, "执行动作", "Action"),
-                                        theme,
-                                    ))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(field_label(
+                                                tr(
+                                                    lang,
+                                                    "执行动作（HTTPS 证书解密）",
+                                                    "Action (HTTPS Decryption)",
+                                                ),
+                                                theme,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(tr(
+                                                        lang,
+                                                        "明文 HTTP 不受此开关影响，命中规则且配置了改写即生效。",
+                                                        "Plain HTTP is unaffected: matching rules with rewrites always apply.",
+                                                    )),
+                                            ),
+                                    )
                                     .child(
                                         div()
                                             .flex_shrink_0()
@@ -1606,9 +1981,560 @@ impl PrefsView {
                                                 "Leave blank to match all apps (app name, process name, or Bundle ID).",
                                             )),
                                     ),
-                            ),
+                            )
+                            // Embedded Header Rewrite Section (Request & Response Headers)
+                            .child(self.render_mitm_header_rewrite_section(
+                                &header_rewrites,
+                                is_decrypt,
+                                ca_trusted,
+                                lang,
+                                theme,
+                                cx,
+                            )),
                     ),
             )
+    }
+
+    fn render_mitm_header_rewrite_section(
+        &self,
+        actions: &[HeaderRewriteAction],
+        is_decrypt: bool,
+        ca_trusted: bool,
+        lang: AppLanguage,
+        theme: &gpui_kit::component::Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let is_dark = theme.is_dark();
+        let green = success_color(is_dark);
+        let amber = warning_color(is_dark);
+
+        let (scope_text, scope_color) = if !is_decrypt {
+            (
+                tr(
+                    lang,
+                    "仅明文 HTTP 生效（HTTPS 跳过不解密）",
+                    "Plain HTTP only (HTTPS bypassed)",
+                ),
+                theme.muted_foreground,
+            )
+        } else if !self.mitm_enabled {
+            (
+                tr(
+                    lang,
+                    "当前未开 MITM：仅明文 HTTP 生效",
+                    "MITM off: plain HTTP only",
+                ),
+                amber,
+            )
+        } else if !ca_trusted {
+            (
+                tr(
+                    lang,
+                    "根证书未信任：仅明文 HTTP 生效",
+                    "CA untrusted: plain HTTP only",
+                ),
+                amber,
+            )
+        } else {
+            (
+                tr(
+                    lang,
+                    "明文 HTTP + 已解密 HTTPS 均生效",
+                    "Applies to HTTP + decrypted HTTPS",
+                ),
+                green,
+            )
+        };
+
+        let req_actions: Vec<&HeaderRewriteAction> = actions
+            .iter()
+            .filter(|a| a.target == HeaderRewriteTarget::Request)
+            .collect();
+        let resp_actions: Vec<&HeaderRewriteAction> = actions
+            .iter()
+            .filter(|a| a.target == HeaderRewriteTarget::Response)
+            .collect();
+
+        div()
+            .pt_1()
+            .flex()
+            .flex_col()
+            .gap_2p5()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(field_label(
+                                tr(
+                                    lang,
+                                    "Header 改写（HTTP / HTTPS）",
+                                    "Header Rewrite (HTTP / HTTPS)",
+                                ),
+                                theme,
+                            ))
+                            .child(count_chip(actions.len(), is_dark, theme)),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(scope_color.opacity(0.12))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(scope_color)
+                            .child(scope_text),
+                    ),
+            )
+            .child(self.render_header_rewrite_card(
+                HeaderRewriteTarget::Request,
+                tr(lang, "Request Headers（请求头）", "Request Headers"),
+                &req_actions,
+                theme.primary,
+                lang,
+                theme,
+                cx,
+            ))
+            .child(self.render_header_rewrite_card(
+                HeaderRewriteTarget::Response,
+                tr(lang, "Response Headers（响应头）", "Response Headers"),
+                &resp_actions,
+                theme.primary,
+                lang,
+                theme,
+                cx,
+            ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_header_rewrite_card(
+        &self,
+        target: HeaderRewriteTarget,
+        title: &'static str,
+        actions: &[&HeaderRewriteAction],
+        accent: Hsla,
+        lang: AppLanguage,
+        theme: &gpui_kit::component::Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let is_dark = theme.is_dark();
+        let green = success_color(is_dark);
+        let amber = warning_color(is_dark);
+        let red = danger_color(is_dark);
+        let target_tag = match target {
+            HeaderRewriteTarget::Request => "req",
+            HeaderRewriteTarget::Response => "resp",
+        };
+
+        let mut rows: Vec<AnyElement> = Vec::new();
+        if actions.is_empty() {
+            rows.push(
+                div()
+                    .px_3p5()
+                    .py_2p5()
+                    .border_t_1()
+                    .border_color(soft_border(is_dark))
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(match target {
+                        HeaderRewriteTarget::Request => tr(
+                            lang,
+                            "暂无 Request Header 改写项，点击右侧「+ 添加」新增。",
+                            "No Request Header rewrites yet. Click \"+ Add\" to insert one.",
+                        ),
+                        HeaderRewriteTarget::Response => tr(
+                            lang,
+                            "暂无 Response Header 改写项，点击右侧「+ 添加」新增。",
+                            "No Response Header rewrites yet. Click \"+ Add\" to insert one.",
+                        ),
+                    })
+                    .into_any_element(),
+            );
+        } else {
+            for (row_idx, act) in actions.iter().enumerate() {
+                let Some(inputs) = self.mitm_rewrite_inputs.get(&act.id) else {
+                    continue;
+                };
+                let aid_cb = act.id.clone();
+                let aid_set = act.id.clone();
+                let aid_replace = act.id.clone();
+                let aid_append = act.id.clone();
+                let aid_rm = act.id.clone();
+                let aid_del = act.id.clone();
+
+                let is_set = act.op == HeaderRewriteOp::Set;
+                let is_replace = act.op == HeaderRewriteOp::Replace;
+                let is_append = act.op == HeaderRewriteOp::Append;
+                let is_del = act.op == HeaderRewriteOp::Remove;
+
+                let inline_err = if !act.name.trim().is_empty() || !act.value.is_empty() {
+                    validate_header_action(act)
+                        .err()
+                        .filter(|e| !matches!(e, HeaderValidationError::EmptyName))
+                        .map(|e| format_inline_header_error(e, lang))
+                } else {
+                    None
+                };
+
+                rows.push(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .border_t_1()
+                        .border_color(soft_border(is_dark))
+                        .when(!act.enabled, |el| el.opacity(0.5))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Checkbox::new((
+                                        SharedString::from(format!("mitm-rw-cb-{target_tag}")),
+                                        row_idx,
+                                    ))
+                                    .small()
+                                    .checked(act.enabled)
+                                    .on_click(cx.listener(
+                                        move |this, checked: &bool, _window, cx| {
+                                            if let Some(r) = this.selected_mitm_rule_mut()
+                                                && let Some(a) = r
+                                                    .header_rewrites
+                                                    .iter_mut()
+                                                    .find(|a| a.id == aid_cb)
+                                            {
+                                                a.enabled = *checked;
+                                                cx.notify();
+                                            }
+                                        },
+                                    )),
+                                )
+                                // 4-Way Operation Switcher: Set | Edit (if exists) | Append | Remove
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_0p5()
+                                        .p_0p5()
+                                        .rounded(px(6.))
+                                        .bg(segmented_track_bg(is_dark))
+                                        .text_size(px(11.))
+                                        .child(
+                                            div()
+                                                .id((
+                                                    SharedString::from(format!(
+                                                        "mitm-rw-set-{target_tag}"
+                                                    )),
+                                                    row_idx,
+                                                ))
+                                                .cursor_pointer()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded(px(4.))
+                                                .bg(if is_set {
+                                                    theme.primary.opacity(0.16)
+                                                } else {
+                                                    gpui_kit::transparent_black()
+                                                })
+                                                .text_color(if is_set {
+                                                    theme.primary
+                                                } else {
+                                                    theme.muted_foreground
+                                                })
+                                                .font_weight(if is_set {
+                                                    FontWeight::MEDIUM
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.set_mitm_rewrite_op(
+                                                            &aid_set,
+                                                            HeaderRewriteOp::Set,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(tr(lang, "设置", "Set")),
+                                        )
+                                        .child(
+                                            div()
+                                                .id((
+                                                    SharedString::from(format!(
+                                                        "mitm-rw-rep-{target_tag}"
+                                                    )),
+                                                    row_idx,
+                                                ))
+                                                .cursor_pointer()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded(px(4.))
+                                                .bg(if is_replace {
+                                                    amber.opacity(0.16)
+                                                } else {
+                                                    gpui_kit::transparent_black()
+                                                })
+                                                .text_color(if is_replace {
+                                                    amber
+                                                } else {
+                                                    theme.muted_foreground
+                                                })
+                                                .font_weight(if is_replace {
+                                                    FontWeight::MEDIUM
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.set_mitm_rewrite_op(
+                                                            &aid_replace,
+                                                            HeaderRewriteOp::Replace,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(tr(lang, "修改", "Edit")),
+                                        )
+                                        .child(
+                                            div()
+                                                .id((
+                                                    SharedString::from(format!(
+                                                        "mitm-rw-app-{target_tag}"
+                                                    )),
+                                                    row_idx,
+                                                ))
+                                                .cursor_pointer()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded(px(4.))
+                                                .bg(if is_append {
+                                                    green.opacity(0.16)
+                                                } else {
+                                                    gpui_kit::transparent_black()
+                                                })
+                                                .text_color(if is_append {
+                                                    green
+                                                } else {
+                                                    theme.muted_foreground
+                                                })
+                                                .font_weight(if is_append {
+                                                    FontWeight::MEDIUM
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.set_mitm_rewrite_op(
+                                                            &aid_append,
+                                                            HeaderRewriteOp::Append,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(tr(lang, "追加", "Append")),
+                                        )
+                                        .child(
+                                            div()
+                                                .id((
+                                                    SharedString::from(format!(
+                                                        "mitm-rw-rm-{target_tag}"
+                                                    )),
+                                                    row_idx,
+                                                ))
+                                                .cursor_pointer()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded(px(4.))
+                                                .bg(if is_del {
+                                                    red.opacity(0.16)
+                                                } else {
+                                                    gpui_kit::transparent_black()
+                                                })
+                                                .text_color(if is_del {
+                                                    red
+                                                } else {
+                                                    theme.muted_foreground
+                                                })
+                                                .font_weight(if is_del {
+                                                    FontWeight::MEDIUM
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.set_mitm_rewrite_op(
+                                                            &aid_rm,
+                                                            HeaderRewriteOp::Remove,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(tr(lang, "删除", "Del")),
+                                        ),
+                                )
+                                // Header Name Input
+                                .child(
+                                    div()
+                                        .w(px(154.))
+                                        .flex_shrink_0()
+                                        .font_family("Menlo")
+                                        .child(Input::new(&inputs.name).small()),
+                                )
+                                // Header Value Input (or Remove Explanation Box)
+                                .child(if is_del {
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .h(px(26.))
+                                        .px_2p5()
+                                        .rounded(px(6.))
+                                        .border_1()
+                                        .border_color(soft_border(is_dark))
+                                        .bg(section_card_bg(is_dark))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(11.))
+                                        .text_color(theme.muted_foreground)
+                                        .truncate()
+                                        .child(tr(
+                                            lang,
+                                            "删除所有同名 Header（不区分大小写）",
+                                            "Removes all matching headers",
+                                        ))
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .font_family("Menlo")
+                                        .child(Input::new(&inputs.value).small())
+                                        .into_any_element()
+                                })
+                                // Delete Row Button
+                                .child(
+                                    div()
+                                        .id((
+                                            SharedString::from(format!("mitm-rw-del-{target_tag}")),
+                                            row_idx,
+                                        ))
+                                        .cursor_pointer()
+                                        .w(px(24.))
+                                        .h(px(24.))
+                                        .flex_shrink_0()
+                                        .rounded(px(6.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_color(theme.muted_foreground)
+                                        .hover(move |s| s.bg(red.opacity(0.12)).text_color(red))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.remove_mitm_rewrite_action(
+                                                aid_del.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(Icon::new(LucideIcon::X).size(px(12.))),
+                                ),
+                        )
+                        .when_some(inline_err, |el, msg| {
+                            el.child(div().pl_6().text_size(px(11.)).text_color(red).child(msg))
+                        })
+                        .into_any_element(),
+                );
+            }
+        }
+
+        div()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(soft_border(is_dark))
+            .bg(elevated_card_bg(is_dark))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px_3p5()
+                    .py_2()
+                    .bg(section_card_bg(is_dark))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child(title),
+                            )
+                            .child(count_chip(actions.len(), is_dark, theme)),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("mitm-rw-add-{target_tag}")))
+                            .cursor_pointer()
+                            .px_2p5()
+                            .py_0p5()
+                            .rounded(px(6.))
+                            .bg(accent.opacity(0.13))
+                            .hover(move |s| s.bg(accent.opacity(0.22)))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(accent)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.add_mitm_rewrite_action(target, window, cx);
+                            }))
+                            .child(Icon::new(LucideIcon::Plus).size(px(11.)))
+                            .child(tr(lang, "添加", "Add")),
+                    ),
+            )
+            .children(rows)
+    }
+
+    fn set_mitm_rewrite_op(
+        &mut self,
+        action_id: &str,
+        op: HeaderRewriteOp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.language;
+        if let Some(rule) = self.selected_mitm_rule_mut()
+            && let Some(act) = rule.header_rewrites.iter_mut().find(|a| a.id == action_id)
+        {
+            act.op = op;
+            if let Some(inp) = self.mitm_rewrite_inputs.get(action_id) {
+                let ph = rewrite_value_placeholder(op, lang);
+                inp.value
+                    .update(cx, |s, cx| s.set_placeholder(ph, window, cx));
+            }
+            cx.notify();
+        }
     }
 
     /// Renders the 10-year Root CA management card.
@@ -1702,8 +2628,8 @@ impl PrefsView {
                                         .text_color(theme.foreground)
                                         .child(tr(
                                             lang,
-                                            "已勾选「开启中间人解密」，请先点击下方「一键安装并信任根证书」完成根证书信任，再点击「保存并生效」。",
-                                            "MITM Decryption is enabled. Click \"Install & Trust Root CA\" below first, then Save & Apply.",
+                                            "当前根证书尚未受系统信任，HTTPS 解密已暂停。请点击下方「一键安装并信任根证书」，再从菜单栏或抓包面板开启中间人解密。",
+                                            "Root CA is not trusted yet, so HTTPS decryption is paused. Click \"Install & Trust Root CA\" below, then enable MITM from the menu bar or Traffic Dashboard.",
                                         )),
                                 ),
                         )
@@ -1996,17 +2922,33 @@ impl PrefsView {
                                             })),
                                     ),
                             )
-                            // Local Path Footer Note
+                            // Node / Electron auto-sync note + Local Path Footer Note
                             .child(
                                 div()
                                     .pt_1()
                                     .border_t_1()
                                     .border_color(soft_border(is_dark))
-                                    .font_family("Menlo")
-                                    .text_size(px(11.))
-                                    .text_color(theme.muted_foreground)
-                                    .truncate()
-                                    .child(cert_path_display),
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(theme.muted_foreground)
+                                            .child(tr(
+                                                lang,
+                                                "开启 MITM 时会自动为新启动的 Node / Electron 应用同步会话级 CA 环境变量（保留已有自定义配置，关闭或退出后自动还原；已打开的应用需重启一次生效）。",
+                                                "Enabling MITM automatically syncs macOS session CA env vars for newly launched Node / Electron apps (preserves existing custom CAs and restores on disable/quit; restart already-open apps once).",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family("Menlo")
+                                            .text_size(px(11.))
+                                            .text_color(theme.muted_foreground)
+                                            .truncate()
+                                            .child(cert_path_display),
+                                    ),
                             ),
                     ),
             )
@@ -2021,11 +2963,17 @@ impl PrefsView {
         cx.notify();
 
         let ca = self.controller.mitm_ca();
+        let ctrl = std::sync::Arc::clone(&self.controller);
         let lang = self.language;
         cx.spawn_in(window, async move |weak, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { ca.install_and_trust_ca() })
+                .spawn(async move {
+                    let info = ca.install_and_trust_ca()?;
+                    let trusted = info.trust_status == CaTrustStatus::Trusted;
+                    ctrl.sync_mitm_ca_trust(trusted);
+                    Ok(info)
+                })
                 .await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 this.mitm_ca_busy = false;
@@ -2187,5 +3135,109 @@ impl PrefsView {
             });
         })
         .detach();
+    }
+}
+
+fn parse_test_scheme_and_host(raw: &str) -> (bool, String) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (false, "www.google.com".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (is_plain_http, after_scheme) = if lower.starts_with("http://") {
+        (true, &trimmed[7..])
+    } else if lower.starts_with("https://") {
+        (false, &trimmed[8..])
+    } else if lower.starts_with("ws://") {
+        (true, &trimmed[5..])
+    } else if lower.starts_with("wss://") {
+        (false, &trimmed[6..])
+    } else {
+        (false, trimmed)
+    };
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split_once(']')
+            .map(|(ipv6, _)| ipv6)
+            .unwrap_or(authority)
+    } else if let Some((h, p)) = authority.rsplit_once(':')
+        && !h.contains(':')
+        && p.parse::<u16>().is_ok()
+    {
+        h
+    } else {
+        authority
+    };
+    let effective = if host.is_empty() {
+        "www.google.com".to_string()
+    } else {
+        host.to_string()
+    };
+    (is_plain_http, effective)
+}
+
+fn rewrite_value_placeholder(op: HeaderRewriteOp, lang: AppLanguage) -> &'static str {
+    match op {
+        HeaderRewriteOp::Set => tr(
+            lang,
+            "值（无则新增，有则覆盖）",
+            "Value (insert or overwrite)",
+        ),
+        HeaderRewriteOp::Replace => tr(
+            lang,
+            "新值（有则修改，无则不管）",
+            "New value (only if present)",
+        ),
+        HeaderRewriteOp::Append => tr(lang, "追加的值（保留原有同名 Header）", "Value to append"),
+        HeaderRewriteOp::Remove => "",
+    }
+}
+
+fn format_inline_header_error(err: HeaderValidationError, lang: AppLanguage) -> String {
+    match err {
+        HeaderValidationError::EmptyName => {
+            tr(lang, "Header 名称不能为空", "Header name cannot be empty").to_string()
+        }
+        HeaderValidationError::ForbiddenName(name) => match lang {
+            AppLanguage::Zh => format!("禁止改写底层传输头或伪头部「{name}」"),
+            AppLanguage::En => format!("Cannot modify transport or pseudo header \"{name}\""),
+        },
+        HeaderValidationError::InvalidName(name) => match lang {
+            AppLanguage::Zh => format!("Header 名称「{name}」包含非法字符"),
+            AppLanguage::En => format!("Header name \"{name}\" contains invalid characters"),
+        },
+        HeaderValidationError::InvalidValue(_) => tr(
+            lang,
+            "Header 值不能包含换行或非法控制字符",
+            "Header value cannot contain CR/LF or control characters",
+        )
+        .to_string(),
+        HeaderValidationError::InvalidHostRewrite => tr(
+            lang,
+            "Host 仅支持修改/设为合法的 host 或 host:port（不支持追加或删除）",
+            "Host only supports Set/Replace with a valid host or host:port (Append/Remove forbidden)",
+        )
+        .to_string(),
+    }
+}
+
+fn format_header_validation_error(
+    rule_num: usize,
+    rule_label: &str,
+    err: HeaderValidationError,
+    lang: AppLanguage,
+) -> String {
+    let detail = format_inline_header_error(err, lang);
+    match lang {
+        AppLanguage::Zh => {
+            format!("中间人规则 #{rule_num}「{rule_label}」的 Header 改写无效：{detail}")
+        }
+        AppLanguage::En => {
+            format!("MITM rule #{rule_num} \"{rule_label}\" has invalid header rewrite: {detail}")
+        }
     }
 }

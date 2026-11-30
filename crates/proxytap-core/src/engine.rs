@@ -66,6 +66,7 @@ pub trait ProxyEngine: Send + Sync {
     fn status(&self) -> EngineStatus;
     fn update_pac_script(&self, pac_script: String);
     fn update_mitm_config(&self, _config: MitmConfig) {}
+    fn update_mitm_ca_trusted(&self, _trusted: bool) {}
     fn update_mitm_pac_policy(&self, _policy: MitmPacRoutePolicy) {}
     fn fetch_gfwlist(&self, url: &str, http_proxy: Option<&str>) -> Result<String, CoreError>;
     fn shutdown(&self);
@@ -298,6 +299,12 @@ impl ProxyEngine for LocalProxyEngine {
     fn update_mitm_config(&self, config: MitmConfig) {
         if let Some(rt) = self.current_mitm_runtime() {
             rt.update_config(config);
+        }
+    }
+
+    fn update_mitm_ca_trusted(&self, trusted: bool) {
+        if let Some(rt) = self.current_mitm_runtime() {
+            rt.set_ca_trusted(trusted);
         }
     }
 

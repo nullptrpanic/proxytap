@@ -10,6 +10,14 @@ use crate::sse::{SseStreamParser, truncate_utf8};
 
 const MAX_WIRE_SAMPLE_BYTES: usize = 16 * 1024;
 const MAX_WS_FRAME_PAYLOAD: usize = 256 * 1024;
+pub(crate) const MAX_RETAINED_HEADERS_BYTES_PER_SIDE: usize = 128 * 1024;
+pub(crate) const MAX_RETAINED_REWRITE_BYTES: usize = 64 * 1024;
+const MAX_RETAINED_META_HEADER_BYTES: usize = 256;
+pub(crate) const MAX_RETAINED_PATH_BYTES: usize = 4096;
+pub(crate) const MAX_RETAINED_STATUS_TEXT_BYTES: usize = 128;
+pub(crate) const MAX_RETAINED_METHOD_BYTES: usize = 64;
+pub(crate) const MAX_RETAINED_HOST_BYTES: usize = 255;
+pub(crate) const MAX_RETAINED_ERROR_BYTES: usize = 512;
 
 #[derive(Debug, Clone)]
 pub struct TrafficConfig {
@@ -46,6 +54,7 @@ struct TcpConnRecord {
     conn_id: u64,
     dest_host: String,
     dest_ip: Option<String>,
+    dns_reference_ip: Option<String>,
     dest_port: u16,
     active: bool,
     /// Active connections remain in `tcp_conns` across `clear()` so keep-alive / HTTP/2 decoders
@@ -97,6 +106,7 @@ impl TcpConnRecord {
             conn_id: self.conn_id,
             group_addr: self.group_addr(),
             dest_ip: self.dest_ip.clone(),
+            dns_reference_ip: self.dns_reference_ip.clone(),
             dest_host: self.dest_host.clone(),
             dest_port: self.dest_port,
             active: self.active,
@@ -121,9 +131,12 @@ pub struct TrafficStore {
     config: TrafficConfig,
     next_exchange_id: u64,
     tcp_order: VecDeque<u64>,
+    hidden_tcp_order: VecDeque<u64>,
     tcp_conns: HashMap<u64, TcpConnRecord>,
     http_order: VecDeque<u64>,
     http_exchanges: HashMap<u64, HttpExchangeSnapshot>,
+    direct_exchange_ids: HashMap<(u64, u64), u64>,
+    direct_exchange_reverse: HashMap<u64, (u64, u64)>,
     sse_retained_bytes: HashMap<u64, usize>,
     total_retained_payload_bytes: usize,
     total_sent_bytes: u64,
@@ -136,9 +149,12 @@ impl TrafficStore {
             config,
             next_exchange_id: 0,
             tcp_order: VecDeque::new(),
+            hidden_tcp_order: VecDeque::new(),
             tcp_conns: HashMap::new(),
             http_order: VecDeque::new(),
             http_exchanges: HashMap::new(),
+            direct_exchange_ids: HashMap::new(),
+            direct_exchange_reverse: HashMap::new(),
             sse_retained_bytes: HashMap::new(),
             total_retained_payload_bytes: 0,
             total_sent_bytes: 0,
@@ -163,6 +179,7 @@ impl TrafficStore {
                     conn_id,
                     dest_host,
                     dest_ip,
+                    dns_reference_ip: None,
                     dest_port,
                     active: true,
                     hidden_after_clear: false,
@@ -193,6 +210,7 @@ impl TrafficStore {
             TrafficEvent::ConnMetaUpdated {
                 conn_id,
                 dest_ip,
+                dns_reference_ip,
                 dest_host,
                 route,
                 process,
@@ -202,6 +220,11 @@ impl TrafficStore {
                         && !ip.is_empty()
                     {
                         rec.dest_ip = Some(ip);
+                    }
+                    if let Some(ref_ip) = dns_reference_ip
+                        && !ref_ip.is_empty()
+                    {
+                        rec.dns_reference_ip = Some(ref_ip);
                     }
                     if let Some(host) = dest_host
                         && !host.is_empty()
@@ -241,14 +264,10 @@ impl TrafficStore {
                         Direction::Outbound => rec.sent_bytes += bytes,
                         Direction::Inbound => rec.recv_bytes += bytes,
                     }
-                    if rec.hidden_after_clear {
-                        rec.hidden_after_clear = false;
-                        should_unhide = true;
-                    }
+                    should_unhide = rec.hidden_after_clear;
                 }
                 if should_unhide {
-                    self.tcp_order.push_back(conn_id);
-                    self.evict_tcp_if_needed();
+                    self.unhide_conn_if_needed(conn_id);
                 }
             }
             TrafficEvent::ConnWireSample {
@@ -335,7 +354,12 @@ impl TrafficStore {
                     for action in finish_actions {
                         self.apply_http_action(conn_id, route, source, &process, action);
                     }
-                    self.finalize_remaining_exchanges_for_conn(conn_id, timestamp_ms, true);
+                    self.finalize_remaining_exchanges_for_conn(
+                        conn_id,
+                        timestamp_ms,
+                        true,
+                        Some("telemetry stream chunk gap"),
+                    );
                     return;
                 }
 
@@ -374,17 +398,87 @@ impl TrafficStore {
                     self.apply_http_action(conn_id, route, source, &process, action);
                 }
             }
+            TrafficEvent::HttpDirectAction {
+                conn_id,
+                mut action,
+                rewrite,
+            } => {
+                let (route, source, process) = self
+                    .tcp_conns
+                    .get(&conn_id)
+                    .map(|r| (r.route, r.source, r.process.clone()))
+                    .unwrap_or((TrafficRoute::Proxy, TrafficSource::SystemProxy, None));
+
+                let local_id = action.exchange_id();
+                let is_start = matches!(action, HttpAction::RequestStarted { .. });
+                let is_finish = matches!(action, HttpAction::ResponseFinished { .. });
+
+                let store_id = if is_start {
+                    self.next_exchange_id += 1;
+                    let id = self.next_exchange_id;
+                    if let Some(prev_id) = self.direct_exchange_ids.insert((conn_id, local_id), id)
+                    {
+                        self.direct_exchange_reverse.remove(&prev_id);
+                    }
+                    self.direct_exchange_reverse.insert(id, (conn_id, local_id));
+                    id
+                } else if let Some(&id) = self.direct_exchange_ids.get(&(conn_id, local_id)) {
+                    id
+                } else {
+                    return;
+                };
+
+                action.set_exchange_id(store_id);
+                self.apply_http_action(conn_id, route, source, &process, action);
+
+                if let Some(summary) = rewrite
+                    && !summary.is_empty()
+                    && let Some(ex) = self.http_exchanges.get_mut(&store_id)
+                {
+                    let before = rewrite_summary_bytes(ex.rewrite.as_ref());
+                    let other_bytes = exchange_payload_bytes(ex).saturating_sub(before);
+                    let rewrite_cap = MAX_RETAINED_REWRITE_BYTES.min(
+                        self.config
+                            .max_total_payload_bytes
+                            .saturating_sub(other_bytes),
+                    );
+                    match ex.rewrite.as_mut() {
+                        Some(existing) => existing.merge(summary),
+                        None => ex.rewrite = Some(summary),
+                    }
+                    if let Some(r) = ex.rewrite.as_mut()
+                        && cap_rewrite_summary(r, rewrite_cap)
+                    {
+                        ex.headers_truncated = true;
+                    }
+                    let after = rewrite_summary_bytes(ex.rewrite.as_ref());
+                    self.total_retained_payload_bytes = self
+                        .total_retained_payload_bytes
+                        .saturating_sub(before)
+                        .saturating_add(after);
+                    if after > before {
+                        self.enforce_global_payload_budget(store_id);
+                    }
+                }
+
+                if is_finish
+                    && let Some(removed_id) = self.direct_exchange_ids.remove(&(conn_id, local_id))
+                {
+                    self.direct_exchange_reverse.remove(&removed_id);
+                }
+            }
             TrafficEvent::ConnClosed {
                 conn_id,
                 ended_at_ms,
                 error,
             } => {
-                let (route, source, process, finish_actions, remove_hidden) =
+                let (route, source, process, finish_actions, remove_hidden, conn_error) =
                     if let Some(rec) = self.tcp_conns.get_mut(&conn_id) {
                         rec.active = false;
                         rec.ended_at_ms = Some(ended_at_ms);
-                        if error.is_some() {
-                            rec.error = error;
+                        if let Some(err) = error {
+                            let (capped, _) = cap_retained_string(err, MAX_RETAINED_ERROR_BYTES);
+                            rec.error = Some(capped);
                         }
                         let acts = match rec.decoder.as_mut() {
                             Some(PlaintextDecoder::Http1(d)) => d.finish(ended_at_ms, false),
@@ -398,6 +492,7 @@ impl TrafficStore {
                             rec.process.clone(),
                             acts,
                             rec.hidden_after_clear,
+                            rec.error.clone(),
                         )
                     } else {
                         return;
@@ -406,10 +501,24 @@ impl TrafficStore {
                 for action in finish_actions {
                     self.apply_http_action(conn_id, route, source, &process, action);
                 }
-                self.finalize_remaining_exchanges_for_conn(conn_id, ended_at_ms, true);
+                self.finalize_remaining_exchanges_for_conn(
+                    conn_id,
+                    ended_at_ms,
+                    true,
+                    conn_error.as_deref(),
+                );
+                let direct_rev = &mut self.direct_exchange_reverse;
+                self.direct_exchange_ids.retain(|(cid, _), sid| {
+                    let keep = *cid != conn_id;
+                    if !keep {
+                        direct_rev.remove(sid);
+                    }
+                    keep
+                });
 
                 if remove_hidden {
                     self.tcp_conns.remove(&conn_id);
+                    self.hidden_tcp_order.retain(|&id| id != conn_id);
                 }
             }
         }
@@ -420,16 +529,88 @@ impl TrafficStore {
         conn_id: u64,
         ended_at_ms: i64,
         mark_truncated_if_mid_body: bool,
+        conn_error: Option<&str>,
     ) {
         for ex in self.http_exchanges.values_mut() {
             if ex.conn_id == conn_id && ex.active {
                 ex.active = false;
                 ex.incomplete = true;
                 ex.ended_at_ms = Some(ended_at_ms);
+                if ex.error.is_none()
+                    && let Some(err) = conn_error
+                {
+                    let (capped, _) =
+                        cap_retained_string(err.to_string(), MAX_RETAINED_ERROR_BYTES);
+                    ex.error = Some(capped);
+                }
                 if mark_truncated_if_mid_body && ex.status.is_some() {
                     ex.response_body_truncated = true;
                 }
             }
+        }
+    }
+
+    pub(crate) fn finalize_aborted_direct_exchange(
+        &mut self,
+        conn_id: u64,
+        exchange_id: u64,
+        ended_at_ms: i64,
+    ) {
+        if let Some(store_id) = self.direct_exchange_ids.remove(&(conn_id, exchange_id)) {
+            self.direct_exchange_reverse.remove(&store_id);
+            if let Some(ex) = self.http_exchanges.get_mut(&store_id)
+                && ex.active
+            {
+                ex.active = false;
+                ex.incomplete = true;
+                ex.ended_at_ms = Some(ended_at_ms);
+                if ex.status.is_some() {
+                    ex.response_body_truncated = true;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn finalize_active_exchanges_started_at_or_before(
+        &mut self,
+        cutoff_ms: i64,
+        ended_at_ms: i64,
+    ) {
+        let mut closed_ids = Vec::new();
+        for ex in self.http_exchanges.values_mut() {
+            if ex.active && ex.started_at_ms <= cutoff_ms {
+                ex.active = false;
+                ex.incomplete = true;
+                ex.ended_at_ms = Some(ended_at_ms);
+                if ex.status.is_some() {
+                    ex.response_body_truncated = true;
+                }
+                closed_ids.push(ex.id);
+            }
+        }
+        for sid in closed_ids {
+            if let Some(key) = self.direct_exchange_reverse.remove(&sid) {
+                self.direct_exchange_ids.remove(&key);
+            }
+        }
+    }
+
+    pub(crate) fn close_active_conns_started_at_or_before(
+        &mut self,
+        cutoff_ms: i64,
+        ended_at_ms: i64,
+    ) {
+        let conn_ids: Vec<u64> = self
+            .tcp_conns
+            .iter()
+            .filter_map(|(&id, rec)| (rec.active && rec.started_at_ms <= cutoff_ms).then_some(id))
+            .collect();
+        for conn_id in conn_ids {
+            self.apply(TrafficEvent::ConnClosed {
+                conn_id,
+                ended_at_ms,
+                error: Some("overflow_saturated".to_string()),
+            });
         }
     }
 
@@ -445,6 +626,7 @@ impl TrafficStore {
             false
         };
         if should_push {
+            self.hidden_tcp_order.retain(|&id| id != conn_id);
             self.tcp_order.push_back(conn_id);
             self.evict_tcp_if_needed();
         }
@@ -483,6 +665,14 @@ impl TrafficStore {
                         rec.dest_host = host.clone();
                     }
                 }
+                let header_cap =
+                    MAX_RETAINED_HEADERS_BYTES_PER_SIDE.min(self.config.max_total_payload_bytes);
+                let (retained_headers, req_hdr_truncated) =
+                    cap_retained_headers(headers, header_cap);
+                let (method, _) = cap_retained_string(method, MAX_RETAINED_METHOD_BYTES);
+                let (host, _) = cap_retained_string(host, MAX_RETAINED_HOST_BYTES);
+                let (path, _) = cap_retained_string(path, MAX_RETAINED_PATH_BYTES);
+                let added_headers = header_pairs_bytes(&retained_headers);
                 let exchange = HttpExchangeSnapshot {
                     id: exchange_id,
                     conn_id,
@@ -509,10 +699,11 @@ impl TrafficStore {
                     route,
                     source,
                     process: process.clone(),
-                    request_headers: headers,
+                    request_headers: retained_headers,
                     request_body: Vec::new(),
                     request_body_truncated: false,
                     response_headers: Vec::new(),
+                    headers_truncated: req_hdr_truncated,
                     response_body: Vec::new(),
                     response_body_truncated: false,
                     response_decompressed: false,
@@ -520,10 +711,18 @@ impl TrafficStore {
                     sse_truncated: false,
                     ws_frames: Vec::new(),
                     ws_truncated: false,
+                    rewrite: None,
+                    error: None,
                 };
                 self.http_exchanges.insert(exchange_id, exchange);
                 self.http_order.push_back(exchange_id);
+                self.total_retained_payload_bytes = self
+                    .total_retained_payload_bytes
+                    .saturating_add(added_headers);
                 self.evict_http_if_needed();
+                if added_headers > 0 {
+                    self.enforce_global_payload_budget(exchange_id);
+                }
             }
             HttpAction::RequestBodyChunk {
                 exchange_id,
@@ -557,22 +756,61 @@ impl TrafficStore {
                 kind,
                 timestamp_ms,
             } => {
+                let mut before = 0usize;
+                let mut after = 0usize;
                 if let Some(ex) = self.http_exchanges.get_mut(&exchange_id) {
+                    before = header_pairs_bytes(&ex.response_headers) + meta_header_bytes(ex);
+                    let other_bytes = exchange_payload_bytes(ex).saturating_sub(before);
+                    let remaining_budget = self
+                        .config
+                        .max_total_payload_bytes
+                        .saturating_sub(other_bytes);
                     ex.status = Some(status);
-                    ex.status_text = status_text;
+                    let (capped_status_text, _) =
+                        cap_retained_string(status_text, MAX_RETAINED_STATUS_TEXT_BYTES);
+                    ex.status_text = capped_status_text;
                     ex.protocol = protocol;
                     ex.kind = kind;
                     ex.ttfb_ms = Some(timestamp_ms.saturating_sub(ex.started_at_ms) as u64);
                     ex.resp_wire_bytes += header_bytes;
+                    let meta_cap = MAX_RETAINED_META_HEADER_BYTES.min(remaining_budget / 4);
                     ex.content_type = headers
                         .iter()
                         .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-                        .map(|(_, v)| v.clone());
+                        .map(|(_, v)| {
+                            let (capped, truncated) = cap_retained_string(v.clone(), meta_cap);
+                            if truncated {
+                                ex.headers_truncated = true;
+                            }
+                            capped
+                        });
                     ex.content_encoding = headers
                         .iter()
                         .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
-                        .map(|(_, v)| v.clone());
-                    ex.response_headers = headers;
+                        .map(|(_, v)| {
+                            let (capped, truncated) = cap_retained_string(v.clone(), meta_cap);
+                            if truncated {
+                                ex.headers_truncated = true;
+                            }
+                            capped
+                        });
+                    let used_meta = meta_header_bytes(ex);
+                    let header_cap = MAX_RETAINED_HEADERS_BYTES_PER_SIDE
+                        .min(remaining_budget.saturating_sub(used_meta));
+                    let (retained_headers, resp_hdr_truncated) =
+                        cap_retained_headers(headers, header_cap);
+                    if resp_hdr_truncated {
+                        ex.headers_truncated = true;
+                    }
+                    ex.response_headers = retained_headers;
+                    after = header_pairs_bytes(&ex.response_headers) + used_meta;
+                }
+                self.total_retained_payload_bytes = self
+                    .total_retained_payload_bytes
+                    .saturating_sub(before)
+                    .saturating_add(after);
+                if after > before {
+                    self.enforce_global_payload_budget(exchange_id);
                 }
             }
             HttpAction::ResponseBodyChunk {
@@ -610,6 +848,7 @@ impl TrafficStore {
                 sse_events,
                 sse_truncated,
                 aborted,
+                error,
             } => {
                 let mut added = 0usize;
                 let mut removed = 0usize;
@@ -618,10 +857,19 @@ impl TrafficStore {
                 if let Some(ex) = self.http_exchanges.get_mut(&exchange_id) {
                     ex.active = false;
                     ex.ended_at_ms = Some(timestamp_ms);
+                    if let Some(err) = error
+                        && !err.is_empty()
+                    {
+                        let (capped, _) = cap_retained_string(err, MAX_RETAINED_ERROR_BYTES);
+                        ex.error = Some(capped);
+                    }
                     if aborted {
                         ex.incomplete = true;
                         if ex.status.is_some() {
                             ex.response_body_truncated = true;
+                        }
+                        if ex.kind == HttpKind::WebSocket {
+                            ex.ws_truncated = true;
                         }
                     }
                     if sse_truncated {
@@ -751,19 +999,30 @@ impl TrafficStore {
 
     pub fn clear(&mut self) {
         // Retain still-active TCP connections (with their HTTP/1.1 & HTTP/2 decoders and chunk_seq
-        // continuity) hidden from display until new post-clear activity arrives.
+        // continuity) hidden from display until new post-clear activity arrives, while tracking
+        // them in `hidden_tcp_order` so total `tcp_conns` strictly respects `max_tcp_connections`.
         self.tcp_conns.retain(|_, rec| rec.active);
+        let prev_visible = std::mem::take(&mut self.tcp_order);
+        for id in prev_visible {
+            if self.tcp_conns.contains_key(&id) && !self.hidden_tcp_order.contains(&id) {
+                self.hidden_tcp_order.push_back(id);
+            }
+        }
+        self.hidden_tcp_order
+            .retain(|id| self.tcp_conns.contains_key(id));
         for rec in self.tcp_conns.values_mut() {
             rec.hidden_after_clear = true;
             rec.http_count = 0;
         }
-        self.tcp_order.clear();
         self.http_order.clear();
         self.http_exchanges.clear();
+        self.direct_exchange_ids.clear();
+        self.direct_exchange_reverse.clear();
         self.sse_retained_bytes.clear();
         self.total_retained_payload_bytes = 0;
         self.total_sent_bytes = 0;
         self.total_recv_bytes = 0;
+        self.evict_tcp_if_needed();
     }
 
     /// Fetches a single full HTTP exchange (with headers, bodies, SSE events, and WS frames) on demand.
@@ -799,6 +1058,7 @@ impl TrafficStore {
             .into_iter()
             .map(|((group_addr, dest_port), connections)| {
                 let active_count = connections.iter().filter(|c| c.active).count();
+                let error_count = connections.iter().filter(|c| c.error.is_some()).count();
                 let total_count = connections.len();
                 let total_sent_bytes = connections.iter().map(|c| c.sent_bytes).sum();
                 let total_recv_bytes = connections.iter().map(|c| c.recv_bytes).sum();
@@ -821,6 +1081,7 @@ impl TrafficStore {
                     dest_port,
                     ip_known,
                     active_count,
+                    error_count,
                     total_count,
                     total_sent_bytes,
                     total_recv_bytes,
@@ -868,6 +1129,23 @@ impl TrafficStore {
         }
     }
 
+    fn remove_evicted_tcp_conn(&mut self, id: u64) {
+        let ended_at_ms = self
+            .tcp_conns
+            .remove(&id)
+            .and_then(|c| c.ended_at_ms)
+            .unwrap_or_else(crate::now_unix_ms);
+        let direct_rev = &mut self.direct_exchange_reverse;
+        self.direct_exchange_ids.retain(|(cid, _), sid| {
+            let keep = *cid != id;
+            if !keep {
+                direct_rev.remove(sid);
+            }
+            keep
+        });
+        self.finalize_remaining_exchanges_for_conn(id, ended_at_ms, true, None);
+    }
+
     fn evict_tcp_if_needed(&mut self) {
         while self.tcp_order.len() > self.config.max_tcp_connections {
             // Prefer evicting oldest closed connection first.
@@ -880,8 +1158,28 @@ impl TrafficStore {
                 None => self.tcp_order.pop_front(),
             };
             if let Some(id) = victim {
-                self.tcp_conns.remove(&id);
+                self.remove_evicted_tcp_conn(id);
             }
+        }
+        // Enforce `max_tcp_connections` across ALL retained connections (including hidden
+        // post-clear connections and their HTTP/1.1 / HTTP/2 decoders) by evicting oldest hidden
+        // connections first so repeated `clear()` can never cause unbounded memory growth.
+        while self.tcp_conns.len() > self.config.max_tcp_connections {
+            let victim = if let Some(id) = self.hidden_tcp_order.pop_front() {
+                Some(id)
+            } else {
+                self.tcp_order.pop_front()
+            };
+            let Some(id) = victim else {
+                let any_id = self.tcp_conns.keys().next().copied();
+                if let Some(id) = any_id {
+                    self.remove_evicted_tcp_conn(id);
+                } else {
+                    break;
+                }
+                continue;
+            };
+            self.remove_evicted_tcp_conn(id);
         }
     }
 
@@ -896,6 +1194,9 @@ impl TrafficStore {
                 None => self.http_order.pop_front(),
             };
             if let Some(id) = victim {
+                if let Some(key) = self.direct_exchange_reverse.remove(&id) {
+                    self.direct_exchange_ids.remove(&key);
+                }
                 self.sse_retained_bytes.remove(&id);
                 if let Some(removed) = self.http_exchanges.remove(&id) {
                     self.total_retained_payload_bytes = self
@@ -906,16 +1207,16 @@ impl TrafficStore {
         }
     }
 
-    /// Sheds retained bodies / stream events from the oldest exchanges whenever global retained
-    /// payload bytes exceed `config.max_total_payload_bytes`, preserving lightweight summaries.
+    /// Sheds retained bodies / stream events — and, if still over budget, retained headers and
+    /// rewrite audit records — from the oldest exchanges whenever global retained bytes exceed
+    /// `config.max_total_payload_bytes`, preserving lightweight summaries.
     fn enforce_global_payload_budget(&mut self, protect_exchange_id: u64) {
         let budget = self.config.max_total_payload_bytes;
         if self.total_retained_payload_bytes <= budget {
             return;
         }
 
-        // First pass: shed payloads from oldest completed exchanges (excluding protected exchange).
-        // Second pass: if still over budget, shed from oldest other active exchanges.
+        // Stage 1: shed bodies / SSE / WS payloads (oldest completed first, then oldest active).
         for only_inactive in [true, false] {
             for &id in &self.http_order {
                 if self.total_retained_payload_bytes <= budget {
@@ -938,6 +1239,30 @@ impl TrafficStore {
                 }
             }
         }
+
+        // Stage 2: if large headers or rewrite records alone still exceed the budget, shed them
+        // from oldest exchanges while keeping lightweight summary rows intact.
+        for only_inactive in [true, false] {
+            for &id in &self.http_order {
+                if self.total_retained_payload_bytes <= budget {
+                    return;
+                }
+                if id == protect_exchange_id {
+                    continue;
+                }
+                let Some(ex) = self.http_exchanges.get_mut(&id) else {
+                    continue;
+                };
+                if only_inactive && ex.active {
+                    continue;
+                }
+                let freed = shed_exchange_headers_and_rewrite(ex);
+                if freed > 0 {
+                    self.total_retained_payload_bytes =
+                        self.total_retained_payload_bytes.saturating_sub(freed);
+                }
+            }
+        }
     }
 }
 
@@ -945,7 +1270,117 @@ fn sse_event_bytes(evt: &SseEvent) -> usize {
     evt.data.len() + evt.event_type.len() + evt.id.as_ref().map_or(0, String::len)
 }
 
-fn exchange_payload_bytes(ex: &HttpExchangeSnapshot) -> usize {
+fn header_pairs_bytes(headers: &[(String, String)]) -> usize {
+    headers.iter().map(|(k, v)| k.len() + v.len()).sum()
+}
+
+fn rewrite_record_bytes(rec: &HeaderRewriteRecord) -> usize {
+    rec.name.len()
+        + rec.value.as_ref().map_or(0, String::len)
+        + rec.old_value.as_ref().map_or(0, String::len)
+}
+
+fn rewrite_summary_bytes(rewrite: Option<&HttpRewriteSummary>) -> usize {
+    let Some(r) = rewrite else {
+        return 0;
+    };
+    r.matched_rule_name.as_ref().map_or(0, String::len)
+        + r.request_changes
+            .iter()
+            .map(rewrite_record_bytes)
+            .sum::<usize>()
+        + r.response_changes
+            .iter()
+            .map(rewrite_record_bytes)
+            .sum::<usize>()
+}
+
+fn meta_header_bytes(ex: &HttpExchangeSnapshot) -> usize {
+    ex.content_type.as_ref().map_or(0, String::len)
+        + ex.content_encoding.as_ref().map_or(0, String::len)
+}
+
+pub(crate) fn cap_retained_string(s: String, cap: usize) -> (String, bool) {
+    if s.len() <= cap {
+        (s, false)
+    } else {
+        (truncate_utf8(&s, cap).to_string(), true)
+    }
+}
+
+pub(crate) fn cap_retained_headers(
+    headers: Vec<(String, String)>,
+    cap: usize,
+) -> (Vec<(String, String)>, bool) {
+    let mut out = Vec::with_capacity(headers.len().min(64));
+    let mut used = 0usize;
+    let mut truncated = false;
+    for (k, v) in headers {
+        let remaining = cap.saturating_sub(used);
+        if remaining == 0 {
+            truncated = true;
+            break;
+        }
+        let pair_len = k.len().saturating_add(v.len());
+        if pair_len <= remaining {
+            used += pair_len;
+            out.push((k, v));
+        } else if k.len() < remaining {
+            let max_v = remaining - k.len();
+            let truncated_v = truncate_utf8(&v, max_v).to_string();
+            out.push((k, truncated_v));
+            truncated = true;
+            break;
+        } else {
+            truncated = true;
+            break;
+        }
+    }
+    (out, truncated)
+}
+
+pub(crate) fn cap_rewrite_summary(summary: &mut HttpRewriteSummary, cap: usize) -> bool {
+    let mut truncated = false;
+    if let Some(name) = summary.matched_rule_name.as_mut()
+        && name.len() > cap
+    {
+        *name = truncate_utf8(name, cap).to_string();
+        truncated = true;
+    }
+    let mut used = summary.matched_rule_name.as_ref().map_or(0, String::len);
+    for list in [&mut summary.request_changes, &mut summary.response_changes] {
+        let mut kept = Vec::with_capacity(list.len());
+        for mut rec in std::mem::take(list) {
+            let remaining = cap.saturating_sub(used);
+            if remaining == 0 || rec.name.len() > remaining {
+                truncated = true;
+                break;
+            }
+            used += rec.name.len();
+            if let Some(val) = rec.value.as_mut() {
+                let rem = cap.saturating_sub(used);
+                if val.len() > rem {
+                    *val = truncate_utf8(val, rem).to_string();
+                    truncated = true;
+                }
+                used += val.len();
+            }
+            if let Some(old) = rec.old_value.as_mut() {
+                let rem = cap.saturating_sub(used);
+                if old.len() > rem {
+                    *old = truncate_utf8(old, rem).to_string();
+                    truncated = true;
+                }
+                used += old.len();
+            }
+            kept.push(rec);
+        }
+        *list = kept;
+    }
+    truncated
+}
+
+fn exchange_body_and_stream_bytes(ex: &HttpExchangeSnapshot) -> usize {
     let sse_bytes: usize = ex.sse_events.iter().map(sse_event_bytes).sum();
     let ws_bytes: usize = ex
         .ws_frames
@@ -955,8 +1390,16 @@ fn exchange_payload_bytes(ex: &HttpExchangeSnapshot) -> usize {
     ex.request_body.len() + ex.response_body.len() + sse_bytes + ws_bytes
 }
 
+fn exchange_payload_bytes(ex: &HttpExchangeSnapshot) -> usize {
+    exchange_body_and_stream_bytes(ex)
+        + header_pairs_bytes(&ex.request_headers)
+        + header_pairs_bytes(&ex.response_headers)
+        + meta_header_bytes(ex)
+        + rewrite_summary_bytes(ex.rewrite.as_ref())
+}
+
 fn shed_exchange_payloads(ex: &mut HttpExchangeSnapshot) -> usize {
-    let freed = exchange_payload_bytes(ex);
+    let freed = exchange_body_and_stream_bytes(ex);
     if freed == 0 {
         return 0;
     }
@@ -980,6 +1423,35 @@ fn shed_exchange_payloads(ex: &mut HttpExchangeSnapshot) -> usize {
         ex.ws_frames.shrink_to_fit();
         ex.ws_truncated = true;
     }
+    freed
+}
+
+fn shed_exchange_headers_and_rewrite(ex: &mut HttpExchangeSnapshot) -> usize {
+    let freed = header_pairs_bytes(&ex.request_headers)
+        + header_pairs_bytes(&ex.response_headers)
+        + meta_header_bytes(ex)
+        + rewrite_summary_bytes(ex.rewrite.as_ref());
+    if freed == 0 {
+        return 0;
+    }
+    if !ex.request_headers.is_empty() {
+        ex.request_headers.clear();
+        ex.request_headers.shrink_to_fit();
+    }
+    if !ex.response_headers.is_empty() {
+        ex.response_headers.clear();
+        ex.response_headers.shrink_to_fit();
+    }
+    if ex.content_type.is_some() {
+        ex.content_type = None;
+    }
+    if ex.content_encoding.is_some() {
+        ex.content_encoding = None;
+    }
+    if ex.rewrite.is_some() {
+        ex.rewrite = None;
+    }
+    ex.headers_truncated = true;
     freed
 }
 
@@ -1388,6 +1860,251 @@ mod tests {
     }
 
     #[test]
+    fn global_payload_budget_bounds_large_headers_and_rewrite_records() {
+        let mut store = TrafficStore::new(TrafficConfig {
+            max_total_payload_bytes: 20 * 1024,
+            ..TrafficConfig::default()
+        });
+        store.apply(TrafficEvent::ConnOpened {
+            conn_id: 42,
+            started_at_ms: 1000,
+            dest_host: "hdr.example.com".into(),
+            dest_ip: Some("1.2.3.4".into()),
+            dest_port: 443,
+            route: TrafficRoute::Proxy,
+            source: TrafficSource::SystemProxy,
+            process: None,
+        });
+
+        // 16 body-less exchanges each carrying ~8 KiB of headers + ~4 KiB rewrite audit data.
+        let big_val = "A".repeat(4096);
+        for idx in 1..=16u64 {
+            store.apply(TrafficEvent::HttpDirectAction {
+                conn_id: 42,
+                action: HttpAction::RequestStarted {
+                    exchange_id: idx,
+                    stream_id: None,
+                    method: "GET".into(),
+                    scheme: "https".into(),
+                    host: "hdr.example.com".into(),
+                    port: 443,
+                    path: format!("/p/{idx}"),
+                    protocol: "HTTP/2".into(),
+                    headers: vec![
+                        ("cookie".into(), big_val.clone()),
+                        ("x-blob".into(), big_val.clone()),
+                    ],
+                    header_bytes: 8192,
+                    timestamp_ms: 1000 + idx as i64 * 10,
+                },
+                rewrite: Some(HttpRewriteSummary {
+                    matched_rule_name: Some("Rule".into()),
+                    request_changes: vec![HeaderRewriteRecord {
+                        name: "x-big".into(),
+                        op: TrafficRewriteOp::Set,
+                        value: Some(big_val.clone()),
+                        old_value: None,
+                    }],
+                    response_changes: Vec::new(),
+                }),
+            });
+            store.apply(TrafficEvent::HttpDirectAction {
+                conn_id: 42,
+                action: HttpAction::ResponseStarted {
+                    exchange_id: idx,
+                    status: 200,
+                    status_text: "OK".into(),
+                    protocol: "HTTP/2".into(),
+                    headers: vec![("x-resp-blob".into(), big_val.clone())],
+                    header_bytes: 4096,
+                    kind: HttpKind::Http,
+                    timestamp_ms: 1005 + idx as i64 * 10,
+                },
+                rewrite: None,
+            });
+            store.apply(TrafficEvent::HttpDirectAction {
+                conn_id: 42,
+                action: HttpAction::ResponseFinished {
+                    exchange_id: idx,
+                    timestamp_ms: 1009 + idx as i64 * 10,
+                    sse_events: Vec::new(),
+                    sse_truncated: false,
+                    aborted: false,
+                    error: None,
+                },
+                rewrite: None,
+            });
+        }
+
+        let snap = store.snapshot(1, true, 0);
+        // All 16 lightweight summary rows remain visible.
+        assert_eq!(snap.http_exchanges.len(), 16);
+        // Global retained bytes (headers + rewrites + bodies) stayed within budget.
+        let recomputed: usize = store
+            .http_exchanges
+            .values()
+            .map(exchange_payload_bytes)
+            .sum();
+        assert_eq!(store.total_retained_payload_bytes, recomputed);
+        assert!(
+            store.total_retained_payload_bytes <= 20 * 1024,
+            "retained bytes {} exceeded 20 KiB budget",
+            store.total_retained_payload_bytes
+        );
+
+        // Newest exchange retains its headers & rewrite; oldest had headers/rewrite shed.
+        let newest = store.http_exchange(snap.http_exchanges[0].id).unwrap();
+        let oldest = store.http_exchange(snap.http_exchanges[15].id).unwrap();
+        assert!(!newest.request_headers.is_empty());
+        assert!(newest.rewrite.is_some());
+        assert!(oldest.request_headers.is_empty());
+        assert!(oldest.response_headers.is_empty());
+        assert!(oldest.rewrite.is_none());
+
+        // Single huge header (> 128 KiB) is capped per-side while remaining valid UTF-8.
+        let giant = "Z".repeat(MAX_RETAINED_HEADERS_BYTES_PER_SIDE * 2);
+        let (capped, truncated) = cap_retained_headers(
+            vec![("cookie".into(), giant)],
+            MAX_RETAINED_HEADERS_BYTES_PER_SIDE,
+        );
+        assert!(truncated);
+        assert!(header_pairs_bytes(&capped) <= MAX_RETAINED_HEADERS_BYTES_PER_SIDE);
+    }
+
+    #[test]
+    fn global_payload_budget_bounds_header_derived_metadata_copies() {
+        let mut store = TrafficStore::new(TrafficConfig {
+            max_total_payload_bytes: 1024,
+            ..TrafficConfig::default()
+        });
+        store.apply(TrafficEvent::ConnOpened {
+            conn_id: 99,
+            started_at_ms: 1000,
+            dest_host: "meta.example.com".into(),
+            dest_ip: Some("1.2.3.4".into()),
+            dest_port: 443,
+            route: TrafficRoute::Proxy,
+            source: TrafficSource::SystemProxy,
+            process: None,
+        });
+
+        let huge_ct = format!("text/plain; pad={}", "X".repeat(64 * 1024));
+        let huge_ce = format!("identity, {}", "Y".repeat(64 * 1024));
+        for idx in 1..=16u64 {
+            store.apply(TrafficEvent::HttpDirectAction {
+                conn_id: 99,
+                action: HttpAction::RequestStarted {
+                    exchange_id: idx,
+                    stream_id: None,
+                    method: "GET".into(),
+                    scheme: "https".into(),
+                    host: "meta.example.com".into(),
+                    port: 443,
+                    path: format!("/m/{idx}"),
+                    protocol: "HTTP/2".into(),
+                    headers: vec![("host".into(), "meta.example.com".into())],
+                    header_bytes: 24,
+                    timestamp_ms: 1000 + idx as i64 * 10,
+                },
+                rewrite: None,
+            });
+            store.apply(TrafficEvent::HttpDirectAction {
+                conn_id: 99,
+                action: HttpAction::ResponseStarted {
+                    exchange_id: idx,
+                    status: 200,
+                    status_text: "OK".into(),
+                    protocol: "HTTP/2".into(),
+                    headers: vec![
+                        ("content-type".into(), huge_ct.clone()),
+                        ("content-encoding".into(), huge_ce.clone()),
+                    ],
+                    header_bytes: 128 * 1024,
+                    kind: HttpKind::Http,
+                    timestamp_ms: 1005 + idx as i64 * 10,
+                },
+                rewrite: None,
+            });
+            store.apply(TrafficEvent::HttpDirectAction {
+                conn_id: 99,
+                action: HttpAction::ResponseFinished {
+                    exchange_id: idx,
+                    timestamp_ms: 1009 + idx as i64 * 10,
+                    sse_events: Vec::new(),
+                    sse_truncated: false,
+                    aborted: false,
+                    error: None,
+                },
+                rewrite: None,
+            });
+        }
+
+        let total_meta: usize = store.http_exchanges.values().map(meta_header_bytes).sum();
+        let recomputed: usize = store
+            .http_exchanges
+            .values()
+            .map(exchange_payload_bytes)
+            .sum();
+        assert_eq!(store.total_retained_payload_bytes, recomputed);
+        assert!(
+            store.total_retained_payload_bytes <= 1024,
+            "total retained {} exceeded 1024 B budget",
+            store.total_retained_payload_bytes
+        );
+        assert!(
+            total_meta <= 1024,
+            "retained content_type/content_encoding {} exceeded 1024 B budget",
+            total_meta
+        );
+
+        let snap = store.snapshot(1, true, 0);
+        assert_eq!(snap.http_exchanges.len(), 16);
+        let newest = store.http_exchange(snap.http_exchanges[0].id).unwrap();
+        let oldest = store.http_exchange(snap.http_exchanges[15].id).unwrap();
+        assert!(newest.headers_truncated);
+        assert!(oldest.headers_truncated);
+        assert!(oldest.content_type.is_none());
+        assert!(oldest.content_encoding.is_none());
+    }
+
+    #[test]
+    fn dns_reference_ip_does_not_overwrite_observed_dest_ip_or_ip_grouping() {
+        let mut store = TrafficStore::new(TrafficConfig::default());
+        store.apply(TrafficEvent::ConnOpened {
+            conn_id: 1,
+            started_at_ms: 1000,
+            dest_host: "cdn.example.com".into(),
+            dest_ip: None,
+            dest_port: 443,
+            route: TrafficRoute::Proxy,
+            source: TrafficSource::SystemProxy,
+            process: None,
+        });
+        store.apply(TrafficEvent::ConnMetaUpdated {
+            conn_id: 1,
+            dest_ip: None,
+            dns_reference_ip: Some("203.0.113.10".into()),
+            dest_host: None,
+            route: None,
+            process: None,
+        });
+
+        let snap = store.snapshot(1, true, 0);
+        assert_eq!(snap.tcp_groups.len(), 1);
+        let grp = &snap.tcp_groups[0];
+        assert!(
+            !grp.ip_known,
+            "DNS reference IP must not mark observed ip_known"
+        );
+        assert_eq!(grp.group_addr, "cdn.example.com");
+        assert_eq!(grp.connections[0].dest_ip, None);
+        assert_eq!(
+            grp.connections[0].dns_reference_ip.as_deref(),
+            Some("203.0.113.10")
+        );
+    }
+
+    #[test]
     fn clear_preserves_active_http2_hpack_table_for_next_stream() {
         let mut store = TrafficStore::new(TrafficConfig::default());
         store.apply(TrafficEvent::ConnOpened {
@@ -1454,5 +2171,264 @@ mod tests {
         assert_eq!(snap.http_exchanges.len(), 1);
         assert_eq!(snap.http_exchanges[0].host, "www.example.com");
         assert_eq!(snap.http_exchanges[0].stream_id, Some(3));
+    }
+
+    #[test]
+    fn http_direct_action_merges_request_and_response_rewrite_summaries() {
+        let mut store = TrafficStore::new(TrafficConfig::default());
+        store.apply(TrafficEvent::ConnOpened {
+            conn_id: 99,
+            started_at_ms: 500,
+            dest_host: "api.example.com".to_string(),
+            dest_ip: Some("1.2.3.4".to_string()),
+            dest_port: 443,
+            route: TrafficRoute::Proxy,
+            source: TrafficSource::SystemProxy,
+            process: None,
+        });
+
+        store.apply(TrafficEvent::HttpDirectAction {
+            conn_id: 99,
+            action: HttpAction::RequestStarted {
+                exchange_id: 1,
+                stream_id: None,
+                method: "GET".to_string(),
+                scheme: "https".to_string(),
+                host: "api.example.com".to_string(),
+                port: 443,
+                path: "/v1/items".to_string(),
+                protocol: "HTTP/2".to_string(),
+                headers: vec![("x-env".to_string(), "staging".to_string())],
+                header_bytes: 32,
+                timestamp_ms: 510,
+            },
+            rewrite: Some(HttpRewriteSummary {
+                matched_rule_name: Some("Debug Rule".to_string()),
+                request_changes: vec![HeaderRewriteRecord {
+                    name: "x-env".to_string(),
+                    op: TrafficRewriteOp::Set,
+                    value: Some("staging".to_string()),
+                    old_value: Some("prod".to_string()),
+                }],
+                response_changes: Vec::new(),
+            }),
+        });
+
+        store.apply(TrafficEvent::HttpDirectAction {
+            conn_id: 99,
+            action: HttpAction::ResponseStarted {
+                exchange_id: 1,
+                status: 200,
+                status_text: "OK".to_string(),
+                protocol: "HTTP/2".to_string(),
+                headers: vec![("access-control-allow-origin".to_string(), "*".to_string())],
+                header_bytes: 40,
+                kind: HttpKind::Http,
+                timestamp_ms: 560,
+            },
+            rewrite: Some(HttpRewriteSummary {
+                matched_rule_name: Some("Debug Rule".to_string()),
+                request_changes: Vec::new(),
+                response_changes: vec![
+                    HeaderRewriteRecord {
+                        name: "access-control-allow-origin".to_string(),
+                        op: TrafficRewriteOp::Set,
+                        value: Some("*".to_string()),
+                        old_value: None,
+                    },
+                    HeaderRewriteRecord {
+                        name: "content-security-policy".to_string(),
+                        op: TrafficRewriteOp::Remove,
+                        value: None,
+                        old_value: Some("default-src 'self'".to_string()),
+                    },
+                ],
+            }),
+        });
+
+        store.apply(TrafficEvent::HttpDirectAction {
+            conn_id: 99,
+            action: HttpAction::ResponseFinished {
+                exchange_id: 1,
+                timestamp_ms: 570,
+                sse_events: Vec::new(),
+                sse_truncated: false,
+                aborted: false,
+                error: None,
+            },
+            rewrite: None,
+        });
+
+        let snap = store.snapshot(1, true, 0);
+        assert_eq!(snap.http_exchanges.len(), 1);
+        assert_eq!(snap.http_exchanges[0].rewrite_count, 3);
+        let full = store
+            .http_exchange(snap.http_exchanges[0].id)
+            .expect("full exchange");
+        let rw = full.rewrite.expect("rewrite summary");
+        assert_eq!(rw.matched_rule_name.as_deref(), Some("Debug Rule"));
+        assert_eq!(rw.request_changes.len(), 1);
+        assert_eq!(rw.response_changes.len(), 2);
+        assert_eq!(rw.request_changes[0].old_value.as_deref(), Some("prod"));
+    }
+
+    #[test]
+    fn repeated_clear_bounds_hidden_active_connections_within_max_tcp_connections() {
+        let mut store = TrafficStore::new(TrafficConfig {
+            max_tcp_connections: 4,
+            ..TrafficConfig::default()
+        });
+
+        for round in 0..5u64 {
+            for i in 0..3u64 {
+                let conn_id = round * 10 + i + 1;
+                store.apply(TrafficEvent::ConnOpened {
+                    conn_id,
+                    started_at_ms: conn_id as i64 * 10,
+                    dest_host: "example.com".to_string(),
+                    dest_ip: Some("1.2.3.4".to_string()),
+                    dest_port: 443,
+                    route: TrafficRoute::Proxy,
+                    source: TrafficSource::SystemProxy,
+                    process: None,
+                });
+            }
+            assert!(
+                store.tcp_conns.len() <= 4,
+                "total retained tcp_conns exceeded cap: {}",
+                store.tcp_conns.len()
+            );
+            store.clear();
+            assert!(
+                store.tcp_conns.len() <= 4,
+                "hidden tcp_conns exceeded cap after clear: {}",
+                store.tcp_conns.len()
+            );
+        }
+    }
+
+    #[test]
+    fn conn_bytes_unhide_removes_from_hidden_order_and_tcp_eviction_finalizes_http() {
+        let mut store = TrafficStore::new(TrafficConfig {
+            max_tcp_connections: 2,
+            max_http_exchanges: 8,
+            ..TrafficConfig::default()
+        });
+
+        // Open conn 1, clear (moving conn 1 into hidden_tcp_order), then unhide via ConnBytes.
+        store.apply(TrafficEvent::ConnOpened {
+            conn_id: 1,
+            started_at_ms: 100,
+            dest_host: "live.example".to_string(),
+            dest_ip: Some("1.1.1.1".to_string()),
+            dest_port: 443,
+            route: TrafficRoute::Proxy,
+            source: TrafficSource::SystemProxy,
+            process: None,
+        });
+        store.clear();
+        store.apply(TrafficEvent::ConnBytes {
+            conn_id: 1,
+            direction: Direction::Outbound,
+            bytes: 64,
+        });
+        assert!(
+            !store.hidden_tcp_order.contains(&1),
+            "ConnBytes unhide must remove conn from hidden_tcp_order"
+        );
+
+        // Attach an active HTTP exchange to conn 1, then open conn 2 & conn 3 to force eviction
+        // of conn 1 (max_tcp_connections = 2).
+        store.apply(TrafficEvent::HttpDirectAction {
+            conn_id: 1,
+            action: HttpAction::RequestStarted {
+                exchange_id: 1,
+                stream_id: None,
+                method: "GET".to_string(),
+                scheme: "https".to_string(),
+                host: "live.example".to_string(),
+                port: 443,
+                path: "/stream".to_string(),
+                protocol: "HTTP/1.1".to_string(),
+                headers: Vec::new(),
+                header_bytes: 0,
+                timestamp_ms: 110,
+            },
+            rewrite: None,
+        });
+        for cid in [2u64, 3u64] {
+            store.apply(TrafficEvent::ConnOpened {
+                conn_id: cid,
+                started_at_ms: cid as i64 * 100,
+                dest_host: "other.example".to_string(),
+                dest_ip: Some("2.2.2.2".to_string()),
+                dest_port: 443,
+                route: TrafficRoute::Proxy,
+                source: TrafficSource::SystemProxy,
+                process: None,
+            });
+        }
+
+        // Conn 1 was evicted -> its active HTTP exchange MUST be finalized as incomplete rather
+        // than stranded `active = true` forever.
+        assert!(!store.tcp_conns.contains_key(&1));
+        let snap = store.snapshot(1, true, 0);
+        assert_eq!(snap.http_exchanges.len(), 1);
+        assert!(!snap.http_exchanges[0].active);
+        assert!(snap.http_exchanges[0].incomplete);
+    }
+
+    #[test]
+    fn evict_http_if_needed_cleans_direct_exchange_ids_without_leaking() {
+        let mut store = TrafficStore::new(TrafficConfig {
+            max_tcp_connections: 4,
+            max_http_exchanges: 3,
+            ..TrafficConfig::default()
+        });
+        store.apply(TrafficEvent::ConnOpened {
+            conn_id: 1,
+            started_at_ms: 100,
+            dest_host: "h2.example.com".to_string(),
+            dest_ip: Some("1.1.1.1".to_string()),
+            dest_port: 443,
+            route: TrafficRoute::Proxy,
+            source: TrafficSource::SystemProxy,
+            process: None,
+        });
+
+        // Open 20 active exchanges on a single long-lived connection without ResponseFinished.
+        // `max_http_exchanges = 3` forces 17 HTTP evictions; `direct_exchange_ids` and its
+        // reverse index must stay bounded at <= 3 instead of leaking all 20 entries.
+        for local_id in 1..=20u64 {
+            store.apply(TrafficEvent::HttpDirectAction {
+                conn_id: 1,
+                action: HttpAction::RequestStarted {
+                    exchange_id: local_id,
+                    stream_id: Some(local_id as u32 * 2 + 1),
+                    method: "GET".to_string(),
+                    scheme: "https".to_string(),
+                    host: "h2.example.com".to_string(),
+                    port: 443,
+                    path: format!("/req/{local_id}"),
+                    protocol: "HTTP/2".to_string(),
+                    headers: Vec::new(),
+                    header_bytes: 0,
+                    timestamp_ms: 100 + local_id as i64,
+                },
+                rewrite: None,
+            });
+        }
+
+        assert_eq!(store.http_exchanges.len(), 3);
+        assert_eq!(
+            store.direct_exchange_ids.len(),
+            3,
+            "evicted exchanges must be removed from direct_exchange_ids"
+        );
+        assert_eq!(store.direct_exchange_reverse.len(), 3);
+        for retained_local in 18..=20u64 {
+            assert!(store.direct_exchange_ids.contains_key(&(1, retained_local)));
+        }
+        assert!(!store.direct_exchange_ids.contains_key(&(1, 1)));
     }
 }

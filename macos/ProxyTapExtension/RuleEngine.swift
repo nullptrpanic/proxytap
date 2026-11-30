@@ -50,6 +50,26 @@ enum MitmRuleAction: String, Codable, Equatable {
     case bypass
 }
 
+struct HeaderRewriteActionConfig: Codable, Equatable {
+    let enabled: Bool
+    let name: String
+
+    init(enabled: Bool = true, name: String) {
+        self.enabled = enabled
+        self.name = name
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+    }
+
+    var isActiveCandidate: Bool {
+        enabled && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
 struct MitmRuleConfig: Codable, Equatable {
     let id: String
     let name: String
@@ -57,6 +77,45 @@ struct MitmRuleConfig: Codable, Equatable {
     let apps: [String]
     let hosts: [String]
     let action: MitmRuleAction
+    let headerRewrites: [HeaderRewriteActionConfig]
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, enabled, apps, hosts, action
+        case headerRewrites = "header_rewrites"
+    }
+
+    init(
+        id: String,
+        name: String,
+        enabled: Bool,
+        apps: [String],
+        hosts: [String],
+        action: MitmRuleAction,
+        headerRewrites: [HeaderRewriteActionConfig] = []
+    ) {
+        self.id = id
+        self.name = name
+        self.enabled = enabled
+        self.apps = apps
+        self.hosts = hosts
+        self.action = action
+        self.headerRewrites = headerRewrites
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        apps = try c.decodeIfPresent([String].self, forKey: .apps) ?? []
+        hosts = try c.decodeIfPresent([String].self, forKey: .hosts) ?? []
+        action = try c.decodeIfPresent(MitmRuleAction.self, forKey: .action) ?? .decrypt
+        headerRewrites = try c.decodeIfPresent([HeaderRewriteActionConfig].self, forKey: .headerRewrites) ?? []
+    }
+
+    var hasEnabledHeaderRewrites: Bool {
+        headerRewrites.contains(where: \.isActiveCandidate)
+    }
 }
 
 struct MitmSnapshotConfig: Codable, Equatable {
@@ -65,6 +124,10 @@ struct MitmSnapshotConfig: Codable, Equatable {
     let rules: [MitmRuleConfig]
 
     static let disabled = MitmSnapshotConfig(enabled: false, scope: .whitelist, rules: [])
+
+    var hasEnabledHeaderRewrites: Bool {
+        rules.contains(where: { $0.enabled && $0.hasEnabledHeaderRewrites })
+    }
 
     init(enabled: Bool, scope: MitmScope = .whitelist, rules: [MitmRuleConfig]) {
         self.enabled = enabled
@@ -199,10 +262,27 @@ struct ResolvedProxy: Equatable {
 
 struct FlowInput {
     let pid: pid_t?
+    let signingIdentifier: String?
     let appIdentities: [String]
     let hostname: String?
     let remoteIP: String?
     let remotePort: UInt16
+
+    init(
+        pid: pid_t?,
+        signingIdentifier: String? = nil,
+        appIdentities: [String],
+        hostname: String?,
+        remoteIP: String?,
+        remotePort: UInt16
+    ) {
+        self.pid = pid
+        self.signingIdentifier = signingIdentifier
+        self.appIdentities = appIdentities
+        self.hostname = hostname
+        self.remoteIP = remoteIP
+        self.remotePort = remotePort
+    }
 }
 
 enum RuleDecision: Equatable {
@@ -233,6 +313,25 @@ enum IPAddressUtil {
             s.removeLast()
         }
         return s
+    }
+
+    /// Validates that a host token is safe for HTTP CONNECT authority / internal proxy headers:
+    /// non-empty, no ASCII control characters, no whitespace, and no URI delimiters.
+    static func isValidConnectHost(_ raw: String) -> Bool {
+        guard !raw.isEmpty else { return false }
+        for scalar in raw.unicodeScalars {
+            let v = scalar.value
+            if v < 0x20 || v == 0x7F {
+                return false
+            }
+            if CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                return false
+            }
+            if scalar == "/" || scalar == "?" || scalar == "#" || scalar == "@" || scalar == "\\" {
+                return false
+            }
+        }
+        return true
     }
 
     static func parseIPv4(_ raw: String) -> UInt32? {
@@ -458,12 +557,15 @@ final class RuleEngine {
         }
 
         // Fast path: if macOS already gave us a non-IP `remoteHostname`, evaluate full rules now.
-        let mitmActive = snap.mitm.enabled && isValidProxy(localBuiltinProxy(for: snap))
+        let localProxyValid = isValidProxy(localBuiltinProxy(for: snap))
+        let mitmActive = snap.mitm.enabled && localProxyValid
+        let rewriteActive = snap.mitm.hasEnabledHeaderRewrites && localProxyValid
         if let rawHost = flow.hostname {
             let norm = IPAddressUtil.normalize(rawHost)
             if !norm.isEmpty && !IPAddressUtil.isIPLiteral(norm) {
                 let resolvedFlow = FlowInput(
                     pid: flow.pid,
+                    signingIdentifier: flow.signingIdentifier,
                     appIdentities: flow.appIdentities,
                     hostname: norm,
                     remoteIP: flow.remoteIP,
@@ -477,7 +579,8 @@ final class RuleEngine {
                 )
                 switch decision {
                 case .direct:
-                    if mitmActive && shouldMitmDecryptUnlocked(snap: snap, flow: resolvedFlow) {
+                    if (mitmActive && shouldMitmDecryptUnlocked(snap: snap, flow: resolvedFlow))
+                        || (rewriteActive && shouldHttpRewriteUnlocked(snap: snap, flow: resolvedFlow)) {
                         return .needsPeek
                     }
                     return .direct
@@ -491,7 +594,8 @@ final class RuleEngine {
 
         // Raw-IP flow: check if an explicit Direct or Block rule above any domain-dependent rule
         // already settles the flow without peeking.
-        let mitmNeedsPeek = mitmActive && mitmMightDecryptRawIP(snap: snap, flow: flow)
+        let inspectNeedsPeek = (mitmActive && mitmMightDecryptRawIP(snap: snap, flow: flow))
+            || (rewriteActive && httpRewriteMightMatchRawIP(snap: snap, flow: flow))
         for rule in snap.rules where rule.enabled {
             guard matchesApps(rule.apps, identities: flow.appIdentities),
                   matchesPorts(rule.ports, port: flow.remotePort) else {
@@ -501,14 +605,14 @@ final class RuleEngine {
             switch hostKind {
             case .any:
                 switch rule.action {
-                case .direct: return mitmNeedsPeek ? .needsPeek : .direct
+                case .direct: return inspectNeedsPeek ? .needsPeek : .direct
                 case .block: return .block
                 case .proxy: return .needsPeek // still peek to extract SNI / HTTP Host for CONNECT
                 }
             case .ipOrCidrOnly:
                 if matchesHosts(rule.hosts, hostname: nil, remoteIP: flow.remoteIP) {
                     switch rule.action {
-                    case .direct: return mitmNeedsPeek ? .needsPeek : .direct
+                    case .direct: return inspectNeedsPeek ? .needsPeek : .direct
                     case .block: return .block
                     case .proxy: return .needsPeek
                     }
@@ -520,9 +624,9 @@ final class RuleEngine {
         }
 
         // No custom domain rule blocked settlement: if Default action is Direct, settle immediately
-        // unless MITM might decrypt TLS on this flow.
+        // unless MITM or plaintext HTTP Header Rewrite might match on this flow.
         if snap.defaultAction == .direct {
-            return mitmNeedsPeek ? .needsPeek : .direct
+            return inspectNeedsPeek ? .needsPeek : .direct
         }
         if snap.defaultAction == .block {
             return .block
@@ -536,6 +640,13 @@ final class RuleEngine {
         let snap = snapshot
         lock.unlock()
         return shouldMitmDecryptUnlocked(snap: snap, flow: flow)
+    }
+
+    func shouldHttpRewrite(_ flow: FlowInput) -> Bool {
+        lock.lock()
+        let snap = snapshot
+        lock.unlock()
+        return shouldHttpRewriteUnlocked(snap: snap, flow: flow)
     }
 
     func localBuiltinProxy() -> ResolvedProxy? {
@@ -594,6 +705,46 @@ final class RuleEngine {
                 }
             case .containsDomain:
                 if rule.action == .decrypt {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// Evaluates whether plaintext HTTP traffic on this flow matches a rule with enabled header
+    /// rewrites (first-match-wins). Intentionally independent of `snap.mitm.enabled` and
+    /// `rule.action` so plaintext `http://` is always rewritten even when MITM is disabled.
+    private func shouldHttpRewriteUnlocked(snap: RuntimeSnapshot, flow: FlowInput) -> Bool {
+        guard snap.proxyActive, snap.mitm.hasEnabledHeaderRewrites else { return false }
+        if isSelfProcess(flow: flow, hostPid: snap.hostPid) {
+            return false
+        }
+        for rule in snap.mitm.rules where rule.enabled {
+            if matchesApps(rule.apps, identities: flow.appIdentities)
+                && matchesHosts(rule.hosts, hostname: flow.hostname, remoteIP: flow.remoteIP) {
+                return rule.hasEnabledHeaderRewrites
+            }
+        }
+        return false
+    }
+
+    private func httpRewriteMightMatchRawIP(snap: RuntimeSnapshot, flow: FlowInput) -> Bool {
+        guard snap.proxyActive, snap.mitm.hasEnabledHeaderRewrites else { return false }
+        if isSelfProcess(flow: flow, hostPid: snap.hostPid) {
+            return false
+        }
+        for rule in snap.mitm.rules where rule.enabled {
+            guard matchesApps(rule.apps, identities: flow.appIdentities) else { continue }
+            switch classifyHostPatterns(rule.hosts) {
+            case .any:
+                return rule.hasEnabledHeaderRewrites
+            case .ipOrCidrOnly:
+                if matchesHosts(rule.hosts, hostname: nil, remoteIP: flow.remoteIP) {
+                    return rule.hasEnabledHeaderRewrites
+                }
+            case .containsDomain:
+                if rule.hasEnabledHeaderRewrites {
                     return true
                 }
             }
@@ -681,15 +832,14 @@ final class RuleEngine {
         !proxy.host.isEmpty && proxy.port > 0
     }
 
+    /// Anti-loop self-process check: trusts ONLY the live host PID or kernel-provided
+    /// `NEFlowMetaData.sourceAppSigningIdentifier`, never forgeable executable or ancestor names.
     private func isSelfProcess(flow: FlowInput, hostPid: UInt32) -> Bool {
         if hostPid > 0, let pid = flow.pid, pid == pid_t(hostPid) {
             return true
         }
-        for ident in flow.appIdentities {
-            let lower = ident.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if lower == "proxytap-app" || lower == "proxytap-daemon" || lower == "proxytap.app" {
-                return true
-            }
+        if let rawSig = flow.signingIdentifier {
+            let lower = rawSig.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             for prefix in Self.selfSigningIdentifiers {
                 if lower == prefix || lower.hasPrefix(prefix + ".") {
                     return true
@@ -898,10 +1048,10 @@ final class ProcessIdentityResolver {
             return nil
         }
         // In Darwin's `audit_token_t` (`uint32_t val[8]`), index 5 is the process PID.
+        let pidOffset = 5 * MemoryLayout<Int32>.stride
         return data.withUnsafeBytes { rawBuf -> pid_t? in
-            let words = rawBuf.bindMemory(to: Int32.self)
-            guard words.count >= 6 else { return nil }
-            let pid = pid_t(words[5])
+            guard rawBuf.count >= pidOffset + MemoryLayout<Int32>.size else { return nil }
+            let pid = pid_t(rawBuf.loadUnaligned(fromByteOffset: pidOffset, as: Int32.self))
             return pid > 0 ? pid : nil
         }
     }
@@ -1121,6 +1271,185 @@ enum NetworkSettingsBuilder {
                 protocol: .TCP,
                 direction: .outbound
             )
+        }
+    }
+}
+
+/// Serializes `setTunnelNetworkSettings` updates on a single control queue with explicit
+/// `applied` / `inFlight` / `desired` tracking so late callbacks (`A -> B -> A`), consecutive
+/// failures (`A -> B -> C`), and post-stop callbacks never diverge in-memory rules from OS state.
+final class TunnelSettingsCoordinator {
+    typealias ApplySettingsFn = (RuntimeSnapshot, @escaping (Error?) -> Void) -> Void
+
+    private let ruleEngine: RuleEngine
+    private let applySettings: ApplySettingsFn
+
+    private var appliedSnapshot: RuntimeSnapshot
+    private var appliedFingerprint: String?
+    private var desiredSnapshot: RuntimeSnapshot
+    private var inFlight = false
+    private var stopped = false
+    private var sessionEpoch: UInt64 = 0
+    private var currentCompletions: [(Error?) -> Void] = []
+    private var pendingCompletions: [(Error?) -> Void] = []
+
+    init(ruleEngine: RuleEngine, applySettings: @escaping ApplySettingsFn) {
+        let initial = ruleEngine.currentSnapshot()
+        self.ruleEngine = ruleEngine
+        self.applySettings = applySettings
+        self.appliedSnapshot = initial
+        self.desiredSnapshot = initial
+    }
+
+    var currentAppliedFingerprint: String? {
+        appliedFingerprint
+    }
+
+    var currentAppliedSnapshot: RuntimeSnapshot {
+        appliedSnapshot
+    }
+
+    func start(with snapshot: RuntimeSnapshot, completion: @escaping (Error?) -> Void) {
+        sessionEpoch &+= 1
+        let epoch = sessionEpoch
+        stopped = false
+        desiredSnapshot = snapshot
+        appliedSnapshot = snapshot
+        appliedFingerprint = nil
+        ruleEngine.update(snapshot: snapshot)
+        inFlight = true
+        currentCompletions = [completion]
+        pendingCompletions.removeAll()
+        let fp = NetworkSettingsBuilder.exclusionFingerprint(for: snapshot)
+        applySettings(snapshot) { [weak self] err in
+            self?.finishApply(
+                attempted: snapshot,
+                fingerprint: fp,
+                error: err,
+                isStart: true,
+                epoch: epoch
+            )
+        }
+    }
+
+    func stop() {
+        sessionEpoch &+= 1
+        stopped = true
+        let err = NSError(
+            domain: "com.nullptrpanic.proxytap.extension",
+            code: -2,
+            userInfo: [NSLocalizedDescriptionKey: "transparent proxy stopped"]
+        )
+        let waiters = currentCompletions + pendingCompletions
+        currentCompletions.removeAll()
+        pendingCompletions.removeAll()
+        inFlight = false
+        for cb in waiters {
+            cb(err)
+        }
+    }
+
+    func update(to snapshot: RuntimeSnapshot, completion: @escaping (Error?) -> Void) {
+        guard !stopped else {
+            let err = NSError(
+                domain: "com.nullptrpanic.proxytap.extension",
+                code: -2,
+                userInfo: [NSLocalizedDescriptionKey: "transparent proxy stopped"]
+            )
+            completion(err)
+            return
+        }
+        desiredSnapshot = snapshot
+        ruleEngine.update(snapshot: snapshot)
+
+        if inFlight {
+            pendingCompletions.append(completion)
+            return
+        }
+
+        let newFingerprint = NetworkSettingsBuilder.exclusionFingerprint(for: snapshot)
+        if newFingerprint == appliedFingerprint {
+            appliedSnapshot = snapshot
+            completion(nil)
+            return
+        }
+
+        launchApply(snapshot: snapshot, fingerprint: newFingerprint, completions: [completion])
+    }
+
+    private func launchApply(
+        snapshot: RuntimeSnapshot,
+        fingerprint: String,
+        completions: [(Error?) -> Void]
+    ) {
+        let epoch = sessionEpoch
+        inFlight = true
+        currentCompletions = completions
+        applySettings(snapshot) { [weak self] err in
+            self?.finishApply(
+                attempted: snapshot,
+                fingerprint: fingerprint,
+                error: err,
+                isStart: false,
+                epoch: epoch
+            )
+        }
+    }
+
+    private func finishApply(
+        attempted: RuntimeSnapshot,
+        fingerprint: String,
+        error: Error?,
+        isStart: Bool,
+        epoch: UInt64
+    ) {
+        guard !stopped && epoch == sessionEpoch else {
+            return
+        }
+        let finishedWaiters = currentCompletions
+        currentCompletions.removeAll()
+
+        if error == nil {
+            appliedSnapshot = attempted
+            appliedFingerprint = fingerprint
+        }
+
+        for cb in finishedWaiters {
+            cb(error)
+        }
+
+        if isStart && error != nil {
+            inFlight = false
+            let queued = pendingCompletions
+            pendingCompletions.removeAll()
+            for cb in queued {
+                cb(error)
+            }
+            return
+        }
+
+        if !pendingCompletions.isEmpty {
+            let nextWaiters = pendingCompletions
+            pendingCompletions.removeAll()
+            let target = desiredSnapshot
+            let targetFp = NetworkSettingsBuilder.exclusionFingerprint(for: target)
+            if targetFp == appliedFingerprint {
+                appliedSnapshot = target
+                ruleEngine.update(snapshot: target)
+                inFlight = false
+                for cb in nextWaiters {
+                    cb(nil)
+                }
+            } else {
+                launchApply(snapshot: target, fingerprint: targetFp, completions: nextWaiters)
+            }
+            return
+        }
+
+        inFlight = false
+        if error != nil {
+            desiredSnapshot = appliedSnapshot
+            ruleEngine.update(snapshot: appliedSnapshot)
         }
     }
 }
