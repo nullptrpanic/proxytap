@@ -27,19 +27,6 @@ pub struct EngineStatus {
     pub pac_addr: Option<SocketAddr>,
 }
 
-/// Reserved traffic observation event for future transparent interception & MITM phases.
-#[derive(Debug, Clone)]
-pub struct TrafficEvent {
-    pub target: String,
-    pub process_name: Option<String>,
-    pub action: String,
-}
-
-/// Extension hook for future Traffic Panel (Proxifier/Charles-style inspection & rewriting).
-pub trait TrafficObserver: Send + Sync {
-    fn on_event(&self, event: TrafficEvent);
-}
-
 #[derive(Debug, Error)]
 pub enum CoreError {
     #[error("创建异步运行时失败：{0}")]
@@ -86,7 +73,6 @@ pub struct LocalProxyEngine {
     running: Mutex<Option<RunningServices>>,
     mitm_runtime: Mutex<Option<Arc<MitmRuntime>>>,
     traffic_reporter: Mutex<TrafficReporter>,
-    observers: Mutex<Vec<Arc<dyn TrafficObserver>>>,
 }
 
 impl LocalProxyEngine {
@@ -102,7 +88,6 @@ impl LocalProxyEngine {
             running: Mutex::new(None),
             mitm_runtime: Mutex::new(None),
             traffic_reporter: Mutex::new(TrafficReporter::noop()),
-            observers: Mutex::new(Vec::new()),
         })
     }
 
@@ -128,12 +113,6 @@ impl LocalProxyEngine {
             .ok()
             .map(|g| g.clone())
             .unwrap_or_else(TrafficReporter::noop)
-    }
-
-    pub fn add_observer(&self, observer: Arc<dyn TrafficObserver>) {
-        if let Ok(mut guard) = self.observers.lock() {
-            guard.push(observer);
-        }
     }
 
     fn stop_inner(&self, existing: Option<RunningServices>) {

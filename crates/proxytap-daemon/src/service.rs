@@ -71,13 +71,6 @@ impl SysProxyClient {
         }
     }
 
-    pub fn is_login_item_enabled(&self) -> bool {
-        unsafe {
-            let svc = SMAppService::mainAppService();
-            svc.status() == SMAppServiceStatus::Enabled
-        }
-    }
-
     pub fn set_login_item(&self, enabled: bool) -> Result<(), SysProxyError> {
         unsafe {
             let svc = SMAppService::mainAppService();

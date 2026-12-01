@@ -17,7 +17,6 @@ rustls = { workspace = true }
 rustls-native-certs = { workspace = true }
 rustls-pki-types = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
 shadowsocks = { workspace = true }
 shadowsocks-service = { workspace = true }
 thiserror = { workspace = true }
@@ -31,5 +30,6 @@ cc = { workspace = true }
 
 [dev-dependencies]
 rcgen = { workspace = true }
-shadowsocks-service = { version = "1.25.0", default-features = false, features = ["local", "local-http-rustls", "server", "aead-cipher", "aead-cipher-2022"] }
+serde_json = { workspace = true }
+shadowsocks-service = { workspace = true, features = ["server"] }
 tempfile = { workspace = true }

@@ -64,17 +64,6 @@ pub fn has_pending_apply() -> bool {
 const SC_LOCK_MAX_ATTEMPTS: usize = 5;
 const SC_LOCK_RETRY_DELAY: Duration = Duration::from_millis(100);
 
-pub fn apply_patch_to_system(patch: &ProxyPatch) -> Result<usize, SysProxyError> {
-    apply_patch_to_system_with_outcome(patch).1
-}
-
-pub fn apply_patch_to_system_with_outcome(
-    patch: &ProxyPatch,
-) -> (ScWriteOutcome, Result<usize, SysProxyError>) {
-    let (outcome, _, res) = apply_patch_to_system_with_services(patch);
-    (outcome, res)
-}
-
 pub fn apply_patch_to_system_with_services(
     patch: &ProxyPatch,
 ) -> (ScWriteOutcome, Vec<String>, Result<usize, SysProxyError>) {
@@ -96,15 +85,6 @@ pub fn apply_patch_to_system_with_services(
         updated_services.clear();
     }
     (outcome, updated_services, res)
-}
-
-/// Clears system proxy ONLY on enabled network services whose current configuration still matches
-/// `ownership` (the exact proxy settings ProxyTap previously applied), clearing each protocol
-/// (HTTP, HTTPS, PAC) independently so we never clobber another proxy tool.
-pub fn clear_owned_proxy_from_system(
-    ownership: &AppliedProxyOwnership,
-) -> Result<usize, SysProxyError> {
-    clear_owned_proxies_from_system_with_outcome(std::slice::from_ref(ownership)).1
 }
 
 /// Clears system proxy ONLY on enabled network services matching any of `owners`, and flushes any

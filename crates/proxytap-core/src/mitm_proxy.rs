@@ -45,7 +45,6 @@ use crate::http_rewrite_relay::{
     headers_to_pairs, is_upgrade_request, peek_for_http, serve_http1_tunnel_with_rewrites,
     serve_http2_mitm_with_rewrites, strip_hop_by_hop_headers_preserving_upgrade,
 };
-use crate::pac::CompiledRules;
 use crate::process::{process_from_transparent_identities, resolve_local_tcp_process};
 use crate::traffic_tap::{ClientHelloWireTap, ConnTelemetryGuard, MeteredTapStream};
 
@@ -81,13 +80,6 @@ pub enum MitmPacRoutePolicy {
 }
 
 impl MitmPacRoutePolicy {
-    pub fn from_compiled_rules(rules: &CompiledRules) -> Self {
-        Self::PacSplit {
-            proxy_domains: rules.proxy_domains.iter().cloned().collect(),
-            direct_domains: rules.direct_domains.iter().cloned().collect(),
-        }
-    }
-
     /// Returns `true` if `host` should dial upstream directly instead of via Shadowsocks.
     pub fn should_dial_direct(&self, host: &str) -> bool {
         if is_loopback_host(host) {

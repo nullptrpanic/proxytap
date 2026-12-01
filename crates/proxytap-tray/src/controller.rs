@@ -20,9 +20,9 @@ use proxytap_logger::{
 use proxytap_mitm::{CaError, CaTrustStatus, MitmCaManager, MitmConfig, MitmRuleAction};
 use proxytap_traffic::{TrafficConfig, TrafficHub, TrafficReporter};
 use proxytap_transparent::{
-    NoopTransparentProxyBackend, ResolvedProxyEndpoint, TransparentAction, TransparentError,
-    TransparentMode, TransparentProxyBackend, TransparentProxyServer, TransparentRule,
-    TransparentRuntimeSnapshot, TransparentStatus,
+    NoopTransparentProxyBackend, TransparentAction, TransparentError, TransparentMode,
+    TransparentProxyBackend, TransparentProxyServer, TransparentRule, TransparentRuntimeSnapshot,
+    TransparentStatus,
 };
 use thiserror::Error;
 
@@ -135,6 +135,13 @@ enum TransparentFollowUp {
     Stop { epoch: u64 },
     Start { epoch: u64 },
     Sync { force_pac: bool, epoch: u64 },
+}
+
+struct TransparentUpdate {
+    default_action: TransparentAction,
+    default_proxy_id: Option<String>,
+    proxies: Vec<TransparentProxyServer>,
+    rules: Vec<TransparentRule>,
 }
 
 struct ControllerState {
@@ -714,10 +721,6 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         })
     }
 
-    pub fn toggle_enabled(&self) -> Result<(), ControllerError> {
-        self.toggle_enabled_with_progress(|| {})
-    }
-
     pub fn toggle_enabled_with_progress<F: FnOnce()>(
         &self,
         on_local_ready: F,
@@ -1013,103 +1016,16 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         log_max_size_mb: u64,
         launch_at_login: bool,
     ) -> Result<(), ControllerError> {
-        if self.is_shutting_down() {
-            return Ok(());
-        }
-        let tp_follow_up = {
-            let _op = self
-                .op_lock
-                .lock()
-                .map_err(|_| ControllerError::LockPoisoned)?;
-            if self.is_shutting_down() {
-                return Ok(());
-            }
-            let normalized_log_dir = log_dir
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-
-            let live = self.engine.status();
-            let live_mismatch = live.running
-                && ((http.port != 0 && live.http_addr.is_some_and(|a| a.port() != http.port))
-                    || (pac.port != 0 && live.pac_addr.is_some_and(|a| a.port() != pac.port)));
-
-            let mut epoch = 0;
-            let (next_cfg, (prev_cfg, http_changed, network_changed)) = self.save_and_commit(
-                |cfg| {
-                    let prev = cfg.clone();
-                    let http_changed = prev.http != http;
-                    let network_changed =
-                        http_changed || prev.pac.port != pac.port || live_mismatch;
-                    cfg.language = language;
-                    cfg.http = http;
-                    cfg.pac.port = pac.port;
-                    cfg.pac.gfwlist_url = pac.gfwlist_url;
-                    cfg.log_dir = normalized_log_dir;
-                    cfg.log_max_size_mb = log_max_size_mb;
-                    cfg.launch_at_login = launch_at_login;
-                    // Only pre-validate candidate log directory before persisting `config.json`;
-                    // switch the live FileLogHandle AFTER persistence succeeds so a config save
-                    // failure never leaves runtime logging diverged from disk.
-                    if self.log_handle.is_some() {
-                        let dir = resolve_log_dir(cfg.log_dir.as_deref());
-                        FileLogHandle::validate_dir(&dir)?;
-                    }
-                    Ok((prev, http_changed, network_changed))
-                },
-                |guard, &(_, http_changed, network_changed)| {
-                    if http_changed {
-                        guard.cached_pac = None;
-                    }
-                    // Only advance `transparent_epoch` when a transparent-affecting field changed;
-                    // unrelated edits (language/log/login-item) must NEVER invalidate an already-
-                    // queued transparent mode/rule sync, while network changes must advance epoch
-                    // even if `transparent.enabled` is currently false (e.g. first `start()` in flight).
-                    if network_changed {
-                        epoch = bump_transparent_epoch(guard);
-                    }
-                },
-            )?;
-            let _ = http_changed;
-
-            if let Some(handle) = &self.log_handle {
-                let dir = resolve_log_dir(next_cfg.log_dir.as_deref());
-                if let Err(err) = handle.set_config(dir, next_cfg.log_max_size_bytes()) {
-                    let entry = LoggerEntry::new().with_error(&err);
-                    warn!(entry = entry, "failed to apply persisted log configuration");
-                }
-            }
-
-            if prev_cfg.launch_at_login != next_cfg.launch_at_login
-                && let Err(err) = self.sysproxy.set_login_item(next_cfg.launch_at_login)
-            {
-                let entry = LoggerEntry::new().with_error(&err);
-                warn!(entry = entry, "failed to update login item");
-            }
-
-            if next_cfg.enabled && network_changed && !self.is_shutting_down() {
-                self.start_engine_or_rollback(&next_cfg)?;
-                if next_cfg.uses_system_proxy() && !self.is_shutting_down() {
-                    self.apply_system_proxy_for_mode(next_cfg.mode, &next_cfg);
-                    if self.is_shutting_down() {
-                        let _ = self.sysproxy.clear_if_approved();
-                        self.engine.stop();
-                        return Ok(());
-                    }
-                }
-                if next_cfg.transparent.enabled {
-                    TransparentFollowUp::Sync {
-                        force_pac: false,
-                        epoch,
-                    }
-                } else {
-                    TransparentFollowUp::None
-                }
-            } else {
-                TransparentFollowUp::None
-            }
-        };
-        self.run_transparent_follow_up(tp_follow_up);
-        Ok(())
+        self.save_preferences_inner(
+            language,
+            http,
+            pac,
+            log_dir,
+            log_max_size_mb,
+            launch_at_login,
+            None,
+            None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1124,8 +1040,37 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         default_action: TransparentAction,
         default_proxy_id: Option<String>,
         proxies: Vec<TransparentProxyServer>,
-        mut rules: Vec<TransparentRule>,
+        rules: Vec<TransparentRule>,
         mitm: MitmConfig,
+    ) -> Result<(), ControllerError> {
+        self.save_preferences_inner(
+            language,
+            http,
+            pac,
+            log_dir,
+            log_max_size_mb,
+            launch_at_login,
+            Some(TransparentUpdate {
+                default_action,
+                default_proxy_id,
+                proxies,
+                rules,
+            }),
+            Some(mitm),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn save_preferences_inner(
+        &self,
+        language: AppLanguage,
+        http: HttpConfig,
+        pac: PacConfig,
+        log_dir: Option<String>,
+        log_max_size_mb: u64,
+        launch_at_login: bool,
+        transparent_update: Option<TransparentUpdate>,
+        mitm_update: Option<MitmConfig>,
     ) -> Result<(), ControllerError> {
         if self.is_shutting_down() {
             return Ok(());
@@ -1142,12 +1087,16 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
 
-            let valid_proxy =
-                |id: &str| !id.is_empty() && id != "local" && proxies.iter().any(|p| p.id == id);
-            let sanitized_default = default_proxy_id.filter(|id| valid_proxy(id));
-            for rule in &mut rules {
-                rule.proxy_id = rule.proxy_id.take().filter(|id| valid_proxy(id));
-            }
+            let sanitized_transparent = transparent_update.map(|mut tp| {
+                let valid_proxy = |id: &str| {
+                    !id.is_empty() && id != "local" && tp.proxies.iter().any(|p| p.id == id)
+                };
+                tp.default_proxy_id = tp.default_proxy_id.filter(|id| valid_proxy(id));
+                for rule in &mut tp.rules {
+                    rule.proxy_id = rule.proxy_id.take().filter(|id| valid_proxy(id));
+                }
+                tp
+            });
 
             let live = self.engine.status();
             let live_mismatch = live.running
@@ -1160,11 +1109,6 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                 |cfg| {
                     let prev = cfg.clone();
                     let http_changed = prev.http != http;
-                    // Preserve live `mitm.enabled` under lock so a concurrent tray MITM toggle or
-                    // CA trust watchdog disable is never overwritten by a stale Preferences snapshot.
-                    let mut effective_mitm = mitm;
-                    effective_mitm.enabled = prev.mitm.enabled;
-                    let mitm_changed = prev.mitm != effective_mitm;
                     let network_changed =
                         http_changed || prev.pac.port != pac.port || live_mismatch;
                     cfg.language = language;
@@ -1174,12 +1118,23 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                     cfg.log_dir = normalized_log_dir;
                     cfg.log_max_size_mb = log_max_size_mb;
                     cfg.launch_at_login = launch_at_login;
-                    cfg.transparent.default_action = default_action;
-                    cfg.transparent.default_proxy_id = sanitized_default;
-                    cfg.transparent.proxies = proxies;
-                    cfg.transparent.rules = rules;
-                    cfg.transparent.mitm_enabled = effective_mitm.enabled;
-                    cfg.mitm = effective_mitm;
+                    if let Some(tp) = sanitized_transparent {
+                        cfg.transparent.default_action = tp.default_action;
+                        cfg.transparent.default_proxy_id = tp.default_proxy_id;
+                        cfg.transparent.proxies = tp.proxies;
+                        cfg.transparent.rules = tp.rules;
+                    }
+                    let mitm_changed = if let Some(mut effective_mitm) = mitm_update {
+                        // Preserve live `mitm.enabled` under lock so a concurrent tray MITM toggle
+                        // or CA trust watchdog disable is never overwritten by a stale snapshot.
+                        effective_mitm.enabled = prev.mitm.enabled;
+                        let changed = prev.mitm != effective_mitm;
+                        cfg.transparent.mitm_enabled = effective_mitm.enabled;
+                        cfg.mitm = effective_mitm;
+                        changed
+                    } else {
+                        false
+                    };
                     let transparent_changed = prev.transparent != cfg.transparent;
                     if self.log_handle.is_some() {
                         let dir = resolve_log_dir(cfg.log_dir.as_deref());
@@ -1545,15 +1500,6 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
 
     pub fn open_network_extension_settings(&self) {
         self.transparent.open_extension_settings();
-    }
-
-    pub fn effective_default_transparent_proxy(&self) -> ResolvedProxyEndpoint {
-        let cfg = self.config();
-        cfg.transparent.resolve_proxy_endpoint(
-            None,
-            cfg.effective_http_connect_host(),
-            cfg.http.port,
-        )
     }
 
     pub fn set_transparent_enabled(
