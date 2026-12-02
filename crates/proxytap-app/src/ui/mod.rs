@@ -19,10 +19,9 @@ use std::sync::Arc;
 
 use gpui_kit::{App, Pixels, Size, px, size};
 use proxytap_core::LocalProxyEngine;
+use proxytap_i18n::t;
 use proxytap_transparent::RealTransparentProxyBackend;
 use proxytap_tray::{AppLanguage, RealSysProxyBackend, TrayAppController};
-
-use self::i18n::tr;
 
 pub type SharedController =
     Arc<TrayAppController<LocalProxyEngine, RealSysProxyBackend, RealTransparentProxyBackend>>;
@@ -41,15 +40,15 @@ pub enum WindowId {
 }
 
 impl WindowId {
-    pub const fn title(self, lang: AppLanguage) -> &'static str {
+    pub fn title(self, lang: AppLanguage) -> &'static str {
         match self {
-            WindowId::Servers => tr(lang, "服务器设置", "Server Settings"),
-            WindowId::Preferences => tr(lang, "偏好设置", "Preferences"),
-            WindowId::Pac => tr(lang, "PAC 规则", "PAC Rules"),
-            WindowId::Logs => tr(lang, "日志", "Logs"),
-            WindowId::Traffic => tr(lang, "流量看板", "Traffic Dashboard"),
-            WindowId::About => tr(lang, "关于 ProxyTap", "About ProxyTap"),
-            WindowId::Alert => tr(lang, "提示", "Notice"),
+            WindowId::Servers => t!(lang, "window.title.servers"),
+            WindowId::Preferences => t!(lang, "window.title.preferences"),
+            WindowId::Pac => t!(lang, "window.title.pac"),
+            WindowId::Logs => t!(lang, "window.title.logs"),
+            WindowId::Traffic => t!(lang, "window.title.traffic"),
+            WindowId::About => t!(lang, "window.title.about"),
+            WindowId::Alert => t!(lang, "window.title.alert"),
         }
     }
 

@@ -4,12 +4,12 @@ use std::time::Duration;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use proxytap_i18n::t;
 
 use crate::platform::{show_hud_toast, write_clipboard};
 
 use super::about_view::render_about_view;
 use super::alert_view::{AlertKind, AlertView};
-use super::i18n::tr;
 use super::logs_view::LogsView;
 use super::pac_rules_view::{PacRulesView, PacTab};
 use super::prefs_view::{PrefsTab, PrefsView};
@@ -447,12 +447,9 @@ impl Render for WindowShell {
                                         .text_color(theme.foreground)
                                         .on_click(move |_, _window, cx| {
                                             write_clipboard(&copy_text);
-                                            show_hud_toast(
-                                                tr(lang, "已复制提示信息", "Copied message"),
-                                                cx,
-                                            );
+                                            show_hud_toast(t!(lang, "window.banner.copied"), cx);
                                         })
-                                        .child(tr(lang, "复制", "Copy")),
+                                        .child(t!(lang, "common.copy")),
                                 )
                                 .child(
                                     div()

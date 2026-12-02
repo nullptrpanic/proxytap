@@ -10,13 +10,14 @@ use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, IndexPath, S
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use proxytap_core::pac::effective_connect_host;
+use proxytap_i18n::{t, tf};
 use proxytap_mitm::{CaInfo, MitmConfig};
 use proxytap_transparent::{TransparentAction, TransparentConfig, TransparentStatus};
 use proxytap_tray::config::{AppLanguage, HttpConfig, PacConfig};
 
 use crate::platform::{format_byte_size, show_hud_toast};
 
-use super::i18n::{format_controller_error, tr};
+use super::i18n::format_controller_error;
 use super::prefs_mitm::{MitmRuleDraft, MitmSubTab, RewriteActionInputs};
 use super::prefs_transparent::{
     BUILTIN_SERVER_ID, ProxyChoice, ProxyServerDraft, RuleDraft, RuleSelection, ServerSelection,
@@ -55,23 +56,20 @@ impl SelectItem for LanguageChoice {
 }
 
 fn language_choices() -> Vec<LanguageChoice> {
-    vec![
-        LanguageChoice {
-            lang: AppLanguage::Zh,
-            label: "简体中文",
-        },
-        LanguageChoice {
-            lang: AppLanguage::En,
-            label: "English",
-        },
-    ]
+    AppLanguage::ALL
+        .iter()
+        .map(|&lang| LanguageChoice {
+            lang,
+            label: lang.native_name(),
+        })
+        .collect()
 }
 
 fn language_index(lang: AppLanguage) -> IndexPath {
-    let row = match lang {
-        AppLanguage::Zh => 0,
-        AppLanguage::En => 1,
-    };
+    let row = AppLanguage::ALL
+        .iter()
+        .position(|&item| item == lang)
+        .unwrap_or(0);
     IndexPath::default().row(row)
 }
 
@@ -166,58 +164,36 @@ impl PrefsView {
 
         // Transparent proxy inputs & selects
         let tp_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(tr(
-                initial_lang,
-                "搜索规则名、应用、域名或 IP…",
-                "Search rule, app, domain, or IP…",
-            ))
+            InputState::new(window, cx)
+                .placeholder(t!(initial_lang, "prefs.transparent.placeholder.search"))
         });
         let tp_test_app_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder(tr(
-                initial_lang,
-                "应用名 / Bundle ID",
-                "App / Bundle ID",
-            ));
+            let mut s = InputState::new(window, cx)
+                .placeholder(t!(initial_lang, "prefs.transparent.placeholder.test_app"));
             s.set_value("Google Chrome", window, cx);
             s
         });
         let tp_test_host_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder(tr(
-                initial_lang,
-                "域名或 IP（如 1.2.3.4）",
-                "Domain or IP (e.g. 1.2.3.4)",
-            ));
+            let mut s = InputState::new(window, cx)
+                .placeholder(t!(initial_lang, "prefs.transparent.placeholder.test_host"));
             s.set_value("news.baidu.com", window, cx);
             s
         });
         let tp_rule_name_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(tr(
-                initial_lang,
-                "例如：百度直连",
-                "e.g. Direct Baidu",
-            ))
+            InputState::new(window, cx)
+                .placeholder(t!(initial_lang, "prefs.transparent.placeholder.rule_name"))
         });
         let tp_rule_apps_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(tr(
-                initial_lang,
-                "输入应用名或 Bundle ID，按回车添加（留空匹配全部）…",
-                "Type app name or Bundle ID, press Enter (blank = all)…",
-            ))
+            InputState::new(window, cx)
+                .placeholder(t!(initial_lang, "prefs.transparent.placeholder.rule_apps"))
         });
         let tp_rule_hosts_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(tr(
-                initial_lang,
-                "输入 *.baidu.com / 1.1.1.1-2.2.2.2 / CIDR，按回车添加…",
-                "Type *.baidu.com / 1.1.1.1-2.2.2.2 / CIDR, press Enter…",
-            ))
+            InputState::new(window, cx)
+                .placeholder(t!(initial_lang, "prefs.transparent.placeholder.rule_hosts"))
         });
         let initial_choices = vec![ProxyChoice {
             id: BUILTIN_SERVER_ID.to_string(),
-            title: SharedString::from(tr(
-                initial_lang,
-                "ProxyTap 本地代理 (127.0.0.1:1087) · 内置",
-                "ProxyTap Local Proxy (127.0.0.1:1087) · Built-in",
-            )),
+            title: SharedString::from(t!(initial_lang, "prefs.transparent.builtin_default_choice")),
         }];
         let tp_rule_proxy_select = cx.new(|cx| {
             SelectState::new(
@@ -237,18 +213,12 @@ impl PrefsView {
         });
 
         let tp_srv_name_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(tr(
-                initial_lang,
-                "例如：公司 HTTP 代理",
-                "e.g. Corp HTTP Proxy",
-            ))
+            InputState::new(window, cx)
+                .placeholder(t!(initial_lang, "prefs.transparent.placeholder.proxy_name"))
         });
         let tp_srv_host_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(tr(
-                initial_lang,
-                "127.0.0.1 或 proxy.corp.com",
-                "127.0.0.1 or proxy.corp.com",
-            ))
+            InputState::new(window, cx)
+                .placeholder(t!(initial_lang, "prefs.transparent.placeholder.proxy_host"))
         });
         let tp_srv_port_input = cx.new(|cx| InputState::new(window, cx).placeholder("8080"));
         let tp_srv_user_input = cx.new(|cx| InputState::new(window, cx).placeholder("username"));
@@ -260,50 +230,32 @@ impl PrefsView {
 
         // Unified MITM inputs
         let mitm_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(tr(
-                initial_lang,
-                "搜索中间人规则、域名或应用…",
-                "Search MITM rule, host, or app…",
-            ))
+            InputState::new(window, cx)
+                .placeholder(t!(initial_lang, "prefs.mitm.placeholder.search"))
         });
         let mitm_test_app_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder(tr(
-                initial_lang,
-                "应用名（可选）",
-                "App (optional)",
-            ));
+            let mut s = InputState::new(window, cx)
+                .placeholder(t!(initial_lang, "prefs.mitm.placeholder.test_app"));
             s.set_value("Google Chrome", window, cx);
             s
         });
         let mitm_test_host_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder(tr(
-                initial_lang,
-                "URL 或域名（支持 http:// / https://）",
-                "URL or host (http:// or https://)",
-            ));
+            let mut s = InputState::new(window, cx)
+                .placeholder(t!(initial_lang, "prefs.mitm.placeholder.test_target"));
             s.set_value("http://www.baidu.com", window, cx);
             s
         });
         let mitm_rule_name_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(tr(
-                initial_lang,
-                "例如：抓包调试测试环境",
-                "e.g. Debug Staging API",
-            ))
+            InputState::new(window, cx)
+                .placeholder(t!(initial_lang, "prefs.mitm.placeholder.rule_name"))
         });
         let mitm_rule_hosts_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(tr(
-                initial_lang,
-                "输入 *.example.com / 1.1.1.1-2.2.2.2 / CIDR，按回车添加…",
-                "Type *.example.com / 1.1.1.1-2.2.2.2 / CIDR, press Enter…",
-            ))
+            InputState::new(window, cx)
+                .placeholder(t!(initial_lang, "prefs.mitm.placeholder.rule_hosts"))
         });
         let mitm_rule_apps_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(tr(
-                initial_lang,
-                "留空不限应用；输入应用名或 Bundle ID 后按回车添加…",
-                "Blank = all apps; type app or Bundle ID and press Enter…",
-            ))
+            InputState::new(window, cx)
+                .placeholder(t!(initial_lang, "prefs.mitm.placeholder.rule_apps"))
         });
 
         let mut subscriptions = Vec::new();
@@ -910,14 +862,7 @@ impl PrefsView {
         let http_host = self.http_host_input.read(cx).value().trim().to_string();
         if http_host.is_empty() {
             (self.on_saved)(
-                Some(
-                    tr(
-                        lang,
-                        "HTTP 监听地址不能为空",
-                        "HTTP listen address cannot be empty",
-                    )
-                    .to_string(),
-                ),
+                Some(t!(lang, "prefs.err.http_listen_empty").to_string()),
                 true,
                 cx,
             );
@@ -925,14 +870,7 @@ impl PrefsView {
         }
         if !proxytap_transparent::is_valid_proxy_host(&http_host) {
             (self.on_saved)(
-                Some(
-                    tr(
-                        lang,
-                        "HTTP 监听地址包含非法空白或控制字符",
-                        "HTTP listen address contains invalid whitespace or control characters",
-                    )
-                    .to_string(),
-                ),
+                Some(t!(lang, "prefs.err.http_listen_invalid").to_string()),
                 true,
                 cx,
             );
@@ -940,7 +878,7 @@ impl PrefsView {
         }
         let Ok(http_port) = self.http_port_input.read(cx).value().trim().parse::<u16>() else {
             (self.on_saved)(
-                Some(tr(lang, "HTTP 端口无效", "Invalid HTTP port").to_string()),
+                Some(t!(lang, "prefs.err.http_port_invalid").to_string()),
                 true,
                 cx,
             );
@@ -948,7 +886,7 @@ impl PrefsView {
         };
         if http_port == 0 {
             (self.on_saved)(
-                Some(tr(lang, "HTTP 端口不能为 0", "HTTP port cannot be 0").to_string()),
+                Some(t!(lang, "prefs.err.http_port_zero").to_string()),
                 true,
                 cx,
             );
@@ -956,7 +894,7 @@ impl PrefsView {
         }
         let Ok(pac_port) = self.pac_port_input.read(cx).value().trim().parse::<u16>() else {
             (self.on_saved)(
-                Some(tr(lang, "PAC 端口无效", "Invalid PAC port").to_string()),
+                Some(t!(lang, "prefs.err.pac_port_invalid").to_string()),
                 true,
                 cx,
             );
@@ -964,7 +902,7 @@ impl PrefsView {
         };
         if pac_port == 0 {
             (self.on_saved)(
-                Some(tr(lang, "PAC 端口不能为 0", "PAC port cannot be 0").to_string()),
+                Some(t!(lang, "prefs.err.pac_port_zero").to_string()),
                 true,
                 cx,
             );
@@ -972,14 +910,7 @@ impl PrefsView {
         }
         if http_port == pac_port {
             (self.on_saved)(
-                Some(
-                    tr(
-                        lang,
-                        "HTTP 代理端口与 PAC 服务端口不能相同",
-                        "HTTP proxy port and PAC server port cannot be the same",
-                    )
-                    .to_string(),
-                ),
+                Some(t!(lang, "prefs.err.http_pac_port_conflict").to_string()),
                 true,
                 cx,
             );
@@ -987,14 +918,7 @@ impl PrefsView {
         }
         let Ok(log_max_mb) = self.log_max_mb_input.read(cx).value().trim().parse::<u64>() else {
             (self.on_saved)(
-                Some(
-                    tr(
-                        lang,
-                        "自动清理大小必须是非负整数（MB，0 表示不限制）",
-                        "Auto-clear size must be a non-negative integer in MB (0 = unlimited)",
-                    )
-                    .to_string(),
-                ),
+                Some(t!(lang, "prefs.err.auto_clear_invalid").to_string()),
                 true,
                 cx,
             );
@@ -1004,7 +928,7 @@ impl PrefsView {
         let gfwlist_url = self.gfwlist_url_input.read(cx).value().trim().to_string();
         if gfwlist_url.is_empty() {
             (self.on_saved)(
-                Some(tr(lang, "GFWList 地址不能为空", "GFWList URL cannot be empty").to_string()),
+                Some(t!(lang, "prefs.err.gfwlist_url_empty").to_string()),
                 true,
                 cx,
             );
@@ -1077,14 +1001,7 @@ impl PrefsView {
                     match res {
                         Ok(()) => {
                             (this.on_saved)(None, false, cx);
-                            show_hud_toast(
-                                tr(
-                                    lang,
-                                    "偏好设置已保存并生效",
-                                    "Preferences saved and applied",
-                                ),
-                                cx,
-                            );
+                            show_hud_toast(t!(lang, "prefs.toast.saved"), cx);
                             cx.notify();
                         }
                         Err(err) => {
@@ -1111,15 +1028,12 @@ impl PrefsView {
     ) -> AnyElement {
         let is_dark = theme.is_dark();
         let size_text = if self.cleared_hint {
-            tr(lang, "已清空", "Cleared").to_string()
+            t!(lang, "prefs.general.log_cleared").to_string()
         } else {
             let human = format_byte_size(self.log_size_bytes);
-            match lang {
-                AppLanguage::Zh => format!("当前占用 {human}"),
-                AppLanguage::En => format!("Currently {human}"),
-            }
+            tf!(lang, "prefs.general.log_size", size = human)
         };
-        let prompt_title = tr(lang, "选择日志目录", "Choose Log Folder");
+        let prompt_title = t!(lang, "prefs.general.choose_log_folder");
 
         div()
             .flex_1()
@@ -1129,157 +1043,164 @@ impl PrefsView {
             .overflow_y_scrollbar()
             .id("prefs-general-scroll")
             .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .justify_center()
-                    .px_6()
-                    .py_6()
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(620.))
-                            .flex()
-                            .flex_col()
-                            .gap_4()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.foreground)
-                                            .child(tr(lang, "通用设置", "General Settings")),
-                                    )
-                            .child(div().text_xs().text_color(theme.muted_foreground).child(tr(
-                                lang,
-                                "控制 ProxyTap 界面语言、开机自启与本地日志管理。",
-                                "Configure interface language, launch at login, and local logs.",
-                            ))),
-                    )
-                    .child(
-                        div()
-                            .p_5()
-                            .rounded(px(12.))
-                            .border_1()
-                            .border_color(soft_border(is_dark))
-                            .bg(section_card_bg(is_dark))
-                            .flex()
-                            .flex_col()
-                            .gap_3p5()
-                            .child(aligned_row(
-                                tr(lang, "语言", "Language"),
-                                theme,
-                                div()
-                                    .flex()
-                                    .flex_1()
-                                    .items_center()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .w(px(156.))
-                                            .child(Select::new(&self.language_select).small()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(tr(
-                                                lang,
-                                                "保存后托盘与所有窗口即时生效",
-                                                "Applies immediately on save",
-                                            )),
-                                    ),
-                            ))
-                            .child(div().h(px(1.)).bg(soft_border(is_dark)))
-                            .child(aligned_row(
-                                tr(lang, "启动", "Startup"),
-                                theme,
-                                Checkbox::new("launch-at-login")
-                                    .small()
-                                    .checked(self.launch_at_login)
-                                    .label(tr(lang, "登录时自动启动", "Launch at login"))
-                                    .on_click(cx.listener(|this, checked: &bool, _window, cx| {
-                                        this.launch_at_login = *checked;
-                                        cx.notify();
-                                    })),
-                            ))
-                            .child(div().h(px(1.)).bg(soft_border(is_dark)))
-                            .child(aligned_row(
-                                tr(lang, "日志目录", "Log Folder"),
-                                theme,
-                                div()
-                                    .flex()
-                                    .flex_1()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .child(Input::new(&self.log_dir_input).small()),
-                                    )
-                                    .child(
-                                        Button::new("choose-log-dir")
-                                            .small()
-                                            .min_w(px(64.))
-                                            .label(tr(lang, "选择…", "Choose…"))
-                                            .on_click(cx.listener(move |_this, _, window, cx| {
-                                                let receiver =
-                                                    cx.prompt_for_paths(PathPromptOptions {
-                                                        files: false,
-                                                        directories: true,
-                                                        multiple: false,
-                                                        prompt: Some(prompt_title.into()),
-                                                    });
-                                                cx.spawn_in(window, async move |weak, cx| {
-                                                    let res = receiver.await;
-                                                    let _ = weak.update_in(
-                                                        cx,
-                                                        |this, window, cx| {
-                                                            if let Ok(Ok(Some(paths))) = res
-                                                                && let Some(dir) =
-                                                                    paths.into_iter().next()
-                                                            {
-                                                                let dir_str =
-                                                                    dir.display().to_string();
-                                                                this.log_dir_input.update(
+                div().w_full().flex().justify_center().px_6().py_6().child(
+                    div()
+                        .w_full()
+                        .max_w(px(620.))
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.foreground)
+                                        .child(t!(lang, "prefs.general.title")),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(t!(lang, "prefs.general.desc")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .p_5()
+                                .rounded(px(12.))
+                                .border_1()
+                                .border_color(soft_border(is_dark))
+                                .bg(section_card_bg(is_dark))
+                                .flex()
+                                .flex_col()
+                                .gap_3p5()
+                                .child(aligned_row(
+                                    t!(lang, "prefs.general.language"),
+                                    theme,
+                                    div()
+                                        .flex()
+                                        .flex_1()
+                                        .items_center()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .w(px(156.))
+                                                .child(Select::new(&self.language_select).small()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(t!(lang, "prefs.general.language_hint")),
+                                        ),
+                                ))
+                                .child(div().h(px(1.)).bg(soft_border(is_dark)))
+                                .child(aligned_row(
+                                    t!(lang, "prefs.general.startup"),
+                                    theme,
+                                    Checkbox::new("launch-at-login")
+                                        .small()
+                                        .checked(self.launch_at_login)
+                                        .label(t!(lang, "prefs.general.launch_at_login"))
+                                        .on_click(cx.listener(
+                                            |this, checked: &bool, _window, cx| {
+                                                this.launch_at_login = *checked;
+                                                cx.notify();
+                                            },
+                                        )),
+                                ))
+                                .child(div().h(px(1.)).bg(soft_border(is_dark)))
+                                .child(aligned_row(
+                                    t!(lang, "prefs.general.log_folder"),
+                                    theme,
+                                    div()
+                                        .flex()
+                                        .flex_1()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .child(Input::new(&self.log_dir_input).small()),
+                                        )
+                                        .child(
+                                            Button::new("choose-log-dir")
+                                                .small()
+                                                .min_w(px(64.))
+                                                .label(t!(lang, "prefs.general.choose_button"))
+                                                .on_click(cx.listener(
+                                                    move |_this, _, window, cx| {
+                                                        let receiver = cx.prompt_for_paths(
+                                                            PathPromptOptions {
+                                                                files: false,
+                                                                directories: true,
+                                                                multiple: false,
+                                                                prompt: Some(prompt_title.into()),
+                                                            },
+                                                        );
+                                                        cx.spawn_in(
+                                                            window,
+                                                            async move |weak, cx| {
+                                                                let res = receiver.await;
+                                                                let _ = weak.update_in(
                                                                     cx,
-                                                                    |s, cx| {
-                                                                        s.set_value(
-                                                                            dir_str, window, cx,
-                                                                        )
+                                                                    |this, window, cx| {
+                                                                        if let Ok(Ok(Some(paths))) =
+                                                                            res
+                                                                            && let Some(dir) = paths
+                                                                                .into_iter()
+                                                                                .next()
+                                                                        {
+                                                                            let dir_str = dir
+                                                                                .display()
+                                                                                .to_string();
+                                                                            this.log_dir_input
+                                                                                .update(
+                                                                                    cx,
+                                                                                    |s, cx| {
+                                                                                        s.set_value(
+                                                                                            dir_str,
+                                                                                            window,
+                                                                                            cx,
+                                                                                        )
+                                                                                    },
+                                                                                );
+                                                                            cx.notify();
+                                                                        }
+                                                                        restore_window_focus(
+                                                                            window, cx,
+                                                                        );
                                                                     },
                                                                 );
-                                                                cx.notify();
-                                                            }
-                                                            restore_window_focus(window, cx);
-                                                        },
-                                                    );
-                                                })
-                                                .detach();
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("clear-log-btn")
-                                            .small()
-                                            .min_w(px(56.))
-                                            .label(tr(lang, "清理", "Clear"))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                let ctrl = Arc::clone(&this.controller);
-                                                let lang = this.language;
-                                                cx.spawn_in(window, async move |weak, cx| {
-                                                    let res = cx
-                                                        .background_executor()
-                                                        .spawn(async move { ctrl.clear_logs() })
-                                                        .await;
-                                                    let _ =
-                                                        weak.update_in(cx, |this, _window, cx| {
-                                                            match res {
+                                                            },
+                                                        )
+                                                        .detach();
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            Button::new("clear-log-btn")
+                                                .small()
+                                                .min_w(px(56.))
+                                                .label(t!(lang, "prefs.general.clear_button"))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    let ctrl = Arc::clone(&this.controller);
+                                                    let lang = this.language;
+                                                    cx.spawn_in(window, async move |weak, cx| {
+                                                        let res = cx
+                                                            .background_executor()
+                                                            .spawn(async move { ctrl.clear_logs() })
+                                                            .await;
+                                                        let _ = weak.update_in(
+                                                            cx,
+                                                            |this, _window, cx| match res {
                                                                 Ok(()) => {
                                                                     this.cleared_hint = true;
                                                                     this.log_size_bytes = this
@@ -1298,60 +1219,60 @@ impl PrefsView {
                                                                         cx,
                                                                     );
                                                                 }
-                                                            }
-                                                        });
-                                                })
-                                                .detach();
-                                            })),
-                                    ),
-                            ))
-                            .child(aligned_row(
-                                tr(lang, "自动清理", "Auto Clear"),
-                                theme,
-                                div()
-                                    .flex()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(tr(lang, "超过", "Over")),
-                                            )
-                                            .child(
-                                                div().w(px(64.)).child(
+                                                            },
+                                                        );
+                                                    })
+                                                    .detach();
+                                                })),
+                                        ),
+                                ))
+                                .child(aligned_row(
+                                    t!(lang, "prefs.general.auto_clear"),
+                                    theme,
+                                    div()
+                                        .flex()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(t!(
+                                                            lang,
+                                                            "prefs.general.auto_clear_over"
+                                                        )),
+                                                )
+                                                .child(div().w(px(64.)).child(
                                                     Input::new(&self.log_max_mb_input).small(),
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(t!(
+                                                            lang,
+                                                            "prefs.general.auto_clear_suffix"
+                                                        )),
                                                 ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(tr(
-                                                        lang,
-                                                        "MB 自动清空",
-                                                        "MB auto-clear",
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(size_text),
-                                    ),
-                            )),
-                    ),
-                    ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(size_text),
+                                        ),
+                                )),
+                        ),
+                ),
             )
             .into_any_element()
     }
@@ -1364,14 +1285,7 @@ impl PrefsView {
     ) -> AnyElement {
         let is_dark = theme.is_dark();
         let linked_endpoint = self.live_builtin_endpoint_display(cx);
-        let linked_sub = match lang {
-            AppLanguage::Zh => {
-                format!("当前内置上游地址：{linked_endpoint}，保存后透明代理扩展自动同步。")
-            }
-            AppLanguage::En => format!(
-                "Built-in upstream endpoint: {linked_endpoint}. Automatically synced on save."
-            ),
-        };
+        let linked_sub = tf!(lang, "prefs.http.linked_sub", endpoint = linked_endpoint);
 
         div()
             .flex_1()
@@ -1381,144 +1295,137 @@ impl PrefsView {
             .overflow_y_scrollbar()
             .id("prefs-http-scroll")
             .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .justify_center()
-                    .px_6()
-                    .py_6()
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(620.))
-                            .flex()
-                            .flex_col()
-                            .gap_4()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.foreground)
-                                            .child(tr(lang, "本地 HTTP 代理", "Local HTTP Proxy")),
-                                    )
-                            .child(div().text_xs().text_color(theme.muted_foreground).child(tr(
-                                lang,
-                                "配置 ProxyTap 本地 HTTP / HTTPS (CONNECT) 代理监听地址与端口。",
-                                "Configure the listen address and port of ProxyTap's local HTTP / HTTPS proxy.",
-                            ))),
-                    )
-                    .child(
-                        div()
-                            .p_5()
-                            .rounded(px(12.))
-                            .border_1()
-                            .border_color(soft_border(is_dark))
-                            .bg(section_card_bg(is_dark))
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .child(aligned_row(
-                                tr(lang, "监听地址", "Listen Address"),
-                                theme,
-                                div()
-                                    .flex()
-                                    .flex_1()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .child(Input::new(&self.http_host_input).small()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(":"),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(90.))
-                                            .child(Input::new(&self.http_port_input).small()),
-                                    ),
-                            ))
-                            .child(aligned_row(
-                                "",
-                                theme,
-                                div().text_xs().text_color(theme.muted_foreground).child(tr(
-                                    lang,
-                                    "改成 0.0.0.0 可让局域网其他设备使用。",
-                                    "Use 0.0.0.0 to allow other devices on your LAN to connect.",
-                                )),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .p_4()
-                            .rounded(px(12.))
-                            .border_1()
-                            .border_color(soft_border(is_dark))
-                            .bg(section_card_bg(is_dark))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_4()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme.foreground)
-                                            .child(
-                                                Icon::new(gpui_kit::assets::IconName::Lock)
-                                                    .size(px(12.))
-                                                    .text_color(theme.muted_foreground),
-                                            )
-                                            .child(
-                                                div().flex_1().min_w(px(0.)).child(tr(
-                                                    lang,
-                                                    "已自动联动「透明代理 → ProxyTap 本地代理」",
-                                                    "Linked with Transparent Proxy → ProxyTap Local Proxy",
-                                                )),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(linked_sub),
-                                    ),
-                            )
-                            .child(
-                                div().flex_shrink_0().child(
-                                    Button::new("prefs-http-jump-tp")
-                                        .small()
-                                        .label(tr(lang, "查看透明代理", "Open Transparent"))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.jump_to_transparent_server(
-                                                ServerSelection::BuiltinLocal,
-                                                window,
-                                                cx,
-                                            );
-                                        })),
+                div().w_full().flex().justify_center().px_6().py_6().child(
+                    div()
+                        .w_full()
+                        .max_w(px(620.))
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.foreground)
+                                        .child(t!(lang, "prefs.http.title")),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(t!(lang, "prefs.http.desc")),
                                 ),
-                            ),
-                    ),
-                    ),
+                        )
+                        .child(
+                            div()
+                                .p_5()
+                                .rounded(px(12.))
+                                .border_1()
+                                .border_color(soft_border(is_dark))
+                                .bg(section_card_bg(is_dark))
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .child(aligned_row(
+                                    t!(lang, "prefs.http.listen_addr"),
+                                    theme,
+                                    div()
+                                        .flex()
+                                        .flex_1()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .child(Input::new(&self.http_host_input).small()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(":"),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(90.))
+                                                .child(Input::new(&self.http_port_input).small()),
+                                        ),
+                                ))
+                                .child(aligned_row(
+                                    "",
+                                    theme,
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(t!(lang, "prefs.http.listen_addr_hint")),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .p_4()
+                                .rounded(px(12.))
+                                .border_1()
+                                .border_color(soft_border(is_dark))
+                                .bg(section_card_bg(is_dark))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_4()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.foreground)
+                                                .child(
+                                                    Icon::new(gpui_kit::assets::IconName::Lock)
+                                                        .size(px(12.))
+                                                        .text_color(theme.muted_foreground),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(0.))
+                                                        .child(t!(lang, "prefs.http.linked_title")),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(linked_sub),
+                                        ),
+                                )
+                                .child(
+                                    div().flex_shrink_0().child(
+                                        Button::new("prefs-http-jump-tp")
+                                            .small()
+                                            .label(t!(lang, "prefs.http.open_transparent"))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.jump_to_transparent_server(
+                                                    ServerSelection::BuiltinLocal,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                                ),
+                        ),
+                ),
             )
             .into_any_element()
     }
@@ -1530,11 +1437,18 @@ impl PrefsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_dark = theme.is_dark();
-        let last_updated_text = match (lang, &self.pac_last_updated) {
-            (AppLanguage::Zh, Some(ts)) => format!("{ts} · {} 条规则", self.pac_rule_count),
-            (AppLanguage::Zh, None) => format!("内置规则 · {} 条规则", self.pac_rule_count),
-            (AppLanguage::En, Some(ts)) => format!("{ts} · {} rules", self.pac_rule_count),
-            (AppLanguage::En, None) => format!("Bundled rules · {} rules", self.pac_rule_count),
+        let last_updated_text = match &self.pac_last_updated {
+            Some(ts) => tf!(
+                lang,
+                "prefs.pac.updated_with_time",
+                ts = ts,
+                count = self.pac_rule_count
+            ),
+            None => tf!(
+                lang,
+                "prefs.pac.updated_bundled",
+                count = self.pac_rule_count
+            ),
         };
 
         div()
@@ -1545,131 +1459,122 @@ impl PrefsView {
             .overflow_y_scrollbar()
             .id("prefs-pac-scroll")
             .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .justify_center()
-                    .px_6()
-                    .py_6()
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(620.))
-                            .flex()
-                            .flex_col()
-                            .gap_4()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.foreground)
-                                            .child(tr(lang, "PAC 自动分流", "PAC Auto Proxy")),
-                                    )
-                            .child(div().text_xs().text_color(theme.muted_foreground).child(tr(
-                                lang,
-                                "本地 PAC 服务端口与 GFWList 更新源（用于系统代理 PAC 模式，自动叠加中间人规则）。",
-                                "Local PAC port and GFWList source (for System Proxy PAC mode, with MITM rules integrated).",
-                            ))),
-                    )
-                    .child(
-                        div()
-                            .p_5()
-                            .rounded(px(12.))
-                            .border_1()
-                            .border_color(soft_border(is_dark))
-                            .bg(section_card_bg(is_dark))
-                            .flex()
-                            .flex_col()
-                            .gap_3p5()
-                            .child(aligned_row(
-                                tr(lang, "PAC 服务端口", "PAC Port"),
-                                theme,
-                                div()
-                                    .w(px(90.))
-                                    .child(Input::new(&self.pac_port_input).small()),
-                            ))
-                            .child(div().h(px(1.)).bg(soft_border(is_dark)))
-                            .child(aligned_row(
-                                tr(lang, "GFWList 地址", "GFWList URL"),
-                                theme,
-                                div()
-                                    .flex_1()
-                                    .child(Input::new(&self.gfwlist_url_input).small()),
-                            ))
-                            .child(div().h(px(1.)).bg(soft_border(is_dark)))
-                            .child(aligned_row(
-                                tr(lang, "上次更新", "Last Updated"),
-                                theme,
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(last_updated_text),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .p_4()
-                            .rounded(px(12.))
-                            .border_1()
-                            .border_color(soft_border(is_dark))
-                            .bg(section_card_bg(is_dark))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_4()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme.foreground)
-                                            .child(
-                                                Icon::new(gpui_kit::assets::IconName::KeyRound)
-                                                    .size(px(12.))
-                                                    .text_color(theme.muted_foreground),
-                                            )
-                                            .child(
-                                                div().flex_1().min_w(px(0.)).child(tr(
-                                                    lang,
-                                                    "中间人（MITM）规则联动",
-                                                    "Unified MITM Rules Integration",
-                                                )),
-                                            ),
-                                    )
-                                    .child(div().text_xs().text_color(theme.muted_foreground).child(
-                                        tr(
-                                            lang,
-                                            "开启中间人解密后，PAC 脚本会自动将命中的域名引流至本地 HTTP 代理进行解密处理。",
-                                            "When MITM is enabled, generated proxy.pac automatically routes matched domains through the local proxy.",
-                                        ),
-                                    )),
-                            )
-                            .child(
-                                div().flex_shrink_0().child(
-                                    Button::new("prefs-pac-jump-mitm")
-                                        .small()
-                                        .label(tr(lang, "管理中间人", "Open MITM"))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.select_tab(PrefsTab::Mitm, window, cx);
-                                        })),
+                div().w_full().flex().justify_center().px_6().py_6().child(
+                    div()
+                        .w_full()
+                        .max_w(px(620.))
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.foreground)
+                                        .child(t!(lang, "prefs.pac.title")),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(t!(lang, "prefs.pac.desc")),
                                 ),
-                            ),
-                    ),
-                    ),
+                        )
+                        .child(
+                            div()
+                                .p_5()
+                                .rounded(px(12.))
+                                .border_1()
+                                .border_color(soft_border(is_dark))
+                                .bg(section_card_bg(is_dark))
+                                .flex()
+                                .flex_col()
+                                .gap_3p5()
+                                .child(aligned_row(
+                                    t!(lang, "prefs.pac.port"),
+                                    theme,
+                                    div()
+                                        .w(px(90.))
+                                        .child(Input::new(&self.pac_port_input).small()),
+                                ))
+                                .child(div().h(px(1.)).bg(soft_border(is_dark)))
+                                .child(aligned_row(
+                                    t!(lang, "prefs.pac.gfwlist_url"),
+                                    theme,
+                                    div()
+                                        .flex_1()
+                                        .child(Input::new(&self.gfwlist_url_input).small()),
+                                ))
+                                .child(div().h(px(1.)).bg(soft_border(is_dark)))
+                                .child(aligned_row(
+                                    t!(lang, "prefs.pac.last_updated"),
+                                    theme,
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(last_updated_text),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .p_4()
+                                .rounded(px(12.))
+                                .border_1()
+                                .border_color(soft_border(is_dark))
+                                .bg(section_card_bg(is_dark))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_4()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.foreground)
+                                                .child(
+                                                    Icon::new(gpui_kit::assets::IconName::KeyRound)
+                                                        .size(px(12.))
+                                                        .text_color(theme.muted_foreground),
+                                                )
+                                                .child(div().flex_1().min_w(px(0.)).child(t!(
+                                                    lang,
+                                                    "prefs.pac.mitm_integration_title"
+                                                ))),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(t!(lang, "prefs.pac.mitm_integration_desc")),
+                                        ),
+                                )
+                                .child(
+                                    div().flex_shrink_0().child(
+                                        Button::new("prefs-pac-jump-mitm")
+                                            .small()
+                                            .label(t!(lang, "prefs.pac.open_mitm"))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.select_tab(PrefsTab::Mitm, window, cx);
+                                            })),
+                                    ),
+                                ),
+                        ),
+                ),
             )
             .into_any_element()
     }
@@ -1687,46 +1592,34 @@ impl Render for PrefsView {
             (
                 PrefsTab::General,
                 Icon::new(IconName::Settings),
-                tr(lang, "通用", "General"),
+                t!(lang, "prefs.tab.general"),
                 false,
             ),
             (
                 PrefsTab::Http,
                 Icon::new(IconName::Globe),
-                tr(lang, "HTTP 代理", "HTTP Proxy"),
+                t!(lang, "prefs.tab.http"),
                 false,
             ),
             (PrefsTab::Pac, Icon::new(IconName::FileText), "PAC", false),
             (
                 PrefsTab::Transparent,
                 Icon::new(gpui_kit::assets::IconName::ShieldCheck),
-                tr(lang, "透明代理", "Transparent"),
+                t!(lang, "prefs.tab.transparent"),
                 tp_running,
             ),
             (
                 PrefsTab::Mitm,
                 Icon::new(gpui_kit::assets::IconName::KeyRound),
-                tr(lang, "中间人", "MITM"),
+                t!(lang, "prefs.tab.mitm"),
                 self.mitm_enabled,
             ),
         ];
 
         let footer_hint = match self.tab {
-            PrefsTab::Transparent => tr(
-                lang,
-                "点击「保存并生效」将实时热同步规则与代理服务器到透明代理扩展，无需重启。",
-                "Save & Apply hot-syncs rules and proxy servers to the Transparent Proxy extension.",
-            ),
-            PrefsTab::Mitm => tr(
-                lang,
-                "点击「保存并生效」后中间人解密规则立即热更新生效，无需重启。",
-                "Save & Apply hot-reloads MITM decryption rules immediately without restarting.",
-            ),
-            _ => tr(
-                lang,
-                "点击「保存并生效」立即应用所有偏好设置。",
-                "Click Save & Apply to apply all preferences immediately.",
-            ),
+            PrefsTab::Transparent => t!(lang, "prefs.footer.transparent_hint"),
+            PrefsTab::Mitm => t!(lang, "prefs.footer.mitm_hint"),
+            _ => t!(lang, "prefs.footer.general_hint"),
         };
 
         let content_el = match self.tab {
@@ -1872,7 +1765,7 @@ impl Render for PrefsView {
                                 Button::new("prefs-cancel")
                                     .small()
                                     .min_w(px(76.))
-                                    .label(tr(lang, "关闭", "Close"))
+                                    .label(t!(lang, "common.close"))
                                     .disabled(self.saving)
                                     .on_click(cx.listener(|_this, _, window, cx| {
                                         close_window_deferred(window, cx);
@@ -1884,9 +1777,9 @@ impl Render for PrefsView {
                                     .min_w(px(96.))
                                     .primary()
                                     .label(if self.saving {
-                                        tr(lang, "保存中…", "Saving…")
+                                        t!(lang, "common.saving")
                                     } else {
-                                        tr(lang, "保存并生效", "Save & Apply")
+                                        t!(lang, "prefs.action.save_apply")
                                     })
                                     .disabled(self.saving)
                                     .on_click(cx.listener(|this, _, window, cx| {

@@ -12,6 +12,7 @@ objc2-app-kit = { workspace = true }
 objc2-foundation = { workspace = true }
 proxytap-core = { workspace = true }
 proxytap-daemon = { workspace = true }
+proxytap-i18n = { workspace = true }
 proxytap-logger = { workspace = true }
 proxytap-mitm = { workspace = true }
 proxytap-traffic = { workspace = true }

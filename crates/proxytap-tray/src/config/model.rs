@@ -1,5 +1,6 @@
 use proxytap_core::pac::effective_connect_host;
 use proxytap_core::{EndpointConfig, ShadowsocksCipher};
+pub use proxytap_i18n::AppLanguage;
 use proxytap_mitm::MitmConfig;
 use proxytap_transparent::{TransparentConfig, TransparentMode};
 use serde::{Deserialize, Serialize};
@@ -9,14 +10,6 @@ pub type CipherMethod = ShadowsocksCipher;
 pub const DEFAULT_GFWLIST_URL: &str =
     "https://raw.githubusercontent.com/gfwlist/gfwlist/master/gfwlist.txt";
 pub const DEFAULT_LOG_MAX_SIZE_MB: u64 = 10;
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AppLanguage {
-    #[default]
-    Zh,
-    En,
-}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

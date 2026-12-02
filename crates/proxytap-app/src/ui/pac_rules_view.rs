@@ -12,11 +12,12 @@ use gpui_kit::*;
 use proxytap_core::pac::{
     CompiledRulesDetailed, PacRuleAction, PacRuleEntry, PacRuleSource, parse_autoproxy_rule_line,
 };
+use proxytap_i18n::{t, tf};
 use proxytap_tray::AppLanguage;
 
 use crate::platform::{show_hud_toast, write_clipboard};
 
-use super::i18n::{format_controller_error, tr};
+use super::i18n::format_controller_error;
 use super::theme::{active_tab_bg, hover_tab_bg};
 use super::window_shell::close_window_deferred;
 use super::{NoticeCallback, SharedController};
@@ -46,10 +47,10 @@ impl RuleFilter {
 
     fn label(self, lang: AppLanguage) -> &'static str {
         match self {
-            RuleFilter::All => tr(lang, "全部", "All"),
-            RuleFilter::Proxy => tr(lang, "走代理", "Proxy"),
-            RuleFilter::Direct => tr(lang, "直连例外", "Direct"),
-            RuleFilter::UserOnly => tr(lang, "仅用户规则", "User Rules"),
+            RuleFilter::All => t!(lang, "common.all"),
+            RuleFilter::Proxy => t!(lang, "pac.filter.proxy"),
+            RuleFilter::Direct => t!(lang, "pac.filter.direct"),
+            RuleFilter::UserOnly => t!(lang, "pac.filter.user_only"),
         }
     }
 }
@@ -141,34 +142,34 @@ impl PacTableDelegate {
                 .text_right()
                 .resizable(true)
                 .movable(false),
-            Column::new("action", tr(lang, "动作", "Action"))
+            Column::new("action", t!(lang, "common.action"))
                 .width(px(92.))
                 .min_width(px(74.))
                 .max_width(px(140.))
                 .sortable()
                 .resizable(true)
                 .movable(false),
-            Column::new("domain", tr(lang, "域名", "Domain"))
+            Column::new("domain", t!(lang, "common.domain"))
                 .width(px(230.))
                 .min_width(px(120.))
                 .max_width(px(760.))
                 .sortable()
                 .resizable(true)
                 .movable(false),
-            Column::new("rule", tr(lang, "生效规则", "Effective Rule"))
+            Column::new("rule", t!(lang, "pac.col.effective_rule"))
                 .width(px(210.))
                 .min_width(px(120.))
                 .max_width(px(760.))
                 .resizable(true)
                 .movable(false),
-            Column::new("source", tr(lang, "来源", "Source"))
+            Column::new("source", t!(lang, "pac.col.source"))
                 .width(px(102.))
                 .min_width(px(78.))
                 .max_width(px(160.))
                 .sortable()
                 .resizable(true)
                 .movable(false),
-            Column::new("ops", tr(lang, "操作", "Actions"))
+            Column::new("ops", t!(lang, "common.actions"))
                 .width(px(124.))
                 .min_width(px(104.))
                 .max_width(px(180.))
@@ -292,11 +293,7 @@ impl TableDelegate for PacTableDelegate {
             .justify_center()
             .text_sm()
             .text_color(cx.theme().muted_foreground)
-            .child(tr(
-                self.lang,
-                "没有匹配的 PAC 规则",
-                "No matching PAC rules",
-            ))
+            .child(t!(self.lang, "pac.empty"))
     }
 
     fn render_td(
@@ -326,7 +323,7 @@ impl TableDelegate for PacTableDelegate {
             1 => {
                 let (label, color): (&str, Hsla) = match entry.action {
                     PacRuleAction::Proxy => (
-                        tr(lang, "走代理", "Proxy"),
+                        t!(lang, "pac.filter.proxy"),
                         if is_dark {
                             rgb(0x6BB5FF).into()
                         } else {
@@ -334,7 +331,7 @@ impl TableDelegate for PacTableDelegate {
                         },
                     ),
                     PacRuleAction::Direct => (
-                        tr(lang, "直连", "Direct"),
+                        t!(lang, "pac.action.direct"),
                         if is_dark {
                             rgb(0x5CE09A).into()
                         } else {
@@ -375,7 +372,7 @@ impl TableDelegate for PacTableDelegate {
             4 => {
                 let (label, bg, fg): (&str, Hsla, Hsla) = match entry.source {
                     PacRuleSource::User => (
-                        tr(lang, "用户规则", "User"),
+                        t!(lang, "pac.source.user"),
                         if is_dark {
                             rgb(0x133359).into()
                         } else {
@@ -413,8 +410,8 @@ impl TableDelegate for PacTableDelegate {
                     PacRuleAction::Direct => PacRuleAction::Proxy,
                 };
                 let toggle_label = match next_action {
-                    PacRuleAction::Direct => tr(lang, "改直连", "Direct"),
-                    PacRuleAction::Proxy => tr(lang, "改代理", "Proxy"),
+                    PacRuleAction::Direct => t!(lang, "pac.override.to_direct"),
+                    PacRuleAction::Proxy => t!(lang, "pac.override.to_proxy"),
                 };
                 let on_copy = Rc::clone(&self.on_copy);
                 let on_toggle = Rc::clone(&self.on_toggle_override);
@@ -436,7 +433,7 @@ impl TableDelegate for PacTableDelegate {
                                 cx.stop_propagation();
                                 (on_copy)(expr.clone(), window, cx);
                             })
-                            .child(tr(lang, "复制", "Copy")),
+                            .child(t!(lang, "common.copy")),
                     )
                     .child(
                         div()
@@ -485,19 +482,10 @@ impl PacRulesView {
         cx: &mut Context<Self>,
     ) -> Self {
         let lang = controller.config().language;
-        let search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(tr(
-                lang,
-                "搜索域名或规则（如 github.com）…",
-                "Search domain or rule (e.g. github.com)…",
-            ))
-        });
+        let search_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder(t!(lang, "pac.placeholder.search")));
         let editor = cx.new(|cx| {
-            TextareaState::new(window, cx).placeholder(tr(
-                lang,
-                "! 每行一条 AutoProxy 规则，例如 ||example.com 或 @@||internal.corp",
-                "! One AutoProxy rule per line, e.g. ||example.com or @@||internal.corp",
-            ))
+            TextareaState::new(window, cx).placeholder(t!(lang, "pac.placeholder.editor"))
         });
 
         let weak_self = cx.entity().downgrade();
@@ -505,7 +493,7 @@ impl PacRulesView {
         let on_copy: CopyRuleCallback = Rc::new(move |expr, _window, cx| {
             write_clipboard(&expr);
             let lang = copy_ctrl.config().language;
-            show_hud_toast(tr(lang, "已复制 PAC 规则", "Copied PAC rule"), cx);
+            show_hud_toast(t!(lang, "pac.toast.rule_copied"), cx);
         });
         let on_toggle_override: ToggleOverrideCallback =
             Rc::new(move |domain, target_action, window, cx| {
@@ -669,8 +657,8 @@ impl PacRulesView {
         let ctrl = Arc::clone(&self.controller);
         let text_for_save = updated_text.clone();
         let hud_msg = match target_action {
-            PacRuleAction::Direct => tr(lang, "已添加直连例外", "Added direct exception"),
-            PacRuleAction::Proxy => tr(lang, "已添加代理规则", "Added proxy rule"),
+            PacRuleAction::Direct => t!(lang, "pac.toast.added_direct"),
+            PacRuleAction::Proxy => t!(lang, "pac.toast.added_proxy"),
         };
         cx.spawn_in(window, async move |weak, cx| {
             let res = cx
@@ -737,7 +725,7 @@ impl PacRulesView {
                         Ok(_) => {
                             this.loaded_user_rules = saved_text;
                             (this.on_saved)(None, false, cx);
-                            show_hud_toast(tr(lang, "已更新 PAC 规则", "Updated PAC rules"), cx);
+                            show_hud_toast(t!(lang, "pac.toast.updated"), cx);
                             close_window_deferred(window, cx);
                         }
                         Err(err) => {
@@ -767,11 +755,11 @@ impl Render for PacRulesView {
             (
                 PacTab::Overview,
                 if self.loading {
-                    tr(lang, "全部规则", "All Rules").to_string()
+                    t!(lang, "pac.tab.all_rules").to_string()
                 } else {
                     format!(
                         "{} ({})",
-                        tr(lang, "全部规则", "All Rules"),
+                        t!(lang, "pac.tab.all_rules"),
                         self.detailed.entries.len()
                     )
                 },
@@ -779,19 +767,16 @@ impl Render for PacRulesView {
             (
                 PacTab::UserRules,
                 if self.loading {
-                    tr(lang, "用户规则", "User Rules").to_string()
+                    t!(lang, "pac.tab.user_rules").to_string()
                 } else {
                     format!(
                         "{} ({})",
-                        tr(lang, "用户规则", "User Rules"),
+                        t!(lang, "pac.tab.user_rules"),
                         self.detailed.user_count
                     )
                 },
             ),
-            (
-                PacTab::Script,
-                tr(lang, "PAC 脚本", "PAC Script").to_string(),
-            ),
+            (PacTab::Script, t!(lang, "pac.tab.script").to_string()),
         ];
 
         div()
@@ -874,27 +859,26 @@ impl PacRulesView {
         let pac_url_copy = pac_url.clone();
 
         let summary_text = if self.loading {
-            tr(
-                lang,
-                "正在加载并合并 PAC 规则…",
-                "Loading and compiling PAC rules…",
-            )
-            .to_string()
+            t!(lang, "pac.overview.loading").to_string()
         } else {
-            match lang {
-                AppLanguage::Zh => format!(
-                    "整体生效规则：共 {total} 条（走代理 {proxy_count} · 直连例外 {direct_count} · 用户规则 {user_count} · GFWList {gfw_count}）；拖动表头边缘可调整列宽。"
-                ),
-                AppLanguage::En => format!(
-                    "Effective rules: {total} total (Proxy {proxy_count} · Direct {direct_count} · User {user_count} · GFWList {gfw_count}); drag column edges to resize."
-                ),
-            }
+            tf!(
+                lang,
+                "pac.overview.summary",
+                total = total,
+                proxy = proxy_count,
+                direct = direct_count,
+                user = user_count,
+                gfw = gfw_count
+            )
         };
 
-        let footer_text = match lang {
-            AppLanguage::Zh => format!("显示 {shown} / {total} 条 · {pac_url}"),
-            AppLanguage::En => format!("Showing {shown} / {total} · {pac_url}"),
-        };
+        let footer_text = tf!(
+            lang,
+            "pac.overview.footer",
+            shown = shown,
+            total = total,
+            url = pac_url
+        );
 
         div()
             .flex_1()
@@ -973,7 +957,7 @@ impl PacRulesView {
                     .justify_center()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child(tr(lang, "正在加载规则…", "Loading rules…"))
+                    .child(t!(lang, "pac.overview.loading_short"))
                     .into_any_element()
             } else {
                 DataTable::new(&self.table_state)
@@ -1006,13 +990,10 @@ impl PacRulesView {
                     .child(
                         div().flex_shrink_0().child(
                             Button::new("pac-copy-url")
-                                .label(tr(lang, "复制 PAC 地址", "Copy PAC URL"))
+                                .label(t!(lang, "pac.action.copy_url"))
                                 .on_click(cx.listener(move |_this, _, _window, cx| {
                                     write_clipboard(&pac_url_copy);
-                                    show_hud_toast(
-                                        tr(lang, "已复制 PAC 地址", "Copied PAC URL"),
-                                        cx,
-                                    );
+                                    show_hud_toast(t!(lang, "pac.toast.url_copied"), cx);
                                 })),
                         ),
                     ),
@@ -1043,11 +1024,7 @@ impl PacRulesView {
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(tr(
-                                lang,
-                                "AutoProxy 语法，与 GFWList 合并生成整体 PAC。|| 匹配域名走代理，@@ 表示直连例外，! 开头为注释。",
-                                "AutoProxy syntax merged with GFWList. Use || for proxy domains, @@ for direct exceptions, and ! for comments.",
-                            )),
+                            .child(t!(lang, "pac.user_rules.hint")),
                     )
                     .child(
                         div()
@@ -1068,7 +1045,7 @@ impl PacRulesView {
                     .child(
                         Button::new("pac-cancel")
                             .min_w(px(88.))
-                            .label(tr(lang, "取消", "Cancel"))
+                            .label(t!(lang, "common.cancel"))
                             .disabled(self.saving)
                             .on_click(cx.listener(|_this, _, window, cx| {
                                 close_window_deferred(window, cx);
@@ -1079,9 +1056,9 @@ impl PacRulesView {
                             .min_w(px(136.))
                             .primary()
                             .label(if self.saving {
-                                tr(lang, "保存中…", "Saving…")
+                                t!(lang, "common.saving")
                             } else {
-                                tr(lang, "保存并更新 PAC", "Save & Update PAC")
+                                t!(lang, "pac.action.save_update")
                             })
                             .disabled(self.saving)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1106,10 +1083,7 @@ impl PacRulesView {
         let muted = theme.muted_foreground;
         let fg = theme.foreground;
 
-        let header_text = match lang {
-            AppLanguage::Zh => format!("{pac_url}  ({line_count} 行)"),
-            AppLanguage::En => format!("{pac_url}  ({line_count} lines)"),
-        };
+        let header_text = tf!(lang, "pac.script.header", url = pac_url, lines = line_count);
 
         div()
             .flex_1()
@@ -1144,24 +1118,18 @@ impl PacRulesView {
                             .gap_2()
                             .child(
                                 Button::new("pac-script-copy-url")
-                                    .label(tr(lang, "复制地址", "Copy URL"))
+                                    .label(t!(lang, "pac.action.copy_url_short"))
                                     .on_click(cx.listener(move |_this, _, _window, cx| {
                                         write_clipboard(&pac_url_copy);
-                                        show_hud_toast(
-                                            tr(lang, "已复制 PAC 地址", "Copied PAC URL"),
-                                            cx,
-                                        );
+                                        show_hud_toast(t!(lang, "pac.toast.url_copied"), cx);
                                     })),
                             )
                             .child(
                                 Button::new("pac-script-copy-body")
-                                    .label(tr(lang, "复制完整脚本", "Copy Script"))
+                                    .label(t!(lang, "pac.action.copy_script"))
                                     .on_click(cx.listener(move |_this, _, _window, cx| {
                                         write_clipboard(&pac_script_copy);
-                                        show_hud_toast(
-                                            tr(lang, "已复制 PAC 脚本", "Copied PAC script"),
-                                            cx,
-                                        );
+                                        show_hud_toast(t!(lang, "pac.toast.script_copied"), cx);
                                     })),
                             ),
                     ),

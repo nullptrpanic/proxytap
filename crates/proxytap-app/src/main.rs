@@ -14,11 +14,12 @@ use gpui_kit::{
     WindowBounds, WindowOptions,
 };
 use proxytap_core::LocalProxyEngine;
+use proxytap_i18n::{key, t, tf};
 use proxytap_logger::{
     LoggerEntry, error, info, init_single_file, resolve_level_from_env, resolve_log_dir, warn,
 };
 use proxytap_transparent::{RealTransparentProxyBackend, TransparentStatus};
-use proxytap_tray::config::{AppLanguage, ProxyMode};
+use proxytap_tray::config::ProxyMode;
 use proxytap_tray::{
     ConfigStore, ControllerError, MacOsLaunchctlEnvBackend, MitmToggleOutcome, RealSysProxyBackend,
     TrayAppController, TrayController, TrayEvent,
@@ -26,7 +27,7 @@ use proxytap_tray::{
 
 use crate::platform::{raise_nofile_limit, read_clipboard, show_hud_toast, write_clipboard};
 use crate::ui::alert_view::AlertKind;
-use crate::ui::i18n::{format_controller_error, format_transparent_detail, tr};
+use crate::ui::i18n::{format_controller_error, format_transparent_detail};
 use crate::ui::pac_rules_view::PacTab;
 use crate::ui::prefs_view::PrefsTab;
 use crate::ui::theme::sync_macos_theme;
@@ -323,9 +324,9 @@ fn handle_tray_event(
                         let snapshot = fast_ctrl.tray_snapshot();
                         fast_tray.borrow_mut().update(&snapshot);
                         let label = if snapshot.enabled {
-                            tr(snapshot.language, "ProxyTap 已开启", "ProxyTap Turned On")
+                            t!(snapshot.language, "toast.proxytap_on")
                         } else {
-                            tr(snapshot.language, "ProxyTap 已关闭", "ProxyTap Turned Off")
+                            t!(snapshot.language, "toast.proxytap_off")
                         };
                         show_hud_toast(label, cx);
                     });
@@ -363,10 +364,8 @@ fn handle_tray_event(
                         } else {
                             open_or_focus_window(
                                 WindowTarget::Alert(AlertKind::general_error(
-                                    "无法切换 ProxyTap 代理状态",
-                                    "Unable to Toggle ProxyTap",
-                                    "启动或停止本地代理服务时出现错误，请查看下方详情。",
-                                    "An error occurred while starting or stopping the local proxy.",
+                                    key!("alert.error.toggle_proxy_title"),
+                                    key!("alert.error.toggle_proxy_summary"),
                                     detail,
                                 )),
                                 None,
@@ -400,15 +399,9 @@ fn handle_tray_event(
                         fast_tray.borrow_mut().update(&snapshot);
                         let lang = snapshot.language;
                         let msg = match mode {
-                            ProxyMode::Pac => {
-                                tr(lang, "已切换到 PAC 自动模式", "Switched to PAC Auto Mode")
-                            }
-                            ProxyMode::Global => {
-                                tr(lang, "已切换到全局模式", "Switched to Global Mode")
-                            }
-                            ProxyMode::Manual => {
-                                tr(lang, "已切换到手动模式", "Switched to Manual Mode")
-                            }
+                            ProxyMode::Pac => t!(lang, "toast.mode_pac"),
+                            ProxyMode::Global => t!(lang, "toast.mode_global"),
+                            ProxyMode::Manual => t!(lang, "toast.mode_manual"),
                         };
                         show_hud_toast(msg, cx);
                     });
@@ -431,10 +424,8 @@ fn handle_tray_event(
                     if let Err(err) = res {
                         open_or_focus_window(
                             WindowTarget::Alert(AlertKind::general_error(
-                                "切换代理模式失败",
-                                "Failed to Switch Proxy Mode",
-                                "保存或应用代理模式时发生错误，详情如下。",
-                                "An error occurred while saving or applying the proxy mode.",
+                                key!("alert.error.switch_mode_title"),
+                                key!("alert.error.switch_mode_summary"),
                                 format_controller_error(snapshot.language, &err),
                             )),
                             None,
@@ -464,20 +455,16 @@ fn handle_tray_event(
                     match res {
                         Ok(()) => {
                             if let Some(label) = snapshot.selected_server_label.as_deref() {
-                                let msg = match snapshot.language {
-                                    AppLanguage::Zh => format!("已切换服务器：{label}"),
-                                    AppLanguage::En => format!("Switched to {label}"),
-                                };
+                                let msg =
+                                    tf!(snapshot.language, "toast.server_switched", label = label);
                                 show_hud_toast(&msg, cx);
                             }
                         }
                         Err(err) => {
                             open_or_focus_window(
                                 WindowTarget::Alert(AlertKind::general_error(
-                                    "切换服务器失败",
-                                    "Failed to Switch Server",
-                                    "无法热切换 Shadowsocks 节点，详情如下。",
-                                    "Unable to switch Shadowsocks server endpoint.",
+                                    key!("alert.error.switch_server_title"),
+                                    key!("alert.error.switch_server_summary"),
                                     format_controller_error(snapshot.language, &err),
                                 )),
                                 None,
@@ -515,12 +502,7 @@ fn handle_tray_event(
                     bg_tray.borrow_mut().update(&snapshot);
                     let banner = match res {
                         Some(Ok(srv)) => Banner {
-                            text: match lang {
-                                AppLanguage::Zh => format!("已导入服务器：{}", srv.display_label()),
-                                AppLanguage::En => {
-                                    format!("Imported server: {}", srv.display_label())
-                                }
-                            },
+                            text: tf!(lang, "toast.server_imported", label = srv.display_label()),
                             is_error: false,
                         },
                         Some(Err(err)) => Banner {
@@ -528,12 +510,7 @@ fn handle_tray_event(
                             is_error: true,
                         },
                         None => Banner {
-                            text: tr(
-                                lang,
-                                "剪贴板中没有文本内容",
-                                "Clipboard does not contain text",
-                            )
-                            .to_string(),
+                            text: t!(lang, "toast.clipboard_no_text").to_string(),
                             is_error: true,
                         },
                     };
@@ -574,23 +551,14 @@ fn handle_tray_event(
                                     });
                                 });
                             }
-                            let msg = match lang {
-                                AppLanguage::Zh => {
-                                    format!("GFWList 已更新（{ts} · {count} 条规则）")
-                                }
-                                AppLanguage::En => {
-                                    format!("GFWList updated ({ts} · {count} rules)")
-                                }
-                            };
+                            let msg = tf!(lang, "toast.gfwlist_updated", ts = ts, count = count);
                             show_hud_toast(&msg, cx);
                         }
                         Err(err) => {
                             open_or_focus_window(
                                 WindowTarget::Alert(AlertKind::general_error(
-                                    "更新 GFWList 失败",
-                                    "Failed to Update GFWList",
-                                    "下载或解析 GFWList 规则时发生错误，详情如下。",
-                                    "An error occurred while downloading or parsing GFWList.",
+                                    key!("alert.error.update_gfwlist_title"),
+                                    key!("alert.error.update_gfwlist_summary"),
                                     format_controller_error(lang, &err),
                                 )),
                                 None,
@@ -622,15 +590,11 @@ fn handle_tray_event(
                         fast_tray.borrow_mut().update(&snapshot);
                         let lang = snapshot.language;
                         let toast = if !target_enabled {
-                            tr(lang, "系统代理已关闭", "System Proxy Turned Off")
+                            t!(lang, "toast.system_proxy_off")
                         } else if !snapshot.enabled {
-                            tr(
-                                lang,
-                                "系统代理已开启（开启代理主开关后自动生效）",
-                                "System Proxy armed (activates when ProxyTap turns on)",
-                            )
+                            t!(lang, "toast.system_proxy_armed")
                         } else {
-                            tr(lang, "系统代理已开启", "System Proxy Turned On")
+                            t!(lang, "toast.system_proxy_on")
                         };
                         show_hud_toast(toast, cx);
                     });
@@ -657,10 +621,8 @@ fn handle_tray_event(
                     if let Err(err) = res {
                         open_or_focus_window(
                             WindowTarget::Alert(AlertKind::general_error(
-                                "切换系统代理状态失败",
-                                "Failed to Toggle System Proxy",
-                                "保存或应用系统代理状态时发生错误，详情如下。",
-                                "An error occurred while updating System Proxy state.",
+                                key!("alert.error.toggle_sysproxy_title"),
+                                key!("alert.error.toggle_sysproxy_summary"),
                                 format_controller_error(lang, &err),
                             )),
                             None,
@@ -737,15 +699,11 @@ fn handle_tray_event(
                         }
                         Ok(_) => {
                             let toast = if !target_enabled {
-                                tr(lang, "透明代理已关闭", "Transparent Proxy Turned Off")
+                                t!(lang, "toast.transparent_off")
                             } else if !snapshot.enabled {
-                                tr(
-                                    lang,
-                                    "透明代理已开启（开启代理主开关后自动生效）",
-                                    "Transparent Proxy armed (activates when ProxyTap turns on)",
-                                )
+                                t!(lang, "toast.transparent_armed")
                             } else {
-                                tr(lang, "透明代理已开启", "Transparent Proxy Turned On")
+                                t!(lang, "toast.transparent_on")
                             };
                             show_hud_toast(toast, cx);
                         }
@@ -769,10 +727,7 @@ fn handle_tray_event(
         TrayEvent::CopyShellCommand => {
             let lang = controller.config().language;
             write_clipboard(&controller.shell_export_command());
-            show_hud_toast(
-                tr(lang, "已复制终端代理命令", "Copied terminal proxy command"),
-                cx,
-            );
+            show_hud_toast(t!(lang, "toast.shell_cmd_copied"), cx);
         }
         TrayEvent::OpenTrafficPanel => {
             open_or_focus_window(WindowTarget::Traffic, None, controller, tray, windows, cx);
@@ -957,27 +912,16 @@ fn trigger_toggle_mitm(
             });
             match res {
                 Ok(MitmToggleOutcome::Enabled) => {
-                    show_hud_toast(
-                        tr(lang, "已开启中间人解密", "MITM Decryption Turned On"),
-                        cx,
-                    );
+                    show_hud_toast(t!(lang, "toast.mitm_on"), cx);
                 }
                 Ok(MitmToggleOutcome::Disabled) => {
-                    show_hud_toast(
-                        tr(lang, "已关闭中间人解密", "MITM Decryption Turned Off"),
-                        cx,
-                    );
+                    show_hud_toast(t!(lang, "toast.mitm_off"), cx);
                 }
                 Ok(MitmToggleOutcome::RequiresCaTrust) => {
                     open_or_focus_window(
                         WindowTarget::PreferencesMitmCa,
                         Some(Banner {
-                            text: tr(
-                                lang,
-                                "请先安装并信任 ProxyTap 根证书，然后才能开启中间人解密。",
-                                "Please install and trust the ProxyTap Root CA first before enabling MITM decryption.",
-                            )
-                            .to_string(),
+                            text: t!(lang, "toast.mitm_requires_ca").to_string(),
                             is_error: true,
                         }),
                         &bg_ctrl,
@@ -989,10 +933,8 @@ fn trigger_toggle_mitm(
                 Err(err) => {
                     open_or_focus_window(
                         WindowTarget::Alert(AlertKind::general_error(
-                            "切换中间人解密失败",
-                            "Failed to Toggle MITM Decryption",
-                            "保存或应用中间人解密开关时发生错误，详情如下。",
-                            "An error occurred while updating MITM decryption state.",
+                            key!("alert.error.toggle_mitm_title"),
+                            key!("alert.error.toggle_mitm_summary"),
                             format_controller_error(lang, &err),
                         )),
                         None,
@@ -1017,23 +959,11 @@ fn notify_mitm_ca_revoked(
     let snapshot = controller.tray_snapshot();
     let lang = snapshot.language;
     tray.borrow_mut().update(&snapshot);
-    show_hud_toast(
-        tr(
-            lang,
-            "根证书已失效，中间人解密已自动关闭",
-            "Root CA removed — MITM turned off",
-        ),
-        cx,
-    );
+    show_hud_toast(t!(lang, "toast.mitm_ca_revoked_short"), cx);
     open_or_focus_window(
         WindowTarget::PreferencesMitmCa,
         Some(Banner {
-            text: tr(
-                lang,
-                "检测到 ProxyTap 根证书已被删除或取消信任，中间人解密开关已自动关闭，请重新安装并信任根证书。",
-                "ProxyTap Root CA was removed or untrusted. MITM decryption has been automatically turned off — please reinstall and trust the Root CA.",
-            )
-            .to_string(),
+            text: t!(lang, "toast.mitm_ca_revoked_banner").to_string(),
             is_error: true,
         }),
         controller,

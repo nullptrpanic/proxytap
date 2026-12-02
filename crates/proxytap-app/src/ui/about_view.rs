@@ -1,9 +1,8 @@
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::*;
-use proxytap_tray::AppLanguage;
+use proxytap_i18n::{t, tf};
 
 use super::SharedController;
-use super::i18n::tr;
 
 pub fn render_about_view(controller: &SharedController, cx: &App) -> AnyElement {
     let theme = cx.theme();
@@ -11,28 +10,20 @@ pub fn render_about_view(controller: &SharedController, cx: &App) -> AnyElement 
     let lang = cfg.language;
     let status = controller.engine_status();
 
-    let http_line = match (lang, status.http_addr) {
-        (AppLanguage::Zh, Some(addr)) => format!("HTTP 代理运行中：{addr}"),
-        (AppLanguage::En, Some(addr)) => format!("HTTP Proxy running: {addr}"),
-        (AppLanguage::Zh, None) => format!(
-            "HTTP 代理未运行（配置监听 {}:{}）",
-            cfg.http.listen_addr, cfg.http.port
-        ),
-        (AppLanguage::En, None) => format!(
-            "HTTP Proxy stopped (configured {}:{})",
-            cfg.http.listen_addr, cfg.http.port
+    let http_line = match status.http_addr {
+        Some(addr) => tf!(lang, "about.http_running", addr = addr),
+        None => tf!(
+            lang,
+            "about.http_stopped",
+            host = cfg.http.listen_addr,
+            port = cfg.http.port
         ),
     };
-    let pac_line = match (lang, status.pac_addr) {
-        (AppLanguage::Zh, Some(addr)) => format!("PAC 服务运行中：http://{addr}/proxy.pac"),
-        (AppLanguage::En, Some(addr)) => format!("PAC Server running: http://{addr}/proxy.pac"),
-        (AppLanguage::Zh, None) => format!("PAC 服务未运行（配置端口 {}）", cfg.pac.port),
-        (AppLanguage::En, None) => format!("PAC Server stopped (configured port {})", cfg.pac.port),
+    let pac_line = match status.pac_addr {
+        Some(addr) => tf!(lang, "about.pac_running", addr = addr),
+        None => tf!(lang, "about.pac_stopped", port = cfg.pac.port),
     };
-    let version_line = match lang {
-        AppLanguage::Zh => format!("版本 {}", env!("CARGO_PKG_VERSION")),
-        AppLanguage::En => format!("Version {}", env!("CARGO_PKG_VERSION")),
-    };
+    let version_line = tf!(lang, "about.version", version = env!("CARGO_PKG_VERSION"));
 
     div()
         .flex()
@@ -62,11 +53,7 @@ pub fn render_about_view(controller: &SharedController, cx: &App) -> AnyElement 
                 .text_center()
                 .text_sm()
                 .text_color(theme.muted_foreground)
-                .child(tr(
-                    lang,
-                    "轻量、自包含的 macOS 原生代理工具（纯 Rust 核心，零外部依赖）。",
-                    "Lightweight, self-contained native macOS proxy utility (pure Rust core, zero external dependencies).",
-                )),
+                .child(t!(lang, "about.description")),
         )
         .child(
             div()

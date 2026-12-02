@@ -9,6 +9,7 @@ use gpui_kit::component::select::{Select, SelectItem};
 use gpui_kit::component::{Icon, IndexPath, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use proxytap_i18n::{t, tf};
 use proxytap_mitm::{MitmFlowContext, evaluate_mitm};
 use proxytap_transparent::{
     DetailedMatchResult, FlowContext, HostTokenKind, MatchDecision, RuleMatchOrigin,
@@ -21,7 +22,6 @@ use uuid::Uuid;
 
 use crate::platform::show_hud_toast;
 
-use super::i18n::tr;
 use super::prefs_view::{PrefsTab, PrefsView};
 use super::tag_input::{
     TagKind, chips_from_model_tokens, commit_tag_tokens, host_token_error_detail,
@@ -102,7 +102,7 @@ impl ProxyServerDraft {
     pub fn display_name(&self, lang: AppLanguage) -> String {
         let trimmed = self.name.trim();
         if trimmed.is_empty() {
-            tr(lang, "未命名代理", "Untitled Proxy").to_string()
+            t!(lang, "prefs.transparent.untitled_proxy").to_string()
         } else {
             trimmed.to_string()
         }
@@ -112,7 +112,7 @@ impl ProxyServerDraft {
         let host = self.host.trim();
         let port = self.port_text.trim();
         let host_disp = if host.is_empty() {
-            tr(lang, "未填写", "Not set")
+            t!(lang, "prefs.transparent.not_set")
         } else {
             host
         };
@@ -145,20 +145,18 @@ impl ProxyServerDraft {
         let label = self.display_name(lang);
         let host = self.host.trim().to_string();
         if host.is_empty() {
-            return Err(match lang {
-                AppLanguage::Zh => format!("代理服务器「{label}」的地址不能为空"),
-                AppLanguage::En => format!("Proxy server \"{label}\" host cannot be empty"),
-            });
+            return Err(tf!(
+                lang,
+                "prefs.transparent.err.proxy_host_empty",
+                label = label
+            ));
         }
         if !proxytap_transparent::is_valid_proxy_host(&host) {
-            return Err(match lang {
-                AppLanguage::Zh => format!("代理服务器「{label}」的地址包含非法空白或控制字符"),
-                AppLanguage::En => {
-                    format!(
-                        "Proxy server \"{label}\" host contains invalid whitespace or control characters"
-                    )
-                }
-            });
+            return Err(tf!(
+                lang,
+                "prefs.transparent.err.proxy_host_invalid",
+                label = label
+            ));
         }
         let port = self
             .port_text
@@ -166,11 +164,12 @@ impl ProxyServerDraft {
             .parse::<u16>()
             .ok()
             .filter(|p| *p > 0)
-            .ok_or_else(|| match lang {
-                AppLanguage::Zh => format!("代理服务器「{label}」的端口必须在 1-65535 之间"),
-                AppLanguage::En => {
-                    format!("Proxy server \"{label}\" port must be between 1 and 65535")
-                }
+            .ok_or_else(|| {
+                tf!(
+                    lang,
+                    "prefs.transparent.err.proxy_port_invalid",
+                    label = label
+                )
             })?;
         Ok(TransparentProxyServer {
             id: self.id.clone(),
@@ -218,7 +217,7 @@ impl RuleDraft {
     pub fn display_name(&self, lang: AppLanguage) -> String {
         let trimmed = self.name.trim();
         if trimmed.is_empty() {
-            tr(lang, "未命名规则", "Untitled Rule").to_string()
+            t!(lang, "prefs.transparent.untitled_rule").to_string()
         } else {
             trimmed.to_string()
         }
@@ -312,10 +311,11 @@ impl PrefsView {
     pub(super) fn build_proxy_choices(&self, cx: &App) -> Vec<ProxyChoice> {
         let lang = self.language;
         let builtin_ep = self.live_builtin_endpoint_display(cx);
-        let builtin_title = match lang {
-            AppLanguage::Zh => format!("ProxyTap 本地代理 ({builtin_ep}) · 内置"),
-            AppLanguage::En => format!("ProxyTap Local Proxy ({builtin_ep}) · Built-in"),
-        };
+        let builtin_title = tf!(
+            lang,
+            "prefs.transparent.builtin_choice",
+            endpoint = builtin_ep
+        );
         let mut choices = Vec::with_capacity(1 + self.tp_servers.len());
         choices.push(ProxyChoice {
             id: BUILTIN_SERVER_ID.to_string(),
@@ -464,10 +464,7 @@ impl PrefsView {
         let lang = self.language;
         let num = self.tp_rules.len() + 1;
         let id = format!("rule-{}", Uuid::new_v4());
-        let name = match lang {
-            AppLanguage::Zh => format!("新规则 {num}"),
-            AppLanguage::En => format!("New Rule {num}"),
-        };
+        let name = tf!(lang, "prefs.transparent.new_rule_name", num = num);
         self.tp_rules.push(RuleDraft {
             id: id.clone(),
             name,
@@ -516,10 +513,7 @@ impl PrefsView {
         let lang = self.language;
         let num = self.tp_servers.len() + 1;
         let id = format!("srv-{}", Uuid::new_v4());
-        let name = match lang {
-            AppLanguage::Zh => format!("HTTP 代理 {num}"),
-            AppLanguage::En => format!("HTTP Proxy {num}"),
-        };
+        let name = tf!(lang, "prefs.transparent.new_proxy_name", num = num);
         self.tp_servers.push(ProxyServerDraft {
             id: id.clone(),
             name,
@@ -557,10 +551,9 @@ impl PrefsView {
         self.sync_proxy_select_items(window, cx);
         self.load_selected_server_into_inputs(window, cx);
         show_hud_toast(
-            tr(
+            t!(
                 self.language,
-                "已删除代理，关联规则已安全回退到「ProxyTap 本地代理」",
-                "Proxy deleted; referencing rules fell back to ProxyTap Local Proxy",
+                "prefs.transparent.toast.proxy_deleted_fallback"
             ),
             cx,
         );
@@ -574,7 +567,7 @@ impl PrefsView {
         {
             return srv.display_name(lang);
         }
-        tr(lang, "ProxyTap 本地代理", "ProxyTap Local Proxy").to_string()
+        t!(lang, "prefs.transparent.builtin_name").to_string()
     }
 
     fn server_ref_count(&self, server_id: Option<&str>) -> usize {
@@ -615,20 +608,14 @@ impl PrefsView {
             for app_tok in &rule.apps {
                 if let Err(err) = validate_app_token(app_tok) {
                     let reason = host_token_error_detail(HostTokenKind::Invalid(err), lang);
-                    return Err(match lang {
-                        AppLanguage::Zh => {
-                            format!(
-                                "透明代理规则 #{}「{label}」中的应用匹配「{app_tok}」无效：{reason}",
-                                idx + 1
-                            )
-                        }
-                        AppLanguage::En => {
-                            format!(
-                                "Rule #{} \"{label}\" has invalid app pattern \"{app_tok}\": {reason}",
-                                idx + 1
-                            )
-                        }
-                    });
+                    return Err(tf!(
+                        lang,
+                        "prefs.transparent.err.rule_app_invalid",
+                        num = idx + 1,
+                        label = label,
+                        token = app_tok,
+                        reason = reason
+                    ));
                 }
             }
             for host_tok in &rule.hosts {
@@ -636,20 +623,14 @@ impl PrefsView {
                     && !kind.is_valid()
                 {
                     let reason = host_token_error_detail(kind, lang);
-                    return Err(match lang {
-                        AppLanguage::Zh => {
-                            format!(
-                                "透明代理规则 #{}「{label}」中的目标主机「{host_tok}」无效：{reason}",
-                                idx + 1
-                            )
-                        }
-                        AppLanguage::En => {
-                            format!(
-                                "Rule #{} \"{label}\" has invalid target host \"{host_tok}\": {reason}",
-                                idx + 1
-                            )
-                        }
-                    });
+                    return Err(tf!(
+                        lang,
+                        "prefs.transparent.err.rule_host_invalid",
+                        num = idx + 1,
+                        label = label,
+                        token = host_tok,
+                        reason = reason
+                    ));
                 }
             }
             rules.push(rule.to_model(lang));
@@ -756,23 +737,24 @@ impl PrefsView {
         let amber = warning_color(is_dark);
 
         let (status_dot, status_label) = match &self.tp_status {
-            TransparentStatus::Running => (green, tr(lang, "扩展运行中", "Extension Running")),
-            TransparentStatus::Starting => (amber, tr(lang, "扩展启动中", "Extension Starting")),
-            TransparentStatus::NeedsApproval => (amber, tr(lang, "等待系统批准", "Needs Approval")),
-            TransparentStatus::NotInApplications => (
-                amber,
-                tr(lang, "需移至 /Applications", "Move to /Applications"),
-            ),
+            TransparentStatus::Running => (green, t!(lang, "prefs.transparent.status.running")),
+            TransparentStatus::Starting => (amber, t!(lang, "prefs.transparent.status.starting")),
+            TransparentStatus::NeedsApproval => {
+                (amber, t!(lang, "prefs.transparent.status.needs_approval"))
+            }
+            TransparentStatus::NotInApplications => {
+                (amber, t!(lang, "tray.badge.move_to_applications"))
+            }
             TransparentStatus::NotInstalled => (
                 theme.muted_foreground,
-                tr(lang, "未安装扩展", "Not Installed"),
+                t!(lang, "prefs.transparent.status.not_installed"),
             ),
             TransparentStatus::Stopped => (
                 theme.muted_foreground,
-                tr(lang, "扩展已停止", "Extension Stopped"),
+                t!(lang, "prefs.transparent.status.stopped"),
             ),
             TransparentStatus::Error(_) => {
-                (theme.danger, tr(lang, "扩展状态异常", "Extension Error"))
+                (theme.danger, t!(lang, "prefs.transparent.status.error"))
             }
         };
 
@@ -840,7 +822,7 @@ impl PrefsView {
                                         this.tp_sub_tab = TransparentSubTab::Rules;
                                         cx.notify();
                                     }))
-                                    .child(tr(lang, "路由规则", "Proxification Rules"))
+                                    .child(t!(lang, "prefs.transparent.subtab.rules"))
                                     .child(count_chip(rules_total, is_dark, theme)),
                             )
                             .child(
@@ -876,7 +858,7 @@ impl PrefsView {
                                         this.load_selected_server_into_inputs(window, cx);
                                         cx.notify();
                                     }))
-                                    .child(tr(lang, "代理服务器", "Proxy Servers"))
+                                    .child(t!(lang, "prefs.transparent.subtab.proxies"))
                                     .child(count_chip(servers_total, is_dark, theme)),
                             ),
                     )
@@ -936,7 +918,7 @@ impl PrefsView {
                                         cx.notify();
                                     }))
                                     .child(Icon::new(LucideIcon::FlaskConical).size(px(12.5)))
-                                    .child(tr(lang, "匹配测试器", "Rule Tester")),
+                                    .child(t!(lang, "prefs.transparent.tester.title")),
                             ),
                     ),
             )
@@ -966,38 +948,47 @@ impl PrefsView {
 
         let matched_name = match &res.origin {
             RuleMatchOrigin::BuiltinLoopback => {
-                tr(lang, "Localhost & 防回环", "Localhost & Anti-Loop").to_string()
+                t!(lang, "prefs.transparent.builtin_rule_title").to_string()
             }
             RuleMatchOrigin::CustomRule { index, name, .. } => format!("#{} {name}", index + 1),
             RuleMatchOrigin::DefaultFallback => {
-                tr(lang, "Default (默认兜底)", "Default (Fallback)").to_string()
+                t!(lang, "prefs.transparent.default_rule_short").to_string()
             }
             RuleMatchOrigin::ProxyInactive => {
-                tr(lang, "主开关已关闭", "Master Switch Off").to_string()
+                t!(lang, "prefs.transparent.master_switch_off").to_string()
             }
         };
 
         let (pill_color, pill_text) = match &res.decision {
-            MatchDecision::Direct => (green, tr(lang, "直接访问", "Direct").to_string()),
-            MatchDecision::Block => (theme.danger, tr(lang, "阻止", "Block").to_string()),
+            MatchDecision::Direct => (
+                green,
+                t!(lang, "prefs.transparent.action.direct").to_string(),
+            ),
+            MatchDecision::Block => (
+                theme.danger,
+                t!(lang, "prefs.transparent.action.block").to_string(),
+            ),
             MatchDecision::Proxy(ep) => {
                 let srv_name = if ep.is_local_builtin {
-                    tr(lang, "ProxyTap 本地代理", "ProxyTap Local Proxy").to_string()
+                    t!(lang, "prefs.transparent.builtin_name").to_string()
                 } else {
                     ep.name.clone()
                 };
-                let label = match lang {
-                    AppLanguage::Zh => format!("走代理：{srv_name} ({})", ep.display_address()),
-                    AppLanguage::En => format!("Proxy: {srv_name} ({})", ep.display_address()),
-                };
+                let label = tf!(
+                    lang,
+                    "prefs.transparent.tester.action_proxy",
+                    name = srv_name,
+                    addr = ep.display_address()
+                );
                 (theme.primary, label)
             }
         };
 
-        let hit_label = match lang {
-            AppLanguage::Zh => format!("命中「{matched_name}」"),
-            AppLanguage::En => format!("Matched \"{matched_name}\""),
-        };
+        let hit_label = tf!(
+            lang,
+            "prefs.transparent.tester.hit_rule",
+            name = matched_name
+        );
 
         div()
             .flex_shrink_0()
@@ -1015,7 +1006,7 @@ impl PrefsView {
                     .flex_shrink_0()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.muted_foreground)
-                    .child(tr(lang, "实时模拟：", "Live Test:")),
+                    .child(t!(lang, "prefs.transparent.tester.live_prefix")),
             )
             .child(
                 div()
@@ -1080,7 +1071,7 @@ impl PrefsView {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(amber)
                                 .child(Icon::new(LucideIcon::LockOpen).size(px(10.5)))
-                                .child(tr(lang, "中间人解密", "MITM Decrypt")),
+                                .child(t!(lang, "prefs.transparent.tester.mitm_decrypt")),
                         )
                     }),
             )
@@ -1127,14 +1118,18 @@ impl PrefsView {
         let can_up = sel_idx.is_some_and(|i| i > 0);
         let can_down = sel_idx.is_some_and(|i| i + 1 < self.tp_rules.len());
 
-        let footer_count = match lang {
-            AppLanguage::Zh => format!("{} 条自定义", self.tp_rules.len()),
-            AppLanguage::En => format!("{} custom", self.tp_rules.len()),
-        };
+        let footer_count = tf!(
+            lang,
+            "prefs.transparent.rules.custom_count",
+            count = self.tp_rules.len()
+        );
 
         let def_is_direct = self.tp_default_action == TransparentAction::Direct;
         let (def_badge_text, def_badge_color) = if def_is_direct {
-            (tr(lang, "直接访问", "Direct").to_string(), green)
+            (
+                t!(lang, "prefs.transparent.action.direct").to_string(),
+                green,
+            )
         } else {
             (
                 self.server_display_name(self.tp_default_proxy_id.as_deref(), lang),
@@ -1199,18 +1194,17 @@ impl PrefsView {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme.foreground)
                                             .truncate()
-                                            .child(tr(
+                                            .child(t!(
                                                 lang,
-                                                "Localhost & 防回环",
-                                                "Localhost & Anti-Loop",
+                                                "prefs.transparent.builtin_rule_title"
                                             )),
                                     )
                                     .when(matched_loopback, |el| {
-                                        el.child(hit_badge(tr(lang, "命中", "Hit"), green))
+                                        el.child(hit_badge(t!(lang, "common.hit"), green))
                                     }),
                             )
                             .child(soft_badge(
-                                tr(lang, "直接访问", "Direct").to_string(),
+                                t!(lang, "prefs.transparent.action.direct").to_string(),
                                 green,
                             )),
                     )
@@ -1228,10 +1222,11 @@ impl PrefsView {
         }
 
         // Section divider
-        let custom_count_text = match lang {
-            AppLanguage::Zh => format!("{} 条", self.tp_rules.len()),
-            AppLanguage::En => format!("{}", self.tp_rules.len()),
-        };
+        let custom_count_text = tf!(
+            lang,
+            "prefs.transparent.rules.count_badge",
+            count = self.tp_rules.len()
+        );
         list_items.push(
             div()
                 .px_1()
@@ -1243,7 +1238,7 @@ impl PrefsView {
                 .text_size(px(11.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.muted_foreground)
-                .child(tr(lang, "自定义规则", "Custom Rules"))
+                .child(t!(lang, "prefs.transparent.rules.section_custom"))
                 .child(custom_count_text)
                 .into_any_element(),
         );
@@ -1267,10 +1262,14 @@ impl PrefsView {
             let selected = self.tp_selected_rule == RuleSelection::Custom(rule.id.clone());
             let hit = matched_custom_id == Some(rule.id.as_str());
             let (badge_label, badge_color) = match rule.action {
-                TransparentAction::Direct => (tr(lang, "直接访问", "Direct").to_string(), green),
-                TransparentAction::Block => {
-                    (tr(lang, "拒绝连接", "Block").to_string(), theme.danger)
-                }
+                TransparentAction::Direct => (
+                    t!(lang, "prefs.transparent.action.direct").to_string(),
+                    green,
+                ),
+                TransparentAction::Block => (
+                    t!(lang, "prefs.transparent.action.block_long").to_string(),
+                    theme.danger,
+                ),
                 TransparentAction::Proxy => (
                     self.server_display_name(rule.proxy_id.as_deref(), lang),
                     theme.primary,
@@ -1278,10 +1277,12 @@ impl PrefsView {
             };
             let app_summary = summarize_chips(&rule.apps);
             let host_summary = summarize_chips(&rule.hosts);
-            let summary_line = match lang {
-                AppLanguage::Zh => format!("应用: {app_summary} · 目标: {host_summary}"),
-                AppLanguage::En => format!("Apps: {app_summary} · Hosts: {host_summary}"),
-            };
+            let summary_line = tf!(
+                lang,
+                "prefs.transparent.rules.summary_line",
+                apps = app_summary,
+                hosts = host_summary
+            );
 
             list_items.push(
                 div()
@@ -1362,7 +1363,7 @@ impl PrefsView {
                                             .child(rule.display_name(lang)),
                                     )
                                     .when(hit, |el| {
-                                        el.child(hit_badge(tr(lang, "命中", "Hit"), theme.primary))
+                                        el.child(hit_badge(t!(lang, "common.hit"), theme.primary))
                                     }),
                             )
                             .child(soft_badge(badge_label, badge_color)),
@@ -1391,11 +1392,7 @@ impl PrefsView {
                     .bg(elevated_card_bg(is_dark).opacity(0.45))
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(tr(
-                        lang,
-                        "暂无自定义规则，点击左下角「新建」添加直连或代理规则。",
-                        "No custom rules yet. Click \"New\" below to add a direct or proxy rule.",
-                    ))
+                    .child(t!(lang, "prefs.transparent.rules.empty_hint"))
                     .into_any_element(),
             );
         }
@@ -1404,17 +1401,9 @@ impl PrefsView {
         if show_default {
             let selected = self.tp_selected_rule == RuleSelection::DefaultFallback;
             let def_sub = if def_is_direct {
-                tr(
-                    lang,
-                    "未命中上方规则的流量默认直连（适合与 PAC 双开）",
-                    "Unmatched traffic connects directly (ideal with PAC)",
-                )
+                t!(lang, "prefs.transparent.rules.default_direct_summary")
             } else {
-                tr(
-                    lang,
-                    "未命中上方规则的流量统一走默认代理",
-                    "Fallback for all unmatched outbound traffic",
-                )
+                t!(lang, "prefs.transparent.rules.default_proxy_summary")
             };
             list_items.push(
                 div()
@@ -1471,15 +1460,14 @@ impl PrefsView {
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(theme.foreground)
                                                     .truncate()
-                                                    .child(tr(
+                                                    .child(t!(
                                                         lang,
-                                                        "Default（默认兜底）",
-                                                        "Default (Fallback)",
+                                                        "prefs.transparent.default_rule_label"
                                                     )),
                                             )
                                             .when(matched_default, |el| {
                                                 el.child(hit_badge(
-                                                    tr(lang, "命中", "Hit"),
+                                                    t!(lang, "common.hit"),
                                                     def_badge_color,
                                                 ))
                                             }),
@@ -1537,7 +1525,7 @@ impl PrefsView {
                                     .flex_shrink_0()
                                     .text_size(px(11.))
                                     .text_color(theme.muted_foreground)
-                                    .child(tr(lang, "首条命中", "First match")),
+                                    .child(t!(lang, "common.first_match")),
                             ),
                     )
                     .child(
@@ -1755,26 +1743,20 @@ impl PrefsView {
                                                     .text_sm()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(theme.foreground)
-                                                    .child(tr(
+                                                    .child(t!(
                                                         lang,
-                                                        "Localhost & 防回环",
-                                                        "Localhost & Anti-Loop",
+                                                        "prefs.transparent.builtin_rule_title"
                                                     )),
                                             ),
                                     )
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(tr(
-                                                lang,
-                                                "始终最先匹配，防止 ProxyTap 自身流量与本机回环死循环（不可修改）。",
-                                                "Always evaluated first to prevent self-proxy and loopback routing loops (locked).",
-                                            )),
+                                        div().text_xs().text_color(theme.muted_foreground).child(
+                                            t!(lang, "prefs.transparent.rules.builtin_desc"),
+                                        ),
                                     ),
                             )
                             .child(soft_badge(
-                                tr(lang, "直接访问", "Direct").to_string(),
+                                t!(lang, "prefs.transparent.action.direct").to_string(),
                                 green,
                             )),
                     )
@@ -1798,18 +1780,16 @@ impl PrefsView {
                                             .flex_col()
                                             .gap_2()
                                             .child(field_label(
-                                                tr(
-                                                    lang,
-                                                    "不走透明代理的本机进程",
-                                                    "Excluded Local Processes",
-                                                ),
+                                                t!(lang, "prefs.transparent.rules.excluded_procs"),
                                                 theme,
                                             ))
-                                            .child(div().flex().flex_wrap().gap_1p5().children(
-                                                excluded_processes
-                                                    .into_iter()
-                                                    .map(|chip| mono_chip(chip, is_dark, theme)),
-                                            )),
+                                            .child(
+                                                div().flex().flex_wrap().gap_1p5().children(
+                                                    excluded_processes.into_iter().map(|chip| {
+                                                        mono_chip(chip, is_dark, theme)
+                                                    }),
+                                                ),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -1817,18 +1797,19 @@ impl PrefsView {
                                             .flex_col()
                                             .gap_2()
                                             .child(field_label(
-                                                tr(
+                                                t!(
                                                     lang,
-                                                    "始终直连的地址（含本机、局域网与当前代理服务器）",
-                                                    "Always Direct Addresses (Loopback, LAN & Active Upstream Servers)",
+                                                    "prefs.transparent.rules.always_direct_addrs"
                                                 ),
                                                 theme,
                                             ))
-                                            .child(div().flex().flex_wrap().gap_1p5().children(
-                                                direct_addresses
-                                                    .into_iter()
-                                                    .map(|chip| mono_chip(chip, is_dark, theme)),
-                                            )),
+                                            .child(
+                                                div().flex().flex_wrap().gap_1p5().children(
+                                                    direct_addresses.into_iter().map(|chip| {
+                                                        mono_chip(chip, is_dark, theme)
+                                                    }),
+                                                ),
+                                            ),
                                     ),
                             ),
                     )
@@ -1853,14 +1834,12 @@ impl PrefsView {
                     })
                     .map(|id| ServerSelection::Custom(id.to_string()))
                     .unwrap_or(ServerSelection::BuiltinLocal);
-                let proxy_explain = match lang {
-                    AppLanguage::Zh => format!(
-                        "当前默认代理：{def_srv_name}（{def_endpoint}）。未命中上方自定义规则的连接都会统一转发到此代理。"
-                    ),
-                    AppLanguage::En => format!(
-                        "Default proxy: {def_srv_name} ({def_endpoint}). All unmatched flows are routed through this proxy."
-                    ),
-                };
+                let proxy_explain = tf!(
+                    lang,
+                    "prefs.transparent.rules.default_proxy_explain",
+                    name = def_srv_name,
+                    endpoint = def_endpoint
+                );
 
                 div()
                     .flex_1()
@@ -1903,27 +1882,19 @@ impl PrefsView {
                                                     .text_sm()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(theme.foreground)
-                                                    .child(tr(
-                                                        lang,
-                                                        "Default（默认兜底规则）",
-                                                        "Default (Fallback Rule)",
-                                                    )),
+                                                    .child(t!(lang, "prefs.transparent.default_rule_heading")),
                                             ),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
-                                            .child(tr(
-                                                lang,
-                                                "当所有上方自定义规则均未命中时按此动作处理（固定在最底部）。",
-                                                "Applies when no custom rule above matches (pinned to bottom).",
-                                            )),
+                                            .child(t!(lang, "prefs.transparent.rules.default_desc")),
                                     ),
                             )
                             .child(soft_badge(
                                 if is_direct {
-                                    tr(lang, "直接访问", "Direct").to_string()
+                                    t!(lang, "prefs.transparent.action.direct").to_string()
                                 } else {
                                     def_srv_name
                                 },
@@ -1949,14 +1920,14 @@ impl PrefsView {
                                             .flex()
                                             .gap_3()
                                             .child(summary_card(
-                                                tr(lang, "匹配应用", "Applications"),
-                                                tr(lang, "*（所有应用）", "* (All Applications)"),
+                                                t!(lang, "prefs.transparent.rules.match_apps"),
+                                                t!(lang, "prefs.transparent.rules.all_apps"),
                                                 is_dark,
                                                 theme,
                                             ))
                                             .child(summary_card(
-                                                tr(lang, "匹配目标主机", "Target Hosts"),
-                                                tr(lang, "*（所有域名与 IP）", "* (All Domains & IPs)"),
+                                                t!(lang, "prefs.transparent.rules.match_hosts"),
+                                                t!(lang, "prefs.transparent.rules.all_hosts"),
                                                 is_dark,
                                                 theme,
                                             )),
@@ -1978,7 +1949,7 @@ impl PrefsView {
                                                     .justify_between()
                                                     .gap_3()
                                                     .child(field_label(
-                                                        tr(lang, "默认执行动作", "Default Action"),
+                                                        t!(lang, "prefs.transparent.rules.default_action"),
                                                         theme,
                                                     ))
                                                     .child(
@@ -2016,11 +1987,7 @@ impl PrefsView {
                                                                             cx.notify();
                                                                         },
                                                                     ))
-                                                                    .child(tr(
-                                                                        lang,
-                                                                        "直接访问 (Direct)",
-                                                                        "Direct",
-                                                                    )),
+                                                                    .child(t!(lang, "prefs.transparent.action.direct_option")),
                                                             )
                                                             .child(
                                                                 div()
@@ -2052,11 +2019,7 @@ impl PrefsView {
                                                                             cx.notify();
                                                                         },
                                                                     ))
-                                                                    .child(tr(
-                                                                        lang,
-                                                                        "走代理 (Proxy)",
-                                                                        "Proxy",
-                                                                    )),
+                                                                    .child(t!(lang, "prefs.transparent.action.proxy_option")),
                                                             ),
                                                     ),
                                             )
@@ -2066,11 +2029,7 @@ impl PrefsView {
                                                     .flex_col()
                                                     .gap_2()
                                                     .child(field_label(
-                                                        tr(
-                                                            lang,
-                                                            "默认代理服务器",
-                                                            "Default Proxy Server",
-                                                        ),
+                                                        t!(lang, "prefs.transparent.rules.default_proxy_server"),
                                                         theme,
                                                     ))
                                                     .child(
@@ -2089,11 +2048,7 @@ impl PrefsView {
                                                             .child(
                                                                 Button::new("tp-default-manage-proxy")
                                                                     .small()
-                                                                    .label(tr(
-                                                                        lang,
-                                                                        "管理代理",
-                                                                        "Manage Proxies",
-                                                                    ))
+                                                                    .label(t!(lang, "prefs.transparent.rules.manage_proxies"))
                                                                     .on_click(cx.listener(
                                                                         move |this, _, window, cx| {
                                                                             this.jump_to_transparent_server(
@@ -2117,11 +2072,7 @@ impl PrefsView {
                                                 div()
                                                     .text_size(px(11.5))
                                                     .text_color(theme.muted_foreground)
-                                                    .child(tr(
-                                                        lang,
-                                                        "未命中上方规则的流量默认直接放行。推荐在同时开启「系统代理 (PAC) + 透明代理」时选择此项：浏览器走 PAC 分流，终端或指定 App 按上方透明规则单独转发。",
-                                                        "Unmatched connections go direct. Ideal when running System Proxy (PAC) + Transparent Proxy together: browsers follow PAC while selected CLI/apps use custom rules above.",
-                                                    ))
+                                                    .child(t!(lang, "prefs.transparent.rules.default_direct_explain"))
                                                     .into_any_element()
                                             }),
                                     ),
@@ -2143,11 +2094,7 @@ impl PrefsView {
                         .justify_center()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(tr(
-                            lang,
-                            "请在左侧选择一条规则，或点击「新建」",
-                            "Select a rule on the left or click \"New\"",
-                        ));
+                        .child(t!(lang, "prefs.transparent.rules.select_prompt"));
                 };
 
                 let rule_enabled = rule.enabled;
@@ -2163,7 +2110,7 @@ impl PrefsView {
                     })
                     .map(|id| ServerSelection::Custom(id.to_string()))
                     .unwrap_or(ServerSelection::BuiltinLocal);
-                let pick_prompt = tr(lang, "选择应用程序", "Choose Application");
+                let pick_prompt = t!(lang, "common.choose_application");
 
                 div()
                     .flex_1()
@@ -2221,11 +2168,7 @@ impl PrefsView {
                                         div()
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
-                                            .child(tr(
-                                                lang,
-                                                "应用与目标主机同时满足（AND）即命中此规则",
-                                                "Matches when both Applications and Target Hosts match (AND)",
-                                            )),
+                                            .child(t!(lang, "prefs.transparent.rules.and_hint")),
                                     ),
                             )
                             .child(
@@ -2233,7 +2176,7 @@ impl PrefsView {
                                     Checkbox::new("tp-edit-rule-enabled")
                                         .small()
                                         .checked(rule_enabled)
-                                        .label(tr(lang, "启用规则", "Enabled"))
+                                        .label(t!(lang, "common.enabled"))
                                         .on_click(cx.listener(|this, checked: &bool, _window, cx| {
                                             if let Some(r) = this.selected_custom_rule_mut() {
                                                 r.enabled = *checked;
@@ -2263,7 +2206,7 @@ impl PrefsView {
                                             .flex()
                                             .flex_col()
                                             .gap_1p5()
-                                            .child(field_label(tr(lang, "规则名称", "Rule Name"), theme))
+                                            .child(field_label(t!(lang, "common.rule_name"), theme))
                                             .child(Input::new(&self.tp_rule_name_input).small()),
                                     )
                                     // Action + Proxy Server Selection
@@ -2284,7 +2227,7 @@ impl PrefsView {
                                                     .justify_between()
                                                     .gap_3()
                                                     .child(field_label(
-                                                        tr(lang, "执行动作", "Action"),
+                                                        t!(lang, "prefs.transparent.rules.exec_action"),
                                                         theme,
                                                     ))
                                                     .child(
@@ -2326,11 +2269,7 @@ impl PrefsView {
                                                                             }
                                                                         },
                                                                     ))
-                                                                    .child(tr(
-                                                                        lang,
-                                                                        "直接访问 (Direct)",
-                                                                        "Direct",
-                                                                    )),
+                                                                    .child(t!(lang, "prefs.transparent.action.direct_option")),
                                                             )
                                                             .child(
                                                                 div()
@@ -2366,11 +2305,7 @@ impl PrefsView {
                                                                             cx.notify();
                                                                         },
                                                                     ))
-                                                                    .child(tr(
-                                                                        lang,
-                                                                        "走代理 (Proxy)",
-                                                                        "Proxy",
-                                                                    )),
+                                                                    .child(t!(lang, "prefs.transparent.action.proxy_option")),
                                                             ),
                                                     ),
                                             )
@@ -2380,7 +2315,7 @@ impl PrefsView {
                                                     .flex_col()
                                                     .gap_1p5()
                                                     .child(field_label(
-                                                        tr(lang, "选择代理服务器", "Proxy Server"),
+                                                        t!(lang, "prefs.transparent.rules.select_proxy"),
                                                         theme,
                                                     ))
                                                     .child(
@@ -2399,11 +2334,7 @@ impl PrefsView {
                                                             .child(
                                                                 Button::new("tp-rule-manage-proxy")
                                                                     .small()
-                                                                    .label(tr(
-                                                                        lang,
-                                                                        "管理代理",
-                                                                        "Manage Proxies",
-                                                                    ))
+                                                                    .label(t!(lang, "prefs.transparent.rules.manage_proxies"))
                                                                     .on_click(cx.listener(
                                                                         move |this, _, window, cx| {
                                                                             this.jump_to_transparent_server(
@@ -2421,11 +2352,7 @@ impl PrefsView {
                                                 div()
                                                     .text_size(px(11.5))
                                                     .text_color(theme.muted_foreground)
-                                                    .child(tr(
-                                                        lang,
-                                                        "命中的连接将绕过代理，直接由系统网络访问目标地址。",
-                                                        "Matched connections bypass all proxies and connect directly.",
-                                                    ))
+                                                    .child(t!(lang, "prefs.transparent.rules.direct_explain"))
                                                     .into_any_element()
                                             }),
                                     )
@@ -2441,7 +2368,7 @@ impl PrefsView {
                                                     .items_center()
                                                     .justify_between()
                                                     .child(field_label(
-                                                        tr(lang, "应用（Applications）", "Applications"),
+                                                        t!(lang, "prefs.transparent.rules.apps_label"),
                                                         theme,
                                                     ))
                                                     .child(
@@ -2523,11 +2450,7 @@ impl PrefsView {
                                                                 Icon::new(LucideIcon::FolderOpen)
                                                                     .size(px(11.5)),
                                                             )
-                                                            .child(tr(
-                                                                lang,
-                                                                "选择应用…",
-                                                                "Choose App…",
-                                                            )),
+                                                            .child(t!(lang, "common.choose_app")),
                                                     ),
                                             )
                                             .child(render_tag_input_box(
@@ -2552,11 +2475,7 @@ impl PrefsView {
                                                 div()
                                                     .text_size(px(11.))
                                                     .text_color(theme.muted_foreground)
-                                                    .child(tr(
-                                                        lang,
-                                                        "输入进程名、.app 名称或 Bundle ID 后按回车添加卡片；支持 * 通配符，留空匹配所有应用。",
-                                                        "Press Enter to add cards. Supports process name, .app, Bundle ID, and * wildcard (blank = all).",
-                                                    )),
+                                                    .child(t!(lang, "prefs.transparent.rules.apps_hint")),
                                             ),
                                     )
                                     // Target Hosts (In-Box Removable Tag Cards — NO Target Ports!)
@@ -2566,11 +2485,7 @@ impl PrefsView {
                                             .flex_col()
                                             .gap_1p5()
                                             .child(field_label(
-                                                tr(
-                                                    lang,
-                                                    "目标主机（Target Hosts）",
-                                                    "Target Hosts",
-                                                ),
+                                                t!(lang, "common.target_hosts"),
                                                 theme,
                                             ))
                                             .child(render_tag_input_box(
@@ -2595,11 +2510,7 @@ impl PrefsView {
                                                 div()
                                                     .text_size(px(11.))
                                                     .text_color(theme.muted_foreground)
-                                                    .child(tr(
-                                                        lang,
-                                                        "按回车或逗号/分号生成卡片：支持 * 通配域名、IPv4/IPv6 CIDR、IP 段（1.1.1.1-2.2.2.2）。",
-                                                        "Press Enter, comma, or semicolon to add cards: * domain wildcard, CIDR, or IP range (1.1.1.1-2.2.2.2).",
-                                                    )),
+                                                    .child(t!(lang, "prefs.transparent.rules.hosts_hint")),
                                             ),
                                     ),
                             ),
@@ -2629,18 +2540,20 @@ impl PrefsView {
         let builtin_refs = self.server_ref_count(None);
         let builtin_selected = self.tp_selected_server == ServerSelection::BuiltinLocal;
         let total_servers = 1 + self.tp_servers.len();
-        let footer_count = match lang {
-            AppLanguage::Zh => format!("{total_servers} 个代理"),
-            AppLanguage::En => format!("{total_servers} proxies"),
-        };
+        let footer_count = tf!(
+            lang,
+            "prefs.transparent.proxies.footer_count",
+            count = total_servers
+        );
 
         let mut list_items: Vec<AnyElement> = Vec::with_capacity(total_servers);
 
         // Built-in undeletable ProxyTap Local Proxy
-        let builtin_ref_label = match lang {
-            AppLanguage::Zh => format!("{builtin_refs} 条引用"),
-            AppLanguage::En => format!("{builtin_refs} refs"),
-        };
+        let builtin_ref_label = tf!(
+            lang,
+            "prefs.transparent.proxies.ref_badge",
+            count = builtin_refs
+        );
         list_items.push(
             div()
                 .id("tp-srv-builtin")
@@ -2689,14 +2602,14 @@ impl PrefsView {
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.foreground)
                                         .truncate()
-                                        .child(tr(
-                                            lang,
-                                            "ProxyTap 本地代理",
-                                            "ProxyTap Local Proxy",
-                                        )),
+                                        .child(t!(lang, "prefs.transparent.builtin_name")),
                                 ),
                         )
-                        .child(neutral_tag(tr(lang, "内置", "Built-in"), is_dark, theme)),
+                        .child(neutral_tag(
+                            t!(lang, "prefs.transparent.proxies.builtin_badge"),
+                            is_dark,
+                            theme,
+                        )),
                 )
                 .child(
                     div()
@@ -2718,10 +2631,7 @@ impl PrefsView {
             let srv_id = srv.id.clone();
             let selected = self.tp_selected_server == ServerSelection::Custom(srv.id.clone());
             let refs = self.server_ref_count(Some(srv.id.as_str()));
-            let ref_label = match lang {
-                AppLanguage::Zh => format!("{refs} 条引用"),
-                AppLanguage::En => format!("{refs} refs"),
-            };
+            let ref_label = tf!(lang, "prefs.transparent.proxies.ref_badge", count = refs);
             list_items.push(
                 div()
                     .id(("tp-srv-row", idx))
@@ -2831,13 +2741,13 @@ impl PrefsView {
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.muted_foreground)
-                                    .child(tr(lang, "HTTP 代理服务器", "HTTP Proxy Servers")),
+                                    .child(t!(lang, "prefs.transparent.proxies.section_title")),
                             )
                             .child(
                                 div()
                                     .text_size(px(11.))
                                     .text_color(theme.muted_foreground)
-                                    .child(tr(lang, "内置不可删", "Built-in locked")),
+                                    .child(t!(lang, "prefs.transparent.proxies.builtin_locked")),
                             ),
                     )
                     .child(
@@ -2929,10 +2839,7 @@ impl PrefsView {
             ServerSelection::BuiltinLocal => {
                 let endpoint = self.live_builtin_endpoint_display(cx);
                 let refs = self.server_ref_count(None);
-                let ref_text = match lang {
-                    AppLanguage::Zh => format!("被 {refs} 条规则引用"),
-                    AppLanguage::En => format!("Referenced by {refs} rules"),
-                };
+                let ref_text = tf!(lang, "prefs.transparent.proxies.ref_detail", count = refs);
                 div()
                     .flex_1()
                     .min_w(px(0.))
@@ -2975,14 +2882,10 @@ impl PrefsView {
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(theme.foreground)
                                                     .truncate()
-                                                    .child(tr(
-                                                        lang,
-                                                        "ProxyTap 本地代理",
-                                                        "ProxyTap Local Proxy",
-                                                    )),
+                                                    .child(t!(lang, "prefs.transparent.builtin_name")),
                                             )
                                             .child(neutral_tag(
-                                                tr(lang, "内置", "Built-in"),
+                                                t!(lang, "prefs.transparent.proxies.builtin_badge"),
                                                 is_dark,
                                                 theme,
                                             )),
@@ -3033,38 +2936,26 @@ impl PrefsView {
                                                     .text_xs()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(theme.foreground)
-                                                    .child(tr(
-                                                        lang,
-                                                        "自动同步 ProxyTap 本地 HTTP 代理",
-                                                        "Automatically Synced with Local HTTP Proxy",
-                                                    )),
+                                                    .child(t!(lang, "prefs.transparent.proxies.builtin_heading")),
                                             )
                                             .child(
                                                 div()
                                                     .text_xs()
                                                     .text_color(theme.muted_foreground)
-                                                    .child(tr(
-                                                        lang,
-                                                        "自动跟随「偏好设置 → HTTP 代理」监听端口，并将流量转发至当前选中的 Shadowsocks 服务器。",
-                                                        "Follows Preferences → HTTP Proxy listen port automatically and forwards traffic to the active Shadowsocks server.",
-                                                    )),
+                                                    .child(t!(lang, "prefs.transparent.proxies.builtin_desc")),
                                             )
                                             .child(
                                                 div()
                                                     .flex()
                                                     .gap_3()
                                                     .child(summary_card(
-                                                        tr(lang, "协议类型", "Protocol"),
+                                                        t!(lang, "prefs.transparent.proxies.protocol_type"),
                                                         "HTTP / HTTPS (CONNECT)",
                                                         is_dark,
                                                         theme,
                                                     ))
                                                     .child(summary_card(
-                                                        tr(
-                                                            lang,
-                                                            "当前监听地址（只读）",
-                                                            "Current Endpoint (Read-only)",
-                                                        ),
+                                                        t!(lang, "prefs.transparent.proxies.endpoint_readonly"),
                                                         endpoint,
                                                         is_dark,
                                                         theme,
@@ -3083,21 +2974,13 @@ impl PrefsView {
                                                             .min_w(px(0.))
                                                             .text_size(px(11.5))
                                                             .text_color(theme.muted_foreground)
-                                                            .child(tr(
-                                                                lang,
-                                                                "如需更改监听端口，可切换到「HTTP 代理」标签修改。",
-                                                                "Switch to the HTTP Proxy tab to change the listen port.",
-                                                            )),
+                                                            .child(t!(lang, "prefs.transparent.proxies.change_port_hint")),
                                                     )
                                                     .child(
                                                         div().flex_shrink_0().child(
                                                             Button::new("tp-goto-http-tab")
                                                                 .small()
-                                                                .label(tr(
-                                                                    lang,
-                                                                    "前往 HTTP 代理",
-                                                                    "Open HTTP Proxy",
-                                                                ))
+                                                                .label(t!(lang, "prefs.transparent.proxies.open_http_tab"))
                                                                 .on_click(cx.listener(
                                                                     |this, _, window, cx| {
                                                                         this.select_tab(
@@ -3124,25 +3007,15 @@ impl PrefsView {
                         .justify_center()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(tr(
-                            lang,
-                            "请在左侧选择一个代理服务器",
-                            "Select a proxy server",
-                        ));
+                        .child(t!(lang, "prefs.transparent.proxies.select_prompt"));
                 };
                 let refs = self.server_ref_count(Some(srv.id.as_str()));
-                let ref_text = match lang {
-                    AppLanguage::Zh => format!("被 {refs} 条规则引用"),
-                    AppLanguage::En => format!("Referenced by {refs} rules"),
-                };
-                let fallback_notice = match lang {
-                    AppLanguage::Zh => format!(
-                        "当前有 {refs} 条规则引用此代理；若删除此代理，相关规则将自动安全回退到「ProxyTap 本地代理」。"
-                    ),
-                    AppLanguage::En => format!(
-                        "{refs} rules currently reference this proxy. Deleting it will safely fall back to ProxyTap Local Proxy."
-                    ),
-                };
+                let ref_text = tf!(lang, "prefs.transparent.proxies.ref_detail", count = refs);
+                let fallback_notice = tf!(
+                    lang,
+                    "prefs.transparent.proxies.delete_fallback_notice",
+                    count = refs
+                );
                 let auth_enabled = srv.auth_enabled;
 
                 div()
@@ -3219,7 +3092,7 @@ impl PrefsView {
                                             .flex_col()
                                             .gap_1p5()
                                             .child(field_label(
-                                                tr(lang, "代理名称", "Proxy Name"),
+                                                t!(lang, "prefs.transparent.proxies.field_name"),
                                                 theme,
                                             ))
                                             .child(Input::new(&self.tp_srv_name_input).small()),
@@ -3236,7 +3109,7 @@ impl PrefsView {
                                                     .flex_col()
                                                     .gap_1p5()
                                                     .child(field_label(
-                                                        tr(lang, "协议", "Protocol"),
+                                                        t!(lang, "prefs.transparent.proxies.field_protocol"),
                                                         theme,
                                                     ))
                                                     .child(
@@ -3263,7 +3136,7 @@ impl PrefsView {
                                                     .flex_col()
                                                     .gap_1p5()
                                                     .child(field_label(
-                                                        tr(lang, "服务器地址", "Server Host"),
+                                                        t!(lang, "prefs.transparent.proxies.field_host"),
                                                         theme,
                                                     ))
                                                     .child(
@@ -3278,7 +3151,7 @@ impl PrefsView {
                                                     .flex_col()
                                                     .gap_1p5()
                                                     .child(field_label(
-                                                        tr(lang, "端口", "Port"),
+                                                        t!(lang, "common.port"),
                                                         theme,
                                                     ))
                                                     .child(
@@ -3300,11 +3173,7 @@ impl PrefsView {
                                                 Checkbox::new("tp-srv-auth-cb")
                                                     .small()
                                                     .checked(auth_enabled)
-                                                    .label(tr(
-                                                        lang,
-                                                        "启用基础认证（Proxy-Authorization: Basic）",
-                                                        "Enable Basic Authentication (Proxy-Authorization)",
-                                                    ))
+                                                    .label(t!(lang, "prefs.transparent.proxies.enable_basic_auth"))
                                                     .on_click(cx.listener(
                                                         |this, checked: &bool, _window, cx| {
                                                             if let Some(s) =
@@ -3329,7 +3198,7 @@ impl PrefsView {
                                                                 .flex_col()
                                                                 .gap_1p5()
                                                                 .child(field_label(
-                                                                    tr(lang, "用户名", "Username"),
+                                                                    t!(lang, "prefs.transparent.proxies.field_username"),
                                                                     theme,
                                                                 ))
                                                                 .child(
@@ -3347,7 +3216,7 @@ impl PrefsView {
                                                                 .flex_col()
                                                                 .gap_1p5()
                                                                 .child(field_label(
-                                                                    tr(lang, "密码", "Password"),
+                                                                    t!(lang, "common.password"),
                                                                     theme,
                                                                 ))
                                                                 .child(

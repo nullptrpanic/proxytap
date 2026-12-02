@@ -16,6 +16,7 @@ use gpui_kit::component::scroll::{ScrollableElement, ScrollbarMode};
 use gpui_kit::component::table::{DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use proxytap_i18n::{t, tf};
 use proxytap_traffic::{
     Direction, HeaderRewriteRecord, HttpExchangeSnapshot, HttpExchangeSummary, HttpKind,
     TcpConnectionSnapshot, TcpGroupSnapshot, TcpProtocol, TrafficHub, TrafficRewriteOp,
@@ -25,7 +26,6 @@ use proxytap_tray::AppLanguage;
 
 use crate::platform::{format_byte_size, show_hud_toast, write_clipboard};
 
-use super::i18n::tr;
 use super::logs_view::{compute_json_fold_ranges, has_nested_fold_candidate, pretty_format_json};
 use super::selectable_text::{KvSelectionTracker, SelectableText};
 use super::theme::{
@@ -256,12 +256,12 @@ impl TcpFilter {
 
     fn label(self, lang: AppLanguage) -> &'static str {
         match self {
-            Self::All => tr(lang, "全部", "All"),
-            Self::Active => tr(lang, "仅活跃", "Active"),
+            Self::All => t!(lang, "common.all"),
+            Self::Active => t!(lang, "traffic.filter.active_only"),
             Self::Tls => "TLS",
-            Self::WithHttp => tr(lang, "含 HTTP", "With HTTP"),
-            Self::Errors => tr(lang, "报错", "Errors"),
-            Self::OtherPorts => tr(lang, "其他端口", "Other Ports"),
+            Self::WithHttp => t!(lang, "traffic.filter.with_http"),
+            Self::Errors => t!(lang, "traffic.filter.errors"),
+            Self::OtherPorts => t!(lang, "traffic.filter.other_ports"),
         }
     }
 }
@@ -288,12 +288,12 @@ impl HttpFilter {
 
     fn label(self, lang: AppLanguage) -> &'static str {
         match self {
-            Self::All => tr(lang, "全部", "All"),
+            Self::All => t!(lang, "common.all"),
             Self::Json => "JSON",
             Self::Sse => "SSE",
             Self::WebSocket => "WebSocket",
-            Self::NetworkErrors => tr(lang, "网络报错", "Net Errors"),
-            Self::Errors => tr(lang, "报错 / 4xx+", "Errors / 4xx+"),
+            Self::NetworkErrors => t!(lang, "traffic.filter.net_errors"),
+            Self::Errors => t!(lang, "traffic.filter.errors_4xx"),
         }
     }
 }
@@ -430,11 +430,7 @@ impl TrafficView {
         let is_dark_flag = Arc::new(AtomicBool::new(cx.theme().is_dark()));
 
         let search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(tr(
-                lang,
-                "过滤 IP、端口、域名、路径、进程或状态码…",
-                "Filter IP, port, host, path, process, or status…",
-            ))
+            InputState::new(window, cx).placeholder(t!(lang, "traffic.placeholder.search"))
         });
 
         let split_state = cx.new(|_| ResizableState::default());
@@ -1016,14 +1012,7 @@ impl TrafficView {
                 cx.notify();
             });
         } else {
-            show_hud_toast(
-                tr(
-                    lang,
-                    "该连接对应的 HTTP 记录已超出缓冲上限",
-                    "HTTP exchanges for this connection were evicted from buffer",
-                ),
-                cx,
-            );
+            show_hud_toast(t!(lang, "traffic.toast.http_evicted"), cx);
         }
         cx.notify();
     }
@@ -1101,26 +1090,18 @@ impl TrafficView {
             self.tcp_tab = TcpInspectorTab::Overview;
             self.rebuild_tables(window, cx);
             self.sync_editor_content(window, cx);
-            let msg = match lang {
-                AppLanguage::Zh => {
-                    format!(
-                        "TCP #{conn_id} 已过期，已定位到同目标分组 {}",
-                        grp.group_key
-                    )
-                }
-                AppLanguage::En => {
-                    format!("TCP #{conn_id} evicted; jumped to group {}", grp.group_key)
-                }
-            };
+            let msg = tf!(
+                lang,
+                "traffic.toast.tcp_evicted_group",
+                conn_id = conn_id,
+                group = grp.group_key
+            );
             show_hud_toast(&msg, cx);
             cx.notify();
             return;
         }
 
-        let msg = match lang {
-            AppLanguage::Zh => format!("TCP #{conn_id} 已超出连接缓冲上限"),
-            AppLanguage::En => format!("TCP #{conn_id} was evicted from connection buffer"),
-        };
+        let msg = tf!(lang, "traffic.toast.tcp_evicted", conn_id = conn_id);
         show_hud_toast(&msg, cx);
     }
 
@@ -1495,7 +1476,7 @@ impl TrafficView {
                                 self.format_body_bytes(
                                     &ex.request_body,
                                     ex.request_body_truncated,
-                                    tr(self.lang, "(无请求体)", "(No request body)"),
+                                    t!(self.lang, "traffic.placeholder.no_req_body"),
                                 ),
                             ))
                         }
@@ -1518,7 +1499,7 @@ impl TrafficView {
                                     self.format_body_bytes(
                                         &ex.response_body,
                                         ex.response_body_truncated,
-                                        tr(self.lang, "(空响应体)", "(Empty response body)"),
+                                        t!(self.lang, "traffic.placeholder.empty_resp_body"),
                                     ),
                                 ))
                             }
@@ -1537,8 +1518,7 @@ impl TrafficView {
                                     pretty_format_json(&e.data).unwrap_or_else(|| e.data.clone())
                                 }
                                 None => {
-                                    tr(self.lang, "等待 SSE 事件到达…", "Waiting for SSE events…")
-                                        .to_string()
+                                    t!(self.lang, "traffic.placeholder.waiting_sse").to_string()
                                 }
                             };
                             Some(("json", text))
@@ -1573,8 +1553,7 @@ impl TrafficView {
                             }
                             None => Some((
                                 "plain",
-                                tr(self.lang, "暂无 WebSocket 帧", "No WebSocket frames")
-                                    .to_string(),
+                                t!(self.lang, "traffic.placeholder.no_ws_frames").to_string(),
                             )),
                         }
                     }
@@ -1596,10 +1575,14 @@ impl TrafficView {
             },
         };
         if truncated {
-            text.push_str(&format!(
-                "\n\n--- [已达到单 Body 捕获上限 {}，后续字节仅计入流量统计] ---",
-                format_byte_size(self.snapshot.max_body_bytes as u64)
-            ));
+            let lang = self.controller.config().language;
+            let notice = tf!(
+                lang,
+                "traffic.body.truncated_notice",
+                limit = format_byte_size(self.snapshot.max_body_bytes as u64)
+            );
+            text.push_str("\n\n");
+            text.push_str(&notice);
         }
         text
     }
@@ -1727,10 +1710,7 @@ impl TrafficView {
                             } else {
                                 v.clone()
                             };
-                            let row_toast = match lang {
-                                AppLanguage::Zh => format!("已复制 {k}"),
-                                AppLanguage::En => format!("Copied {k}"),
-                            };
+                            let row_toast = tf!(lang, "traffic.toast.copied_field", key = k);
 
                             let annotation = row_badges.get(i).and_then(|b| b.as_ref());
                             let row_bg = match annotation.map(|(op, _)| *op) {
@@ -1770,7 +1750,7 @@ impl TrafficView {
                                         .gap_1()
                                         .text_size(px(10.5))
                                         .text_color(theme.muted_foreground)
-                                        .child(tr(lang, "原值：", "Was:"))
+                                        .child(t!(lang, "traffic.rewrite.was_prefix"))
                                         .child(
                                             div()
                                                 .font_family("Menlo")
@@ -1784,7 +1764,7 @@ impl TrafficView {
                                         .mt_0p5()
                                         .text_size(px(10.5))
                                         .text_color(theme.muted_foreground)
-                                        .child(tr(lang, "新增 Header", "Added header"))
+                                        .child(t!(lang, "traffic.rewrite.added_header"))
                                         .into_any_element(),
                                 ),
                                 _ => None,
@@ -1870,7 +1850,7 @@ impl TrafficView {
                                                         show_hud_toast(&row_toast, cx);
                                                     },
                                                 ))
-                                                .child(tr(lang, "复制", "Copy")),
+                                                .child(t!(lang, "common.copy")),
                                         ),
                                 )
                                 .into_any_element()
@@ -1919,11 +1899,7 @@ impl TrafficView {
                                         .mt_0p5()
                                         .text_size(px(10.5))
                                         .text_color(theme.muted_foreground)
-                                        .child(tr(
-                                            lang,
-                                            "已被规则删除（复制 Headers / cURL 时自动排除）",
-                                            "Removed by rule (excluded from Copy Headers / cURL)",
-                                        )),
+                                        .child(t!(lang, "traffic.rewrite.removed_note")),
                                 ),
                         )
                         .child(
@@ -2032,7 +2008,7 @@ impl TrafficView {
                 };
                 if !text.is_empty() {
                     write_clipboard(&text);
-                    show_hud_toast(tr(this.lang, "已复制选中内容", "Copied selection"), cx);
+                    show_hud_toast(t!(this.lang, "traffic.toast.copied_selection"), cx);
                 }
             }))
             .overflow_y_scrollbar()
@@ -2057,8 +2033,8 @@ impl TrafficView {
     ) -> AnyElement {
         let lang = self.lang;
         let is_dark = theme.is_dark();
-        let copy_menu = tr(lang, "复制", "Copy");
-        let select_all_menu = tr(lang, "全选", "Select All");
+        let copy_menu = t!(lang, "common.copy");
+        let select_all_menu = t!(lang, "common.select_all");
 
         div()
             .flex_1()
@@ -2118,7 +2094,7 @@ impl TrafficView {
                                                 }
                                             });
                                         }))
-                                        .child(tr(lang, "折叠", "Fold")),
+                                        .child(t!(lang, "common.fold")),
                                 )
                                 .child(
                                     div()
@@ -2133,7 +2109,7 @@ impl TrafficView {
                                                 ed.unfold_all(cx);
                                             });
                                         }))
-                                        .child(tr(lang, "展开", "Unfold")),
+                                        .child(t!(lang, "common.unfold")),
                                 )
                             })
                             .when_some(secondary_copy, |el, (btn_lbl, payload, toast)| {
@@ -2204,11 +2180,7 @@ impl TrafficView {
                 .justify_center()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(tr(
-                    lang,
-                    "选择一个 IP:端口 分组或连接查看详情",
-                    "Select an IP:port group or connection to inspect",
-                ))
+                .child(t!(lang, "traffic.tcp.select_prompt"))
                 .into_any_element();
         };
 
@@ -2287,29 +2259,26 @@ impl TrafficView {
             vec![
                 (
                     TcpInspectorTab::Overview,
-                    tr(lang, "概览 & 握手", "Overview & TLS").to_string(),
+                    t!(lang, "traffic.tcp.tab.overview").to_string(),
                 ),
                 (
                     TcpInspectorTab::RawJson,
-                    tr(lang, "原始 JSON", "Raw JSON").to_string(),
+                    t!(lang, "traffic.tcp.tab.raw_json").to_string(),
                 ),
             ]
         } else {
             vec![
                 (
                     TcpInspectorTab::Overview,
-                    tr(lang, "概览 & 握手", "Overview & TLS").to_string(),
+                    t!(lang, "traffic.tcp.tab.overview").to_string(),
                 ),
                 (
                     TcpInspectorTab::Connections,
-                    match lang {
-                        AppLanguage::Zh => format!("连接明细 ({})", grp.total_count),
-                        AppLanguage::En => format!("Connections ({})", grp.total_count),
-                    },
+                    tf!(lang, "traffic.tcp.tab.connections", count = grp.total_count),
                 ),
                 (
                     TcpInspectorTab::RawJson,
-                    tr(lang, "原始 JSON", "Raw JSON").to_string(),
+                    t!(lang, "traffic.tcp.tab.raw_json").to_string(),
                 ),
             ]
         };
@@ -2322,15 +2291,10 @@ impl TrafficView {
 
         let body: AnyElement = match active_tab {
             TcpInspectorTab::RawJson => self.render_selectable_editor(
-                tr(
-                    lang,
-                    "只读可选中 JSON（左侧可按 key 折叠 / 拖选 / ⌘A）",
-                    "Read-only JSON (fold by key / drag / ⌘A)",
-                )
-                .to_string(),
-                tr(lang, "复制内容", "Copy").to_string(),
+                t!(lang, "traffic.tcp.json_hint").to_string(),
+                t!(lang, "traffic.tcp.copy_content").to_string(),
                 json_payload,
-                tr(lang, "已复制 TCP 详情 JSON", "Copied TCP JSON").to_string(),
+                t!(lang, "traffic.toast.copied_tcp_json").to_string(),
                 None,
                 theme,
                 cx,
@@ -2440,11 +2404,10 @@ impl TrafficView {
                 let overview_copy = format_headers_text(&overview_rows, "");
                 let mut cards = vec![KvCardSpec {
                     id_prefix: "tcp-ov",
-                    title: tr(lang, "连接与流量统计", "Connection & Traffic Stats").to_string(),
-                    copy_all_label: tr(lang, "复制全部", "Copy All").to_string(),
+                    title: t!(lang, "traffic.tcp.section.stats").to_string(),
+                    copy_all_label: t!(lang, "traffic.tcp.action.copy_all").to_string(),
                     copy_all_payload: overview_copy,
-                    copy_all_toast: tr(lang, "已复制连接统计", "Copied connection stats")
-                        .to_string(),
+                    copy_all_toast: t!(lang, "traffic.toast.copied_conn_stats").to_string(),
                     header_key_accent: false,
                     copy_row_with_key: false,
                     rows: overview_rows,
@@ -2456,16 +2419,10 @@ impl TrafficView {
                     let tls_rows = tcp_tls_rows(tls, lang);
                     cards.push(KvCardSpec {
                         id_prefix: "tcp-tls",
-                        title: tr(
-                            lang,
-                            "TLS 握手信息（ClientHello 被动识别）",
-                            "TLS Handshake (Passive ClientHello)",
-                        )
-                        .to_string(),
-                        copy_all_label: tr(lang, "复制握手", "Copy TLS").to_string(),
+                        title: t!(lang, "traffic.tcp.section.tls").to_string(),
+                        copy_all_label: t!(lang, "traffic.tcp.action.copy_tls").to_string(),
                         copy_all_payload: serde_json::to_string_pretty(tls).unwrap_or_default(),
-                        copy_all_toast: tr(lang, "已复制 TLS 握手信息", "Copied TLS handshake")
-                            .to_string(),
+                        copy_all_toast: t!(lang, "traffic.toast.copied_tls").to_string(),
                         header_key_accent: false,
                         copy_row_with_key: false,
                         rows: tls_rows,
@@ -2478,72 +2435,63 @@ impl TrafficView {
                     .clone()
                     .map(|(flt, count, is_group_fallback)| {
                         div()
-                        .flex_shrink_0()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(10.))
-                        .border_1()
-                        .border_color(theme.primary.opacity(0.32))
-                        .bg(theme.primary.opacity(0.1))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .min_w(px(0.))
-                                .text_xs()
-                                .text_color(theme.foreground)
-                                .child(match (lang, is_group_fallback) {
-                                    (AppLanguage::Zh, true) => format!(
-                                        "同组 {target_addr} 已解析出 {count} 条 HTTP 请求"
-                                    ),
-                                    (AppLanguage::Zh, false) => {
-                                        format!("该目标已解析出 {count} 条 HTTP 请求")
-                                    }
-                                    (AppLanguage::En, true) => format!(
-                                        "{count} HTTP exchange(s) decoded in group {target_addr}"
-                                    ),
-                                    (AppLanguage::En, false) => format!(
-                                        "{count} HTTP exchange(s) decoded on this target"
-                                    ),
-                                }),
-                        )
-                        .child(
-                            render_primary_solid_btn(
-                                "tcp-jump-http",
-                                tr(lang, "去 HTTP 区查看 →", "View in HTTP →"),
-                                theme,
+                            .flex_shrink_0()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(theme.primary.opacity(0.32))
+                            .bg(theme.primary.opacity(0.1))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .child(if is_group_fallback {
+                                        tf!(
+                                            lang,
+                                            "traffic.tcp.decoded_http_group",
+                                            target = target_addr,
+                                            count = count
+                                        )
+                                    } else {
+                                        tf!(lang, "traffic.tcp.decoded_http_target", count = count)
+                                    }),
                             )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.jump_tcp_to_http(flt.clone(), window, cx);
-                            })),
-                        )
-                        .into_any_element()
+                            .child(
+                                render_primary_solid_btn(
+                                    "tcp-jump-http",
+                                    t!(lang, "traffic.tcp.view_in_http"),
+                                    theme,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.jump_tcp_to_http(flt.clone(), window, cx);
+                                    },
+                                )),
+                            )
+                            .into_any_element()
                     });
 
                 let tcp_err_banner: Option<(String, String)> = if let Some(sc) = sel_conn.as_ref() {
-                    sc.error.as_ref().map(|err| {
-                        (
-                            tr(lang, "连接异常", "Connection Error").to_string(),
-                            err.clone(),
-                        )
-                    })
+                    sc.error
+                        .as_ref()
+                        .map(|err| (t!(lang, "traffic.tcp.conn_error").to_string(), err.clone()))
                 } else if grp.error_count > 0 {
                     grp.connections
                         .iter()
                         .find_map(|c| c.error.as_ref().map(|e| (c.conn_id, e)))
                         .map(|(cid, err)| {
-                            let title = match lang {
-                                AppLanguage::Zh => format!(
-                                    "组内有 {} 条异常连接（最近 #{}）",
-                                    grp.error_count, cid
-                                ),
-                                AppLanguage::En => format!(
-                                    "{} failed connection(s) in group (latest #{})",
-                                    grp.error_count, cid
-                                ),
-                            };
+                            let title = tf!(
+                                lang,
+                                "traffic.tcp.group_error_title",
+                                count = grp.error_count,
+                                conn_id = cid
+                            );
                             (title, err.clone())
                         })
                 } else {
@@ -2649,24 +2597,17 @@ impl TrafficView {
                                             .text_color(theme.muted_foreground)
                                             .flex_shrink_0()
                                             .child(if let Some(sc) = sel_conn.as_ref() {
-                                                match lang {
-                                                    AppLanguage::Zh => {
-                                                        format!("连接 #{}", sc.conn_id)
-                                                    }
-                                                    AppLanguage::En => {
-                                                        format!("Conn #{}", sc.conn_id)
-                                                    }
-                                                }
+                                                tf!(
+                                                    lang,
+                                                    "traffic.tcp.conn_badge",
+                                                    conn_id = sc.conn_id
+                                                )
                                             } else {
-                                                match lang {
-                                                    AppLanguage::Zh => format!(
-                                                        "IP:端口 聚合（{} 连接）",
-                                                        grp.total_count
-                                                    ),
-                                                    AppLanguage::En => {
-                                                        format!("Group ({} conns)", grp.total_count)
-                                                    }
-                                                }
+                                                tf!(
+                                                    lang,
+                                                    "traffic.tcp.group_badge",
+                                                    count = grp.total_count
+                                                )
                                             }),
                                     ),
                             )
@@ -2679,7 +2620,7 @@ impl TrafficView {
                                     .child(
                                         render_soft_btn(
                                             "tcp-copy-addr",
-                                            tr(lang, "复制 IP:端口", "Copy Addr"),
+                                            t!(lang, "traffic.tcp.copy_addr"),
                                             26.0,
                                             false,
                                             is_dark,
@@ -2689,7 +2630,7 @@ impl TrafficView {
                                             cx.listener(move |_this, _, _window, cx| {
                                                 write_clipboard(&copy_addr);
                                                 show_hud_toast(
-                                                    tr(lang, "已复制目的地址", "Copied address"),
+                                                    t!(lang, "traffic.toast.copied_addr"),
                                                     cx,
                                                 );
                                             }),
@@ -2698,7 +2639,7 @@ impl TrafficView {
                                     .child(
                                         render_soft_btn(
                                             "tcp-copy-json",
-                                            tr(lang, "复制 JSON", "Copy JSON"),
+                                            t!(lang, "traffic.tcp.copy_json"),
                                             26.0,
                                             false,
                                             is_dark,
@@ -2708,7 +2649,7 @@ impl TrafficView {
                                             cx.listener(move |_this, _, _window, cx| {
                                                 write_clipboard(&copy_json);
                                                 show_hud_toast(
-                                                    tr(lang, "已复制 TCP JSON", "Copied TCP JSON"),
+                                                    t!(lang, "traffic.toast.copied_tcp_json_short"),
                                                     cx,
                                                 );
                                             }),
@@ -2734,15 +2675,16 @@ impl TrafficView {
                                     .text_color(theme.muted_foreground)
                                     .child(format!(
                                         "{} {header_domains}   ↑ {}   ↓ {}",
-                                        tr(lang, "域名", "Host"),
+                                        t!(lang, "traffic.tcp.host_label"),
                                         format_byte_size(sent_total),
                                         format_byte_size(recv_total),
                                     )),
                             )
                             .when_some(jump_http_target, |el, (flt, count, is_group_fallback)| {
-                                let label = match (lang, is_group_fallback) {
-                                    (AppLanguage::Zh, true) => format!("↗ 同组 HTTP ({count})"),
-                                    (_, _) => format!("↗ HTTP ({count})"),
+                                let label = if is_group_fallback {
+                                    tf!(lang, "traffic.tcp.jump_group_http", count = count)
+                                } else {
+                                    tf!(lang, "traffic.tcp.jump_http", count = count)
                                 };
                                 el.child(
                                     render_primary_outline_btn(
@@ -2820,7 +2762,7 @@ impl TrafficView {
                             .whitespace_nowrap()
                             .text_size(px(11.))
                             .text_color(theme.muted_foreground)
-                            .child(tr(lang, "可拖选 / ⌘A 全选", "Drag / ⌘A Select")),
+                            .child(t!(lang, "traffic.hint.drag_select")),
                     ),
             )
             .child(
@@ -2854,11 +2796,7 @@ impl TrafficView {
                 .justify_center()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(tr(
-                    lang,
-                    "选择一条 HTTP / SSE / WebSocket 请求查看完整报文",
-                    "Select an HTTP / SSE / WebSocket exchange to inspect",
-                ))
+                .child(t!(lang, "traffic.http.select_prompt"))
                 .into_any_element();
         };
 
@@ -2872,57 +2810,51 @@ impl TrafficView {
             HttpKind::Sse => vec![
                 (
                     HttpInspectorTab::Overview,
-                    tr(lang, "概览", "Overview").to_string(),
+                    t!(lang, "traffic.http.tab.overview").to_string(),
                 ),
                 (
                     HttpInspectorTab::Request,
-                    tr(lang, "请求", "Request").to_string(),
+                    t!(lang, "traffic.http.tab.request").to_string(),
                 ),
                 (
                     HttpInspectorTab::Response,
-                    tr(lang, "响应头", "Resp Headers").to_string(),
+                    t!(lang, "traffic.http.tab.resp_headers").to_string(),
                 ),
                 (
                     HttpInspectorTab::Sse,
-                    match lang {
-                        AppLanguage::Zh => format!("SSE 事件流 ({})", ex.sse_events.len()),
-                        AppLanguage::En => format!("SSE Events ({})", ex.sse_events.len()),
-                    },
+                    tf!(lang, "traffic.http.tab.sse", count = ex.sse_events.len()),
                 ),
             ],
             HttpKind::WebSocket => vec![
                 (
                     HttpInspectorTab::Overview,
-                    tr(lang, "概览", "Overview").to_string(),
+                    t!(lang, "traffic.http.tab.overview").to_string(),
                 ),
                 (
                     HttpInspectorTab::Request,
-                    tr(lang, "握手请求", "Handshake Req").to_string(),
+                    t!(lang, "traffic.http.tab.handshake_req").to_string(),
                 ),
                 (
                     HttpInspectorTab::Response,
-                    tr(lang, "握手响应", "Handshake Resp").to_string(),
+                    t!(lang, "traffic.http.tab.handshake_resp").to_string(),
                 ),
                 (
                     HttpInspectorTab::Ws,
-                    match lang {
-                        AppLanguage::Zh => format!("WS 消息 ({})", ex.ws_frames.len()),
-                        AppLanguage::En => format!("WS Frames ({})", ex.ws_frames.len()),
-                    },
+                    tf!(lang, "traffic.http.tab.ws", count = ex.ws_frames.len()),
                 ),
             ],
             HttpKind::Http => vec![
                 (
                     HttpInspectorTab::Overview,
-                    tr(lang, "概览", "Overview").to_string(),
+                    t!(lang, "traffic.http.tab.overview").to_string(),
                 ),
                 (
                     HttpInspectorTab::Request,
-                    tr(lang, "请求", "Request").to_string(),
+                    t!(lang, "traffic.http.tab.request").to_string(),
                 ),
                 (
                     HttpInspectorTab::Response,
-                    tr(lang, "响应", "Response").to_string(),
+                    t!(lang, "traffic.http.tab.response").to_string(),
                 ),
             ],
         };
@@ -2944,11 +2876,10 @@ impl TrafficView {
                     "http-overview-kv",
                     vec![KvCardSpec {
                         id_prefix: "http-ov",
-                        title: tr(lang, "请求概览", "Request Overview").to_string(),
-                        copy_all_label: tr(lang, "复制概览", "Copy Overview").to_string(),
+                        title: t!(lang, "traffic.http.section.overview").to_string(),
+                        copy_all_label: t!(lang, "traffic.http.action.copy_overview").to_string(),
                         copy_all_payload: overview_copy,
-                        copy_all_toast: tr(lang, "已复制请求概览", "Copied request overview")
-                            .to_string(),
+                        copy_all_toast: t!(lang, "traffic.toast.copied_overview").to_string(),
                         header_key_accent: false,
                         copy_row_with_key: false,
                         rows,
@@ -2963,11 +2894,11 @@ impl TrafficView {
                 let http_err_banner: Option<(&'static str, String, Option<&'static str>)> =
                     if let Some(err_msg) = ex.error.as_deref() {
                         let title = if ex.method == "TLS" {
-                            tr(lang, "TLS 握手失败", "TLS Handshake Failed")
+                            t!(lang, "traffic.http.err.tls_failed")
                         } else if ex.method == "CONNECT" {
-                            tr(lang, "代理建连失败", "Proxy Tunnel Failed")
+                            t!(lang, "traffic.http.err.tunnel_failed")
                         } else {
-                            tr(lang, "请求异常", "Request Error")
+                            t!(lang, "traffic.http.err.request_error")
                         };
                         Some((
                             title,
@@ -2976,37 +2907,15 @@ impl TrafficView {
                         ))
                     } else if !ex.active && ex.status.is_none() {
                         Some((
-                            tr(
-                                lang,
-                                "请求中断（未收到响应）",
-                                "Request Aborted (No Response)",
-                            ),
-                            tr(
-                                lang,
-                                "连接在收到上游完整响应头前已关闭。",
-                                "Connection closed before receiving upstream response headers.",
-                            )
-                            .to_string(),
-                            Some(tr(
-                                lang,
-                                "常见原因：客户端主动取消请求、上游服务器提前断连，或网络/代理链路中途断开。",
-                                "Common causes: client cancelled the request, upstream server closed early, or the proxy/network link dropped mid-flight.",
-                            )),
+                            t!(lang, "traffic.http.err.aborted_title"),
+                            t!(lang, "traffic.http.err.aborted_desc").to_string(),
+                            Some(t!(lang, "traffic.http.err.aborted_causes")),
                         ))
                     } else if !ex.active && ex.incomplete {
                         Some((
-                            tr(lang, "响应不完整（连接提前中断）", "Incomplete Response"),
-                            tr(
-                                lang,
-                                "已收到响应头，但响应体传输完成前连接已断开。",
-                                "Response headers arrived, but the connection closed before the body completed.",
-                            )
-                            .to_string(),
-                            Some(tr(
-                                lang,
-                                "常见原因：客户端提前关闭流式连接（SSE/长连接）、网络抖动或上游提前终止传输。",
-                                "Common causes: client closed a streaming connection (SSE/long-poll), network jitter, or upstream terminated early.",
-                            )),
+                            t!(lang, "traffic.http.err.incomplete_title"),
+                            t!(lang, "traffic.http.err.incomplete_desc").to_string(),
+                            Some(t!(lang, "traffic.http.err.incomplete_causes")),
                         ))
                     } else {
                         None
@@ -3098,10 +3007,8 @@ impl TrafficView {
                                             .filter(|rw| !rw.is_empty())
                                             .map(|rw| rw.total_changes()),
                                         |el, count| {
-                                            let pill_text = match lang {
-                                                AppLanguage::Zh => format!("✎ 已改写 ({count})"),
-                                                AppLanguage::En => format!("✎ Rewritten ({count})"),
-                                            };
+                                            let pill_text =
+                                                tf!(lang, "traffic.rewrite.pill", count = count);
                                             el.child(
                                                 div()
                                                     .flex_shrink_0()
@@ -3139,7 +3046,7 @@ impl TrafficView {
                                     .child(
                                         render_soft_btn(
                                             "http-copy-url",
-                                            tr(lang, "复制 URL", "Copy URL"),
+                                            t!(lang, "traffic.http.action.copy_url"),
                                             26.0,
                                             false,
                                             is_dark,
@@ -3149,7 +3056,7 @@ impl TrafficView {
                                             cx.listener(move |_this, _, _window, cx| {
                                                 write_clipboard(&copy_url);
                                                 show_hud_toast(
-                                                    tr(lang, "已复制完整 URL", "Copied full URL"),
+                                                    t!(lang, "traffic.toast.copied_url"),
                                                     cx,
                                                 );
                                             }),
@@ -3158,7 +3065,7 @@ impl TrafficView {
                                     .child(
                                         render_soft_btn(
                                             "http-copy-curl",
-                                            tr(lang, "复制 cURL", "Copy cURL"),
+                                            t!(lang, "traffic.http.action.copy_curl"),
                                             26.0,
                                             false,
                                             is_dark,
@@ -3181,23 +3088,14 @@ impl TrafficView {
                                                     let curl = detail.to_curl_detailed();
                                                     write_clipboard(&curl.command);
                                                     let toast = if curl.body_omitted_binary {
-                                                        tr(
-                                                            lang,
-                                                            "已复制 cURL（二进制/过大请求体已省略）",
-                                                            "Copied cURL (binary/oversized body omitted)",
-                                                        )
+                                                        t!(lang, "traffic.toast.copied_curl_binary")
                                                     } else if curl.body_truncated {
-                                                        tr(
+                                                        t!(
                                                             lang,
-                                                            "已复制 cURL（注意：请求体已截断）",
-                                                            "Copied cURL (warning: request body truncated)",
+                                                            "traffic.toast.copied_curl_truncated"
                                                         )
                                                     } else {
-                                                        tr(
-                                                            lang,
-                                                            "已复制 cURL 命令",
-                                                            "Copied cURL command",
-                                                        )
+                                                        t!(lang, "traffic.toast.copied_curl")
                                                     };
                                                     show_hud_toast(toast, cx);
                                                 }
@@ -3335,17 +3233,10 @@ impl TrafficView {
                                         build_raw_http_response(&detail)
                                     );
                                     write_clipboard(&copy_all_raw);
-                                    show_hud_toast(
-                                        tr(
-                                            lang,
-                                            "已复制请求 + 响应完整报文",
-                                            "Copied full HTTP message",
-                                        ),
-                                        cx,
-                                    );
+                                    show_hud_toast(t!(lang, "traffic.toast.copied_full_http"), cx);
                                 }
                             }))
-                            .child(tr(lang, "复制完整报文", "Copy Full")),
+                            .child(t!(lang, "traffic.http.action.copy_full")),
                     ),
             )
             .child(
@@ -3403,13 +3294,12 @@ impl TrafficView {
                 vec![KvCardSpec {
                     id_prefix: "req-hdr",
                     title: "Request Headers".to_string(),
-                    copy_all_label: tr(lang, "复制全部 Headers", "Copy All Headers").to_string(),
+                    copy_all_label: t!(lang, "traffic.http.action.copy_all_headers").to_string(),
                     copy_all_payload: format_headers_text(
                         &ex.request_headers,
-                        tr(lang, "(无 Request Headers)", "(No Request Headers)"),
+                        t!(lang, "traffic.placeholder.no_req_headers"),
                     ),
-                    copy_all_toast: tr(lang, "已复制 Request Headers", "Copied Request Headers")
-                        .to_string(),
+                    copy_all_toast: t!(lang, "traffic.toast.copied_req_headers").to_string(),
                     header_key_accent: true,
                     copy_row_with_key: true,
                     rows: ex.request_headers.clone(),
@@ -3419,7 +3309,7 @@ impl TrafficView {
                         .map(|r| r.request_changes.clone())
                         .unwrap_or_default(),
                     empty_placeholder: Some(
-                        tr(lang, "(无 Request Headers)", "(No Request Headers)").to_string(),
+                        t!(lang, "traffic.placeholder.no_req_headers").to_string(),
                     ),
                 }],
                 None,
@@ -3431,21 +3321,18 @@ impl TrafficView {
                 "http-req-query-kv",
                 vec![KvCardSpec {
                     id_prefix: "req-qry",
-                    title: tr(lang, "Query 参数", "Query Parameters").to_string(),
-                    copy_all_label: tr(lang, "复制全部", "Copy All").to_string(),
+                    title: t!(lang, "traffic.http.section.query").to_string(),
+                    copy_all_label: t!(lang, "traffic.tcp.action.copy_all").to_string(),
                     copy_all_payload: format_headers_text(
                         &query_pairs,
-                        tr(lang, "(无 Query 参数)", "(No Query Parameters)"),
+                        t!(lang, "traffic.placeholder.no_query"),
                     ),
-                    copy_all_toast: tr(lang, "已复制 Query 参数", "Copied Query params")
-                        .to_string(),
+                    copy_all_toast: t!(lang, "traffic.toast.copied_query").to_string(),
                     header_key_accent: true,
                     copy_row_with_key: false,
                     rows: query_pairs,
                     rewrite_changes: Vec::new(),
-                    empty_placeholder: Some(
-                        tr(lang, "(无 Query 参数)", "(No Query Parameters)").to_string(),
-                    ),
+                    empty_placeholder: Some(t!(lang, "traffic.placeholder.no_query").to_string()),
                 }],
                 None,
                 theme,
@@ -3453,28 +3340,23 @@ impl TrafficView {
                 cx,
             ),
             BodySubTab::Raw => self.render_selectable_editor(
-                tr(
-                    lang,
-                    "Raw HTTP Request（可拖选 / ⌘A 全选 / ⌘C）",
-                    "Raw HTTP Request (drag / ⌘A / ⌘C)",
-                )
-                .to_string(),
-                tr(lang, "复制内容", "Copy").to_string(),
+                t!(lang, "traffic.http.raw_request_hint").to_string(),
+                t!(lang, "traffic.tcp.copy_content").to_string(),
                 build_raw_http_request(ex),
-                tr(lang, "已复制 Raw Request", "Copied Raw Request").to_string(),
+                t!(lang, "traffic.toast.copied_raw_req").to_string(),
                 None,
                 theme,
                 cx,
             ),
             BodySubTab::Body => self.render_selectable_editor(
                 format!("Request Body · {:?}", self.body_format),
-                tr(lang, "复制内容", "Copy").to_string(),
+                t!(lang, "traffic.tcp.copy_content").to_string(),
                 self.format_body_bytes(
                     &ex.request_body,
                     ex.request_body_truncated,
-                    tr(lang, "(无请求体)", "(No request body)"),
+                    t!(lang, "traffic.placeholder.no_req_body"),
                 ),
-                tr(lang, "已复制 Request Body", "Copied Request Body").to_string(),
+                t!(lang, "traffic.toast.copied_req_body").to_string(),
                 None,
                 theme,
                 cx,
@@ -3539,13 +3421,12 @@ impl TrafficView {
                 vec![KvCardSpec {
                     id_prefix: "resp-hdr",
                     title: "Response Headers".to_string(),
-                    copy_all_label: tr(lang, "复制全部 Headers", "Copy All Headers").to_string(),
+                    copy_all_label: t!(lang, "traffic.http.action.copy_all_headers").to_string(),
                     copy_all_payload: format_headers_text(
                         &ex.response_headers,
-                        tr(lang, "(无 Response Headers)", "(No Response Headers)"),
+                        t!(lang, "traffic.placeholder.no_resp_headers"),
                     ),
-                    copy_all_toast: tr(lang, "已复制 Response Headers", "Copied Response Headers")
-                        .to_string(),
+                    copy_all_toast: t!(lang, "traffic.toast.copied_resp_headers").to_string(),
                     header_key_accent: true,
                     copy_row_with_key: true,
                     rows: ex.response_headers.clone(),
@@ -3555,7 +3436,7 @@ impl TrafficView {
                         .map(|r| r.response_changes.clone())
                         .unwrap_or_default(),
                     empty_placeholder: Some(
-                        tr(lang, "(无 Response Headers)", "(No Response Headers)").to_string(),
+                        t!(lang, "traffic.placeholder.no_resp_headers").to_string(),
                     ),
                 }],
                 None,
@@ -3564,15 +3445,10 @@ impl TrafficView {
                 cx,
             ),
             BodySubTab::Raw => self.render_selectable_editor(
-                tr(
-                    lang,
-                    "Raw HTTP Response（可拖选 / ⌘A 全选 / ⌘C）",
-                    "Raw HTTP Response (drag / ⌘A / ⌘C)",
-                )
-                .to_string(),
-                tr(lang, "复制内容", "Copy").to_string(),
+                t!(lang, "traffic.http.raw_response_hint").to_string(),
+                t!(lang, "traffic.tcp.copy_content").to_string(),
                 build_raw_http_response(ex),
-                tr(lang, "已复制 Raw Response", "Copied Raw Response").to_string(),
+                t!(lang, "traffic.toast.copied_raw_resp").to_string(),
                 None,
                 theme,
                 cx,
@@ -3584,18 +3460,14 @@ impl TrafficView {
                         vec![KvCardSpec {
                             id_prefix: "resp-hdr-fb",
                             title: "Response Headers".to_string(),
-                            copy_all_label: tr(lang, "复制全部 Headers", "Copy All Headers")
+                            copy_all_label: t!(lang, "traffic.http.action.copy_all_headers")
                                 .to_string(),
                             copy_all_payload: format_headers_text(
                                 &ex.response_headers,
-                                tr(lang, "(无 Response Headers)", "(No Response Headers)"),
+                                t!(lang, "traffic.placeholder.no_resp_headers"),
                             ),
-                            copy_all_toast: tr(
-                                lang,
-                                "已复制 Response Headers",
-                                "Copied Response Headers",
-                            )
-                            .to_string(),
+                            copy_all_toast: t!(lang, "traffic.toast.copied_resp_headers")
+                                .to_string(),
                             header_key_accent: true,
                             copy_row_with_key: true,
                             rows: ex.response_headers.clone(),
@@ -3605,8 +3477,7 @@ impl TrafficView {
                                 .map(|r| r.response_changes.clone())
                                 .unwrap_or_default(),
                             empty_placeholder: Some(
-                                tr(lang, "(无 Response Headers)", "(No Response Headers)")
-                                    .to_string(),
+                                t!(lang, "traffic.placeholder.no_resp_headers").to_string(),
                             ),
                         }],
                         None,
@@ -3618,7 +3489,7 @@ impl TrafficView {
                     let enc_note = if ex.response_decompressed {
                         format!(
                             " · {} {}",
-                            tr(lang, "已解压", "Decompressed"),
+                            t!(lang, "traffic.http.decompressed"),
                             ex.content_encoding.as_deref().unwrap_or("")
                         )
                     } else {
@@ -3626,13 +3497,13 @@ impl TrafficView {
                     };
                     self.render_selectable_editor(
                         format!("Response Body · {:?}{enc_note}", self.body_format),
-                        tr(lang, "复制内容", "Copy").to_string(),
+                        t!(lang, "traffic.tcp.copy_content").to_string(),
                         self.format_body_bytes(
                             &ex.response_body,
                             ex.response_body_truncated,
-                            tr(lang, "(空响应体)", "(Empty response body)"),
+                            t!(lang, "traffic.placeholder.empty_resp_body"),
                         ),
-                        tr(lang, "已复制 Response Body", "Copied Response Body").to_string(),
+                        t!(lang, "traffic.toast.copied_resp_body").to_string(),
                         None,
                         theme,
                         cx,
@@ -3684,24 +3555,19 @@ impl TrafficView {
 
         let main_view: AnyElement = match self.sse_mode {
             SseViewMode::Assembled => self.render_selectable_editor(
-                tr(
-                    lang,
-                    "SSE 合并文本预览（自动拼接 LLM delta.content / delta.text）",
-                    "Assembled SSE text preview (auto-joins LLM delta chunks)",
-                )
-                .to_string(),
-                tr(lang, "复制内容", "Copy").to_string(),
+                t!(lang, "traffic.sse.assembled_hint").to_string(),
+                t!(lang, "traffic.tcp.copy_content").to_string(),
                 assembled,
-                tr(lang, "已复制合并文本", "Copied assembled SSE text").to_string(),
+                t!(lang, "traffic.toast.copied_sse_assembled").to_string(),
                 None,
                 theme,
                 cx,
             ),
             SseViewMode::Raw => self.render_selectable_editor(
-                tr(lang, "SSE 原始事件流 (text/event-stream)", "Raw SSE stream").to_string(),
-                tr(lang, "复制内容", "Copy").to_string(),
+                t!(lang, "traffic.sse.raw_hint").to_string(),
+                t!(lang, "traffic.tcp.copy_content").to_string(),
                 raw_sse.clone(),
-                tr(lang, "已复制原始 SSE 流", "Copied raw SSE stream").to_string(),
+                t!(lang, "traffic.toast.copied_sse_raw").to_string(),
                 None,
                 theme,
                 cx,
@@ -3735,8 +3601,8 @@ impl TrafficView {
                     .map(|e| pretty_format_json(&e.data).unwrap_or_else(|| e.data.clone()))
                     .unwrap_or_default();
                 let offset_hdr = match self.sse_time_sort {
-                    TimeSort::Desc => tr(lang, "偏移 ↓", "Offset ↓"),
-                    TimeSort::Asc => tr(lang, "偏移 ↑", "Offset ↑"),
+                    TimeSort::Desc => t!(lang, "traffic.sse.offset_desc"),
+                    TimeSort::Asc => t!(lang, "traffic.sse.offset_asc"),
                 };
 
                 div()
@@ -3881,9 +3747,9 @@ impl TrafficView {
                     )
                     .child(self.render_selectable_editor(
                         sel_title,
-                        tr(lang, "复制内容", "Copy").to_string(),
+                        t!(lang, "traffic.tcp.copy_content").to_string(),
                         sel_copy,
-                        tr(lang, "已复制 SSE 事件内容", "Copied SSE event data").to_string(),
+                        t!(lang, "traffic.toast.copied_sse_event").to_string(),
                         None,
                         theme,
                         cx,
@@ -3931,21 +3797,14 @@ impl TrafficView {
                             .when(ex.active, |el| {
                                 el.child(render_pulsing_dot("sse-live-dot", 6.0, green))
                             })
-                            .child(match lang {
-                                AppLanguage::Zh => format!(
-                                    "{} · {} 条事件",
-                                    if ex.active {
-                                        "SSE 实时流"
-                                    } else {
-                                        "SSE 事件流"
-                                    },
-                                    ex.sse_events.len()
-                                ),
-                                AppLanguage::En => format!(
-                                    "{} · {} events",
-                                    if ex.active { "SSE Live" } else { "SSE Stream" },
-                                    ex.sse_events.len()
-                                ),
+                            .child(if ex.active {
+                                tf!(lang, "traffic.sse.header_live", count = ex.sse_events.len())
+                            } else {
+                                tf!(
+                                    lang,
+                                    "traffic.sse.header_stream",
+                                    count = ex.sse_events.len()
+                                )
                             }),
                     )
                     .child(
@@ -3966,12 +3825,15 @@ impl TrafficView {
                                     .border_color(soft_border(is_dark))
                                     .children(
                                         [
-                                            (SseViewMode::Events, tr(lang, "事件列表", "Events")),
+                                            (
+                                                SseViewMode::Events,
+                                                t!(lang, "traffic.sse.mode.events"),
+                                            ),
                                             (
                                                 SseViewMode::Assembled,
-                                                tr(lang, "合并文本", "Assembled"),
+                                                t!(lang, "traffic.sse.mode.assembled"),
                                             ),
-                                            (SseViewMode::Raw, tr(lang, "原始流", "Raw Stream")),
+                                            (SseViewMode::Raw, t!(lang, "traffic.sse.mode.raw")),
                                         ]
                                         .into_iter()
                                         .enumerate()
@@ -4033,7 +3895,7 @@ impl TrafficView {
                             .child(
                                 render_soft_btn(
                                     "sse-copy-all",
-                                    tr(lang, "复制全部", "Copy All"),
+                                    t!(lang, "traffic.tcp.action.copy_all"),
                                     24.0,
                                     false,
                                     is_dark,
@@ -4043,11 +3905,7 @@ impl TrafficView {
                                     move |_this, _, _window, cx| {
                                         write_clipboard(&copy_all_sse);
                                         show_hud_toast(
-                                            tr(
-                                                lang,
-                                                "已复制全部 SSE 事件",
-                                                "Copied all SSE events",
-                                            ),
+                                            t!(lang, "traffic.toast.copied_sse_all"),
                                             cx,
                                         );
                                     },
@@ -4151,8 +4009,8 @@ impl TrafficView {
             })
             .unwrap_or_default();
         let ws_time_hdr = match self.ws_time_sort {
-            TimeSort::Desc => tr(lang, "时间 ↓", "Time ↓"),
-            TimeSort::Asc => tr(lang, "时间 ↑", "Time ↑"),
+            TimeSort::Desc => t!(lang, "traffic.ws.time_desc"),
+            TimeSort::Asc => t!(lang, "traffic.ws.time_asc"),
         };
 
         div()
@@ -4183,13 +4041,10 @@ impl TrafficView {
                             .overflow_hidden()
                             .children(
                                 [
-                                    (WsDirFilter::All, tr(lang, "全部", "All")),
-                                    (WsDirFilter::Outbound, tr(lang, "↑ 发送", "↑ Out")),
-                                    (WsDirFilter::Inbound, tr(lang, "↓ 接收", "↓ In")),
-                                    (
-                                        WsDirFilter::HideControl,
-                                        tr(lang, "隐藏 Ping/Pong", "Data Only"),
-                                    ),
+                                    (WsDirFilter::All, t!(lang, "common.all")),
+                                    (WsDirFilter::Outbound, t!(lang, "traffic.ws.dir_out")),
+                                    (WsDirFilter::Inbound, t!(lang, "traffic.ws.dir_in")),
+                                    (WsDirFilter::HideControl, t!(lang, "traffic.ws.data_only")),
                                 ]
                                 .into_iter()
                                 .enumerate()
@@ -4253,7 +4108,7 @@ impl TrafficView {
                             .child(
                                 render_soft_btn(
                                     "ws-copy-all",
-                                    tr(lang, "复制全部", "Copy All"),
+                                    t!(lang, "traffic.tcp.action.copy_all"),
                                     24.0,
                                     false,
                                     is_dark,
@@ -4262,14 +4117,7 @@ impl TrafficView {
                                 .on_click(cx.listener(
                                     move |_this, _, _window, cx| {
                                         write_clipboard(&all_ws_text);
-                                        show_hud_toast(
-                                            tr(
-                                                lang,
-                                                "已复制全部 WebSocket 帧",
-                                                "Copied all WS frames",
-                                            ),
-                                            cx,
-                                        );
+                                        show_hud_toast(t!(lang, "traffic.toast.copied_ws_all"), cx);
                                     },
                                 )),
                             ),
@@ -4304,7 +4152,7 @@ impl TrafficView {
                                 div()
                                     .w(px(54.))
                                     .flex_shrink_0()
-                                    .child(tr(lang, "方向", "Dir")),
+                                    .child(t!(lang, "traffic.ws.col.dir")),
                             )
                             .child(
                                 div()
@@ -4328,20 +4176,22 @@ impl TrafficView {
                                 div()
                                     .w(px(56.))
                                     .flex_shrink_0()
-                                    .child(tr(lang, "类型", "Type")),
+                                    .child(t!(lang, "traffic.ws.col.type")),
                             )
                             .child(
                                 div()
                                     .w(px(56.))
                                     .flex_shrink_0()
                                     .text_right()
-                                    .child(tr(lang, "大小", "Size")),
+                                    .child(t!(lang, "traffic.col.size")),
                             )
-                            .child(div().flex_1().min_w(px(0.)).truncate().child(tr(
-                                lang,
-                                "内容摘要",
-                                "Preview",
-                            ))),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .child(t!(lang, "traffic.ws.col.preview")),
+                            ),
                     )
                     .child(
                         div()
@@ -4403,10 +4253,10 @@ impl TrafficView {
                                                     })
                                                     .child(match f.direction {
                                                         Direction::Outbound => {
-                                                            tr(lang, "↑ 发送", "↑ Out")
+                                                            t!(lang, "traffic.ws.dir_out")
                                                         }
                                                         Direction::Inbound => {
-                                                            tr(lang, "↓ 接收", "↓ In")
+                                                            t!(lang, "traffic.ws.dir_in")
                                                         }
                                                     }),
                                             )
@@ -4447,9 +4297,9 @@ impl TrafficView {
             )
             .child(self.render_selectable_editor(
                 sel_title,
-                tr(lang, "复制内容", "Copy").to_string(),
+                t!(lang, "traffic.tcp.copy_content").to_string(),
                 sel_copy,
-                tr(lang, "已复制 WebSocket 帧内容", "Copied WS frame payload").to_string(),
+                t!(lang, "traffic.toast.copied_ws_frame").to_string(),
                 None,
                 theme,
                 cx,
@@ -4838,21 +4688,17 @@ impl Render for TrafficView {
                                     .on_click(cx.listener(move |_this, _, _window, cx| {
                                         toggle_mitm_cb(cx);
                                     }))
-                                    .child(
-                                        div()
-                                            .w(px(6.))
-                                            .h(px(6.))
-                                            .rounded_full()
-                                            .bg(if mitm_enabled {
-                                                green
-                                            } else {
-                                                theme.muted_foreground.opacity(0.55)
-                                            }),
-                                    )
+                                    .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(
+                                        if mitm_enabled {
+                                            green
+                                        } else {
+                                            theme.muted_foreground.opacity(0.55)
+                                        },
+                                    ))
                                     .child(if mitm_enabled {
-                                        tr(lang, "MITM 开启", "MITM On")
+                                        t!(lang, "traffic.toolbar.mitm_on")
                                     } else {
-                                        tr(lang, "MITM 未开启", "MITM Off")
+                                        t!(lang, "traffic.toolbar.mitm_off")
                                     }),
                             )
                             .child(
@@ -4886,9 +4732,9 @@ impl Render for TrafficView {
                                         this.poll_hub_if_changed(window, cx);
                                         show_hud_toast(
                                             if next {
-                                                tr(lang, "已恢复流量录制", "Resumed capture")
+                                                t!(lang, "traffic.toast.resumed")
                                             } else {
-                                                tr(lang, "已暂停流量录制", "Paused capture")
+                                                t!(lang, "traffic.toast.paused")
                                             },
                                             cx,
                                         );
@@ -4900,51 +4746,50 @@ impl Render for TrafficView {
                                             7.0,
                                             rgb(0xF43F5E).into(),
                                         ))
-                                        .child(tr(lang, "录制中", "Recording"))
+                                        .child(t!(lang, "traffic.toolbar.recording"))
                                     })
                                     .when(!recording, |el| {
-                                        el.child("▶").child(tr(lang, "已暂停", "Paused"))
+                                        el.child("▶").child(t!(lang, "traffic.toolbar.paused"))
                                     }),
                             )
                             .child(
                                 render_soft_btn(
                                     "traffic-clear",
-                                    tr(lang, "清空", "Clear"),
+                                    t!(lang, "common.clear"),
                                     28.0,
                                     true,
                                     is_dark,
                                     &theme,
                                 )
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.clear_kv_selection(window, cx);
-                                    this.hub.clear();
-                                    this.tcp_conn_filter = None;
-                                    this.http_conn_filter = None;
-                                    this.selected_tcp = None;
-                                    this.selected_http_id = None;
-                                    this.selected_http_detail = None;
-                                    this.expanded_tcp_groups.clear();
-                                    this.auto_expanded_initial_tcp = false;
-                                    this.collapsed_http_domains.clear();
-                                    this.last_tcp_conn_count = 0;
-                                    this.last_http_count = 0;
-                                    this.last_sse_count = 0;
-                                    this.last_ws_count = 0;
-                                    this.sse_follow_latest = true;
-                                    this.ws_follow_latest = true;
-                                    this.last_editor_text.clear();
-                                    this.editor_has_folds = false;
-                                    this.has_pending_live_updates = false;
-                                    this.detail_editor.update(cx, |ed, cx| {
-                                        ed.unfold_all(cx);
-                                        ed.set_value("", window, cx);
-                                    });
-                                    this.poll_hub(true, window, cx);
-                                    show_hud_toast(
-                                        tr(lang, "已清空流量看板", "Cleared traffic dashboard"),
-                                        cx,
-                                    );
-                                })),
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.clear_kv_selection(window, cx);
+                                        this.hub.clear();
+                                        this.tcp_conn_filter = None;
+                                        this.http_conn_filter = None;
+                                        this.selected_tcp = None;
+                                        this.selected_http_id = None;
+                                        this.selected_http_detail = None;
+                                        this.expanded_tcp_groups.clear();
+                                        this.auto_expanded_initial_tcp = false;
+                                        this.collapsed_http_domains.clear();
+                                        this.last_tcp_conn_count = 0;
+                                        this.last_http_count = 0;
+                                        this.last_sse_count = 0;
+                                        this.last_ws_count = 0;
+                                        this.sse_follow_latest = true;
+                                        this.ws_follow_latest = true;
+                                        this.last_editor_text.clear();
+                                        this.editor_has_folds = false;
+                                        this.has_pending_live_updates = false;
+                                        this.detail_editor.update(cx, |ed, cx| {
+                                            ed.unfold_all(cx);
+                                            ed.set_value("", window, cx);
+                                        });
+                                        this.poll_hub(true, window, cx);
+                                        show_hud_toast(t!(lang, "traffic.toast.cleared"), cx);
+                                    },
+                                )),
                             ),
                     ),
             )
@@ -4979,9 +4824,8 @@ impl Render for TrafficView {
                             .children(TcpFilter::ALL.iter().enumerate().map(|(i, flt)| {
                                 let on = self.tcp_filter == *flt;
                                 let target = *flt;
-                                let err_badge =
-                                    (*flt == TcpFilter::Errors && tcp_err_count > 0)
-                                        .then_some(tcp_err_count);
+                                let err_badge = (*flt == TcpFilter::Errors && tcp_err_count > 0)
+                                    .then_some(tcp_err_count);
                                 let is_err_chip = *flt == TcpFilter::Errors;
                                 let accent = if is_err_chip && (on || err_badge.is_some()) {
                                     red
@@ -5059,21 +4903,21 @@ impl Render for TrafficView {
                             }))
                             .into_any_element()
                     } else {
-                        let (http_net_err_count, http_all_err_count) =
-                            self.snapshot.http_exchanges.iter().fold(
-                                (0usize, 0usize),
-                                |(net, all), ex| {
-                                    if let Some(ref flt) = self.http_conn_filter
-                                        && !flt.matches(ex.conn_id)
-                                    {
-                                        return (net, all);
-                                    }
-                                    (
-                                        net + usize::from(ex.has_network_error()),
-                                        all + usize::from(ex.has_error()),
-                                    )
-                                },
-                            );
+                        let (http_net_err_count, http_all_err_count) = self
+                            .snapshot
+                            .http_exchanges
+                            .iter()
+                            .fold((0usize, 0usize), |(net, all), ex| {
+                                if let Some(ref flt) = self.http_conn_filter
+                                    && !flt.matches(ex.conn_id)
+                                {
+                                    return (net, all);
+                                }
+                                (
+                                    net + usize::from(ex.has_network_error()),
+                                    all + usize::from(ex.has_error()),
+                                )
+                            });
                         let red = danger_color(is_dark);
                         div()
                             .flex()
@@ -5091,10 +4935,8 @@ impl Render for TrafficView {
                                     }
                                     _ => None,
                                 };
-                                let is_err_chip = matches!(
-                                    *flt,
-                                    HttpFilter::NetworkErrors | HttpFilter::Errors
-                                );
+                                let is_err_chip =
+                                    matches!(*flt, HttpFilter::NetworkErrors | HttpFilter::Errors);
                                 let accent = if is_err_chip && (on || err_badge.is_some()) {
                                     red
                                 } else {
@@ -5179,8 +5021,8 @@ impl Render for TrafficView {
                     })
                     .child(if self.area == TrafficArea::Tcp {
                         let pending_lbl = match self.tcp_time_sort {
-                            TimeSort::Desc => tr(lang, "↑ 有新记录 · 回顶部", "↑ New · Top"),
-                            TimeSort::Asc => tr(lang, "↓ 有新记录 · 到底部", "↓ New · Bottom"),
+                            TimeSort::Desc => t!(lang, "traffic.pending.top"),
+                            TimeSort::Asc => t!(lang, "traffic.pending.bottom"),
                         };
                         div()
                             .flex()
@@ -5195,10 +5037,12 @@ impl Render for TrafficView {
                                         24.0,
                                         &theme,
                                     )
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.poll_hub(true, window, cx);
-                                        this.scroll_tcp_to_latest(cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.poll_hub(true, window, cx);
+                                            this.scroll_tcp_to_latest(cx);
+                                        },
+                                    )),
                                 )
                             })
                             .child(
@@ -5210,41 +5054,44 @@ impl Render for TrafficView {
                                     .child(
                                         div()
                                             .text_color(theme.muted_foreground)
-                                            .child(tr(lang, "分组：", "Group: ")),
+                                            .child(t!(lang, "traffic.group.prefix")),
                                     )
                                     .child(
                                         div()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.foreground)
-                                            .child(tr(lang, "目的 IP : 端口", "Dest IP:Port")),
+                                            .child(t!(lang, "traffic.group.dest_ip_port")),
                                     ),
                             )
                             .child(
                                 render_soft_btn(
                                     "tcp-expand-all",
-                                    tr(lang, "展开 / 折叠", "Expand / Collapse"),
+                                    t!(lang, "traffic.group.expand_collapse"),
                                     24.0,
                                     true,
                                     is_dark,
                                     &theme,
                                 )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    if !this.expanded_tcp_groups.is_empty() {
-                                        this.expanded_tcp_groups.clear();
-                                    } else {
-                                        for g in &this.snapshot.tcp_groups {
-                                            this.expanded_tcp_groups.insert(g.group_key.clone());
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        if !this.expanded_tcp_groups.is_empty() {
+                                            this.expanded_tcp_groups.clear();
+                                        } else {
+                                            for g in &this.snapshot.tcp_groups {
+                                                this.expanded_tcp_groups
+                                                    .insert(g.group_key.clone());
+                                            }
                                         }
-                                    }
-                                    this.rebuild_tables(window, cx);
-                                    cx.notify();
-                                })),
+                                        this.rebuild_tables(window, cx);
+                                        cx.notify();
+                                    },
+                                )),
                             )
                             .into_any_element()
                     } else {
                         let pending_lbl = match self.http_time_sort {
-                            TimeSort::Desc => tr(lang, "↑ 有新记录 · 回顶部", "↑ New · Top"),
-                            TimeSort::Asc => tr(lang, "↓ 有新记录 · 到底部", "↓ New · Bottom"),
+                            TimeSort::Desc => t!(lang, "traffic.pending.top"),
+                            TimeSort::Asc => t!(lang, "traffic.pending.bottom"),
                         };
                         div()
                             .flex()
@@ -5259,10 +5106,12 @@ impl Render for TrafficView {
                                         24.0,
                                         &theme,
                                     )
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.poll_hub(true, window, cx);
-                                        this.scroll_http_to_latest(cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.poll_hub(true, window, cx);
+                                            this.scroll_http_to_latest(cx);
+                                        },
+                                    )),
                                 )
                             })
                             .into_any_element()
@@ -5285,21 +5134,19 @@ impl Render for TrafficView {
                             div()
                                 .text_xs()
                                 .text_color(theme.foreground)
-                                .child(tr(
-                                    lang,
-                                    "当前未开启中间人解密 (MITM)：此处仅展示明文 http:// 请求，加密 HTTPS 流量请在 TCP 区查看。",
-                                    "MITM decryption is off: only plaintext http:// requests appear here; see TCP for encrypted HTTPS.",
-                                )),
+                                .child(t!(lang, "traffic.banner.mitm_off")),
                         )
                         .child(
                             render_primary_solid_btn(
                                 "banner-enable-mitm",
-                                tr(lang, "开启 MITM 查看 HTTPS →", "Enable MITM →"),
+                                t!(lang, "traffic.banner.enable_mitm"),
                                 &theme,
                             )
-                            .on_click(cx.listener(move |_this, _, _window, cx| {
-                                banner_toggle_mitm_cb(cx);
-                            })),
+                            .on_click(cx.listener(
+                                move |_this, _, _window, cx| {
+                                    banner_toggle_mitm_cb(cx);
+                                },
+                            )),
                         ),
                 )
             })
@@ -5361,12 +5208,12 @@ impl Render for TrafficView {
                         self.snapshot.active_tcp_connections,
                         self.snapshot.total_tcp_connections,
                         self.snapshot.tcp_groups.len(),
-                        tr(lang, "组", "groups"),
+                        t!(lang, "traffic.footer.groups"),
                         self.snapshot.http_exchanges.len()
                     ))
                     .child(format!(
                         "{} {}/{} · Body ≤ {}{} · {}",
-                        tr(lang, "缓冲", "Buffer"),
+                        t!(lang, "traffic.footer.buffer"),
                         self.snapshot.http_exchanges.len(),
                         self.snapshot.max_http_exchanges,
                         format_byte_size(self.snapshot.max_body_bytes as u64),
@@ -5375,7 +5222,7 @@ impl Render for TrafficView {
                         } else {
                             String::new()
                         },
-                        tr(lang, "详情可拖选 / ⌘A 全选", "Drag / ⌘A to select"),
+                        t!(lang, "traffic.hint.footer_select"),
                     )),
             )
     }
@@ -5535,74 +5382,58 @@ fn tcp_overview_rows(
         })
         .unwrap_or_else(|| "—".to_string());
     let source_str = match c.source {
-        TrafficSource::SystemProxy => {
-            tr(lang, "系统代理 (127.0.0.1)", "System Proxy (127.0.0.1)").to_string()
-        }
-        TrafficSource::TransparentProxy => {
-            tr(lang, "透明代理 (NETransparentProxy)", "Transparent Proxy").to_string()
-        }
+        TrafficSource::SystemProxy => t!(lang, "traffic.kv.source_system_proxy").to_string(),
+        TrafficSource::TransparentProxy => t!(lang, "traffic.kv.source_transparent").to_string(),
     };
     let mut rows = vec![(
-        tr(lang, "目的 IP", "Dest IP").to_string(),
+        t!(lang, "traffic.kv.dest_ip").to_string(),
         if let Some(ip) = c.dest_ip.as_deref() {
             ip.to_string()
         } else if grp.ip_known {
             grp.group_addr.clone()
         } else {
-            tr(
-                lang,
-                "未观测（由远端代理按域名解析）",
-                "Unknown (resolved remotely by proxy)",
-            )
-            .to_string()
+            t!(lang, "traffic.kv.dest_ip_unknown").to_string()
         },
     )];
     if c.dest_ip.is_none()
         && let Some(ref_ip) = c.dns_reference_ip.as_deref()
     {
         rows.push((
-            tr(lang, "DNS 参考 IP", "DNS Reference IP").to_string(),
-            format!(
-                "{ref_ip} ({})",
-                tr(
-                    lang,
-                    "远端代理辅助查询，非实测连接地址",
-                    "remote DNS lookup, not observed peer"
-                )
-            ),
+            t!(lang, "traffic.kv.dns_ref_ip").to_string(),
+            format!("{ref_ip} ({})", t!(lang, "traffic.kv.dns_ref_note")),
         ));
     }
     rows.extend([
         (
-            tr(lang, "目的端口", "Dest Port").to_string(),
+            t!(lang, "traffic.kv.dest_port").to_string(),
             grp.dest_port.to_string(),
         ),
+        (t!(lang, "traffic.kv.domains_sni").to_string(), domains_str),
         (
-            tr(lang, "关联域名", "Domains / SNI").to_string(),
-            domains_str,
-        ),
-        (
-            tr(lang, "协议识别", "Protocol").to_string(),
+            t!(lang, "traffic.kv.protocol_detect").to_string(),
             c.protocol_reason.clone(),
         ),
-        (tr(lang, "来源进程", "Process").to_string(), proc_str),
+        (t!(lang, "traffic.kv.source_process").to_string(), proc_str),
         (
-            tr(lang, "出口路由", "Route").to_string(),
+            t!(lang, "traffic.kv.egress_route").to_string(),
             c.route.as_str().to_string(),
         ),
-        (tr(lang, "采集来源", "Source").to_string(), source_str),
         (
-            tr(lang, "↑ 发送流量", "↑ Sent").to_string(),
+            t!(lang, "traffic.kv.capture_source").to_string(),
+            source_str,
+        ),
+        (
+            t!(lang, "traffic.kv.sent_traffic").to_string(),
             format!("{} ({} bytes)", format_byte_size(sent_total), sent_total),
         ),
         (
-            tr(lang, "↓ 接收流量", "↓ Recv").to_string(),
+            t!(lang, "traffic.kv.recv_traffic").to_string(),
             format!("{} ({} bytes)", format_byte_size(recv_total), recv_total),
         ),
     ]);
     if let Some(sc) = sel_conn {
         rows.push((
-            tr(lang, "建立时间 / 耗时", "Started / Time").to_string(),
+            t!(lang, "traffic.kv.started_time").to_string(),
             format!(
                 "{} · {}",
                 fmt_time_ms(sc.started_at_ms),
@@ -5610,31 +5441,37 @@ fn tcp_overview_rows(
             ),
         ));
         if let Some(err) = sc.error.as_deref() {
-            rows.push((tr(lang, "错误信息", "Error").to_string(), err.to_string()));
+            rows.push((
+                t!(lang, "traffic.kv.error_msg").to_string(),
+                err.to_string(),
+            ));
             if let Some(hint) = diagnose_traffic_error(err, lang) {
-                rows.push((tr(lang, "排查建议", "Hint").to_string(), hint.to_string()));
+                rows.push((
+                    t!(lang, "traffic.kv.troubleshoot_hint").to_string(),
+                    hint.to_string(),
+                ));
             }
         }
     } else {
         rows.push((
-            tr(lang, "连接数", "Connections").to_string(),
+            t!(lang, "traffic.kv.connections").to_string(),
             if grp.error_count > 0 {
                 format!(
                     "{} {} / {} {} / {} {}",
                     grp.active_count,
-                    tr(lang, "活跃", "active"),
+                    t!(lang, "traffic.kv.stat_active"),
                     grp.error_count,
-                    tr(lang, "异常", "failed"),
+                    t!(lang, "traffic.kv.stat_failed"),
                     grp.total_count,
-                    tr(lang, "总计", "total")
+                    t!(lang, "traffic.kv.stat_total")
                 )
             } else {
                 format!(
                     "{} {} / {} {}",
                     grp.active_count,
-                    tr(lang, "活跃", "active"),
+                    t!(lang, "traffic.kv.stat_active"),
                     grp.total_count,
-                    tr(lang, "总计", "total")
+                    t!(lang, "traffic.kv.stat_total")
                 )
             },
         ));
@@ -5645,7 +5482,7 @@ fn tcp_overview_rows(
                 .find_map(|c| c.error.as_deref().map(|e| (c.conn_id, e)))
         {
             rows.push((
-                tr(lang, "最近异常", "Latest Error").to_string(),
+                t!(lang, "traffic.kv.latest_error").to_string(),
                 format!("#{cid}: {err}"),
             ));
         }
@@ -5663,7 +5500,7 @@ fn tcp_tls_rows(
             tls.sni.clone().unwrap_or_else(|| "—".to_string()),
         ),
         (
-            tr(lang, "TLS 版本", "TLS Version").to_string(),
+            t!(lang, "traffic.kv.tls_version").to_string(),
             tls.tls_version.clone(),
         ),
         (
@@ -5675,13 +5512,13 @@ fn tcp_tls_rows(
             },
         ),
         (
-            tr(lang, "协商 ALPN", "Negotiated ALPN").to_string(),
+            t!(lang, "traffic.kv.alpn").to_string(),
             tls.negotiated_alpn
                 .clone()
                 .unwrap_or_else(|| "—".to_string()),
         ),
         (
-            tr(lang, "密码套件", "Cipher Suite").to_string(),
+            t!(lang, "traffic.kv.cipher_suite").to_string(),
             tls.cipher_suite.clone().unwrap_or_else(|| "—".to_string()),
         ),
         (
@@ -5699,30 +5536,25 @@ fn tcp_tls_rows(
     ];
     if let Some(cert) = tls.cert.as_ref() {
         tls_rows.push((
-            tr(lang, "证书 CN", "Cert CN").to_string(),
+            t!(lang, "traffic.kv.cert_cn").to_string(),
             cert.subject_cn.clone(),
         ));
         tls_rows.push((
-            tr(lang, "颁发者", "Issuer").to_string(),
+            t!(lang, "traffic.kv.issuer").to_string(),
             cert.issuer.clone(),
         ));
         if !cert.sans.is_empty() {
             tls_rows.push(("SAN".to_string(), cert.sans.join(", ")));
         }
         tls_rows.push((
-            tr(lang, "有效期", "Validity").to_string(),
+            t!(lang, "traffic.kv.validity").to_string(),
             format!("{} ~ {}", cert.not_before, cert.not_after),
         ));
         tls_rows.push(("SHA-256".to_string(), cert.sha256_fingerprint.clone()));
     } else {
         tls_rows.push((
-            tr(lang, "证书说明", "Certificate").to_string(),
-            tr(
-                lang,
-                "TLS 1.3 握手证书加密（ClientHello 信息完整可用）",
-                "Encrypted in TLS 1.3 handshake (ClientHello metadata available)",
-            )
-            .to_string(),
+            t!(lang, "traffic.kv.cert_note_label").to_string(),
+            t!(lang, "traffic.kv.cert_tls13_note").to_string(),
         ));
     }
     tls_rows
@@ -5739,7 +5571,7 @@ fn http_overview_rows(
                 format!(
                     "{s} {} ({})",
                     ex.status_text,
-                    tr(lang, "未完成 / 连接中断", "Incomplete / Interrupted")
+                    t!(lang, "traffic.kv.incomplete")
                 )
             } else {
                 format!("{s} {}", ex.status_text)
@@ -5747,24 +5579,21 @@ fn http_overview_rows(
         }
         Some(s) => {
             if ex.incomplete {
-                format!(
-                    "{s} ({})",
-                    tr(lang, "未完成 / 连接中断", "Incomplete / Interrupted")
-                )
+                format!("{s} ({})", t!(lang, "traffic.kv.incomplete"))
             } else {
                 s.to_string()
             }
         }
         None if !ex.active => {
             if ex.method == "TLS" {
-                tr(lang, "TLS 握手失败", "TLS Handshake Failed").to_string()
+                t!(lang, "traffic.http.err.tls_failed").to_string()
             } else if ex.error.is_some() {
-                tr(lang, "请求失败", "Request Failed").to_string()
+                t!(lang, "traffic.kv.request_failed").to_string()
             } else {
-                tr(lang, "连接中断（未收到响应）", "Aborted (no response)").to_string()
+                t!(lang, "traffic.kv.aborted_no_resp").to_string()
             }
         }
-        None => tr(lang, "等待响应", "Pending").to_string(),
+        None => t!(lang, "traffic.kv.pending").to_string(),
     };
     let proc_str = ex
         .process
@@ -5784,7 +5613,7 @@ fn http_overview_rows(
             format_byte_size(ex.resp_bytes)
         ),
         (Some(enc), false) => enc.to_string(),
-        (None, _) => tr(lang, "无压缩", "None").to_string(),
+        (None, _) => t!(lang, "traffic.kv.no_compression").to_string(),
     };
     let ttfb_str = ex
         .ttfb_ms
@@ -5793,14 +5622,20 @@ fn http_overview_rows(
     let mut rows = vec![
         ("URL".to_string(), ex.full_url()),
         (
-            tr(lang, "方法 / 状态", "Method / Status").to_string(),
+            t!(lang, "traffic.kv.method_status").to_string(),
             format!("{}  →  {status_str}", ex.method),
         ),
     ];
     if let Some(err) = ex.error.as_deref() {
-        rows.push((tr(lang, "错误信息", "Error").to_string(), err.to_string()));
+        rows.push((
+            t!(lang, "traffic.kv.error_msg").to_string(),
+            err.to_string(),
+        ));
         if let Some(hint) = diagnose_traffic_error(err, lang) {
-            rows.push((tr(lang, "排查建议", "Hint").to_string(), hint.to_string()));
+            rows.push((
+                t!(lang, "traffic.kv.troubleshoot_hint").to_string(),
+                hint.to_string(),
+            ));
         }
     }
     if let Some(rw) = ex.rewrite.as_ref().filter(|r| !r.is_empty()) {
@@ -5808,29 +5643,23 @@ fn http_overview_rows(
             .matched_rule_name
             .as_deref()
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| tr(lang, "中间人规则", "MITM Rule"));
-        let summary_text = match lang {
-            AppLanguage::Zh => format!(
-                "{rule_label}（请求 {} · 响应 {}，共 {} 处变更）",
-                rw.request_changes.len(),
-                rw.response_changes.len(),
-                rw.total_changes()
-            ),
-            AppLanguage::En => format!(
-                "{rule_label} (req {} · resp {}, {} total)",
-                rw.request_changes.len(),
-                rw.response_changes.len(),
-                rw.total_changes()
-            ),
-        };
+            .unwrap_or_else(|| t!(lang, "traffic.kv.mitm_rule"));
+        let summary_text = tf!(
+            lang,
+            "traffic.rewrite.summary",
+            rule = rule_label,
+            req = rw.request_changes.len(),
+            resp = rw.response_changes.len(),
+            total = rw.total_changes()
+        );
         rows.push((
-            tr(lang, "Header 改写", "Header Rewrite").to_string(),
+            t!(lang, "traffic.kv.header_rewrite").to_string(),
             summary_text,
         ));
     }
     rows.extend(vec![
         (
-            tr(lang, "协议", "Protocol").to_string(),
+            t!(lang, "traffic.col.protocol").to_string(),
             match ex.stream_id {
                 Some(sid) => format!("{} (stream #{sid})", ex.protocol),
                 None => ex.protocol.clone(),
@@ -5840,18 +5669,18 @@ fn http_overview_rows(
             "Content-Type".to_string(),
             ex.content_type.clone().unwrap_or_else(|| "—".to_string()),
         ),
-        (tr(lang, "内容编码", "Encoding").to_string(), enc_str),
+        (t!(lang, "traffic.kv.encoding").to_string(), enc_str),
         (
-            tr(lang, "承载连接", "Connection").to_string(),
+            t!(lang, "traffic.kv.connection").to_string(),
             format!("TCP #{} ({}:{})", ex.conn_id, ex.host, ex.port),
         ),
-        (tr(lang, "来源进程", "Process").to_string(), proc_str),
+        (t!(lang, "traffic.kv.source_process").to_string(), proc_str),
         (
-            tr(lang, "出口路由", "Route").to_string(),
+            t!(lang, "traffic.kv.egress_route").to_string(),
             ex.route.as_str().to_string(),
         ),
         (
-            tr(lang, "时间", "Timing").to_string(),
+            t!(lang, "traffic.kv.timing").to_string(),
             format!(
                 "{} · TTFB {} · Total {}",
                 fmt_time_ms(ex.started_at_ms),
@@ -5860,7 +5689,7 @@ fn http_overview_rows(
             ),
         ),
         (
-            tr(lang, "流量大小", "Sizes").to_string(),
+            t!(lang, "traffic.kv.sizes").to_string(),
             format!(
                 "↑ {}  ·  ↓ {}",
                 format_byte_size(ex.req_bytes),
@@ -6092,38 +5921,18 @@ fn diagnose_traffic_error(err: &str, lang: AppLanguage) -> Option<&'static str> 
         || lower.contains("read client tls")
         || lower.contains("mitm leaf cert")
     {
-        Some(tr(
-            lang,
-            "客户端拒绝了代理证书或中断了 TLS 握手。常见原因：该进程不读系统钥匙串根证书（如 Electron/Node.js 需读取 NODE_USE_SYSTEM_CA / NODE_EXTRA_CA_CERTS，开启 MITM 后请重启该应用一次）或启用了 SSL Pinning；也可在 MITM 规则中对该域名添加 Bypass 放行。",
-            "Client rejected the MITM certificate or aborted the TLS handshake. Common causes: the process ignores macOS Keychain roots (restart Electron/Node.js apps once after enabling MITM so NODE_USE_SYSTEM_CA / NODE_EXTRA_CA_CERTS takes effect) or enforces SSL pinning; you can also add a MITM Bypass rule for this host.",
-        ))
+        Some(t!(lang, "traffic.diag.downstream_tls"))
     } else if lower.contains("upstream tls handshake") {
-        Some(tr(
-            lang,
-            "ProxyTap 连接上游服务器时 TLS 握手失败（可能是上游证书过期/不受信任、代理链路中断，或目标站点要求客户端证书 mTLS）。",
-            "Upstream TLS handshake failed from ProxyTap to the target server (invalid upstream cert, proxy disconnect, or mTLS required).",
-        ))
+        Some(t!(lang, "traffic.diag.upstream_tls"))
     } else if lower.contains("shadowsocks connect") {
-        Some(tr(
-            lang,
-            "通过 Shadowsocks 代理节点建连失败。请检查服务器地址、端口、密码与加密方式是否正确，或节点当前是否可达。",
-            "Failed to connect through the Shadowsocks server. Verify the server address, port, password, cipher, and node reachability.",
-        ))
+        Some(t!(lang, "traffic.diag.shadowsocks"))
     } else if lower.contains("upstream http proxy")
         || lower.contains("socks5")
         || lower.contains("rejected connect")
     {
-        Some(tr(
-            lang,
-            "连接自定义上游代理失败（上游代理未启动、认证失败，或拒绝了对目标地址的 CONNECT 隧道）。",
-            "Failed to connect through the configured upstream proxy (proxy unreachable, authentication failed, or CONNECT rejected).",
-        ))
+        Some(t!(lang, "traffic.diag.upstream_proxy"))
     } else if lower.contains("upstream http/") {
-        Some(tr(
-            lang,
-            "与目标服务器的 HTTP 协议握手或请求传输失败（可能是上游提前断连、协议版本不兼容或代理链路抖动）。",
-            "HTTP protocol handshake or request exchange with the upstream server failed (early close, protocol mismatch, or unstable proxy link).",
-        ))
+        Some(t!(lang, "traffic.diag.http_protocol"))
     } else if lower.contains("failed to resolve")
         || lower.contains("nodename nor servname")
         || lower.contains("no such host")
@@ -6131,29 +5940,13 @@ fn diagnose_traffic_error(err: &str, lang: AppLanguage) -> Option<&'static str> 
         || lower.contains("no address")
         || lower.contains("dns")
     {
-        Some(tr(
-            lang,
-            "域名 DNS 解析失败。请检查域名是否正确、本地 DNS/网络是否可用，或将该域名加入代理规则走远端解析。",
-            "DNS resolution failed. Check the hostname, local DNS/network connectivity, or route the host via Proxy for remote resolution.",
-        ))
+        Some(t!(lang, "traffic.diag.dns_failed"))
     } else if lower.contains("connection refused") || lower.contains("os error 61") {
-        Some(tr(
-            lang,
-            "目标主机拒绝了连接（目标服务未在对应端口监听，或被本机/远端防火墙拦截）。",
-            "Target refused the TCP connection (service is not listening on that port, or blocked by a firewall).",
-        ))
+        Some(t!(lang, "traffic.diag.conn_refused"))
     } else if lower.contains("timed out") || lower.contains("timeout") {
-        Some(tr(
-            lang,
-            "网络建连或读取响应超时。请检查目标服务是否可达、网络是否丢包，或代理节点延迟是否过高。",
-            "Connection or response timed out. Check target reachability, network packet loss, or proxy server latency.",
-        ))
+        Some(t!(lang, "traffic.diag.timeout"))
     } else if lower.contains("response body") {
-        Some(tr(
-            lang,
-            "接收响应体时流式连接异常中断，已捕获的响应内容可能不完整。",
-            "Response body stream was interrupted before completion; captured payload may be truncated.",
-        ))
+        Some(t!(lang, "traffic.diag.body_stream_eof"))
     } else if lower.contains("connection reset")
         || lower.contains("broken pipe")
         || lower.contains("unexpected eof")
@@ -6161,17 +5954,9 @@ fn diagnose_traffic_error(err: &str, lang: AppLanguage) -> Option<&'static str> 
         || lower.contains("closed before")
         || lower.contains("peer closed")
     {
-        Some(tr(
-            lang,
-            "网络连接被对端重置或中途断开（常见于防火墙干扰、上游超时踢线，或客户端主动取消请求）。",
-            "Network connection was reset or closed mid-flight (firewall interference, upstream idle timeout, or client cancellation).",
-        ))
+        Some(t!(lang, "traffic.diag.conn_reset"))
     } else if lower.contains("direct connect") {
-        Some(tr(
-            lang,
-            "直连目标服务器失败。请检查目标地址是否可达，或尝试将该域名配置为走代理访问。",
-            "Direct TCP connection to the target failed. Check target reachability or route this host through Proxy.",
-        ))
+        Some(t!(lang, "traffic.diag.direct_failed"))
     } else {
         None
     }

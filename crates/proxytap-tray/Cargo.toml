@@ -14,6 +14,7 @@ objc2-foundation = { workspace = true }
 percent-encoding = { workspace = true }
 proxytap-core = { workspace = true }
 proxytap-daemon = { workspace = true }
+proxytap-i18n = { workspace = true }
 proxytap-logger = { workspace = true }
 proxytap-mitm = { workspace = true }
 proxytap-traffic = { workspace = true }

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/proxytap-i18n",
     "crates/proxytap-logger",
     "crates/proxytap-mitm",
     "crates/proxytap-traffic",
@@ -57,6 +58,7 @@ tokio-util = "0.7.20"
 uuid = { version = "1.29.3", features = ["v4"] }
 x509-parser = "0.18.1"
 
+proxytap-i18n = { path = "crates/proxytap-i18n" }
 proxytap-logger = { path = "crates/proxytap-logger" }
 proxytap-mitm = { path = "crates/proxytap-mitm" }
 proxytap-traffic = { path = "crates/proxytap-traffic" }

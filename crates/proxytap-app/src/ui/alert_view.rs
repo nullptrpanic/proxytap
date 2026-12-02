@@ -7,6 +7,7 @@ use gpui_kit::component::input::{Copy, Editor, EditorState, SelectAll};
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use proxytap_i18n::{Key, key, t, t_key};
 use proxytap_transparent::TransparentStatus;
 use proxytap_tray::AppLanguage;
 
@@ -15,7 +16,7 @@ use crate::platform::{
 };
 
 use super::SharedController;
-use super::i18n::{format_controller_error, format_transparent_detail, tr};
+use super::i18n::{format_controller_error, format_transparent_detail};
 use super::window_shell::close_window_deferred;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,10 +29,8 @@ pub enum AlertKind {
     NotInApplications,
     /// Full scrollable, selectable, copyable error detail dialog.
     Error {
-        title_zh: String,
-        title_en: String,
-        summary_zh: String,
-        summary_en: String,
+        title_key: Key,
+        summary_key: Key,
         detail: String,
         show_extension_settings: bool,
     },
@@ -40,38 +39,26 @@ pub enum AlertKind {
 impl AlertKind {
     pub fn window_title(&self, lang: AppLanguage) -> &'static str {
         match self {
-            AlertKind::ExtensionNeedsApproval => {
-                tr(lang, "启用透明代理", "Enable Transparent Proxy")
-            }
-            AlertKind::DaemonNeedsApproval => tr(lang, "系统代理权限", "System Proxy Permission"),
-            AlertKind::NotInApplications => tr(lang, "移动应用位置", "Move Application"),
-            AlertKind::Error { .. } => tr(lang, "错误详情", "Error Details"),
+            AlertKind::ExtensionNeedsApproval => t!(lang, "alert.title.enable_transparent"),
+            AlertKind::DaemonNeedsApproval => t!(lang, "alert.title.daemon_permission"),
+            AlertKind::NotInApplications => t!(lang, "alert.title.move_application"),
+            AlertKind::Error { .. } => t!(lang, "alert.title.error_details"),
         }
     }
 
     pub fn transparent_error(detail: String) -> Self {
         Self::Error {
-            title_zh: "无法启动透明代理系统扩展".to_string(),
-            title_en: "Unable to Start Transparent Proxy Extension".to_string(),
-            summary_zh: "macOS 拒绝或未能加载透明代理网络扩展。你可以完整阅读或复制下方原始错误信息，或直接打开系统设置检查扩展授权。".to_string(),
-            summary_en: "macOS failed to load or start the network extension. Read or copy the full error below, or open System Settings to check permissions.".to_string(),
+            title_key: key!("alert.error.transparent_title"),
+            summary_key: key!("alert.error.transparent_summary"),
             detail,
             show_extension_settings: true,
         }
     }
 
-    pub fn general_error(
-        title_zh: impl Into<String>,
-        title_en: impl Into<String>,
-        summary_zh: impl Into<String>,
-        summary_en: impl Into<String>,
-        detail: String,
-    ) -> Self {
+    pub fn general_error(title_key: Key, summary_key: Key, detail: String) -> Self {
         Self::Error {
-            title_zh: title_zh.into(),
-            title_en: title_en.into(),
-            summary_zh: summary_zh.into(),
-            summary_en: summary_en.into(),
+            title_key,
+            summary_key,
             detail,
             show_extension_settings: false,
         }
@@ -217,14 +204,7 @@ impl AlertView {
                             this.approved_detected = true;
                             let lang = this.controller.config().language;
                             (this.on_tray_sync)(cx);
-                            show_hud_toast(
-                                tr(
-                                    lang,
-                                    "后台助手已批准，系统代理已生效",
-                                    "Background helper approved — system proxy active",
-                                ),
-                                cx,
-                            );
+                            show_hud_toast(t!(lang, "alert.daemon.approved_toast"), cx);
                             close_window_deferred(window, cx);
                             return false;
                         }
@@ -259,25 +239,11 @@ impl AlertView {
                 let lang = this.controller.config().language;
                 (this.on_tray_sync)(cx);
                 if still_pending {
-                    show_hud_toast(
-                        tr(
-                            lang,
-                            "系统尚未检测到批准，请在「允许在后台」中开启 ProxyTap",
-                            "Not approved yet — allow ProxyTap in the Background",
-                        ),
-                        cx,
-                    );
+                    show_hud_toast(t!(lang, "alert.daemon.not_approved_toast"), cx);
                     cx.notify();
                 } else {
                     this.approved_detected = true;
-                    show_hud_toast(
-                        tr(
-                            lang,
-                            "后台助手已批准，系统代理已生效",
-                            "Background helper approved — system proxy active",
-                        ),
-                        cx,
-                    );
+                    show_hud_toast(t!(lang, "alert.daemon.approved_toast"), cx);
                     close_window_deferred(window, cx);
                 }
             });
@@ -306,14 +272,7 @@ impl AlertView {
 
                 match res {
                     Ok(TransparentStatus::NeedsApproval) => {
-                        show_hud_toast(
-                            tr(
-                                lang,
-                                "系统尚未检测到批准，请在「网络扩展」中开启 ProxyTap",
-                                "Not approved yet — turn on ProxyTap in Network Extensions",
-                            ),
-                            cx,
-                        );
+                        show_hud_toast(t!(lang, "alert.ext.not_approved_toast"), cx);
                         cx.notify();
                     }
                     Ok(TransparentStatus::NotInApplications) => {
@@ -329,13 +288,9 @@ impl AlertView {
                     Ok(_) => {
                         this.approved_detected = true;
                         let toast = if snapshot.enabled {
-                            tr(lang, "透明代理已开启", "Transparent Proxy Turned On")
+                            t!(lang, "toast.transparent_on")
                         } else {
-                            tr(
-                                lang,
-                                "透明代理已批准（开启主开关后自动生效）",
-                                "Transparent Proxy approved (activates when ProxyTap turns on)",
-                            )
+                            t!(lang, "alert.ext.approved_armed_toast")
                         };
                         show_hud_toast(toast, cx);
                         close_window_deferred(window, cx);
@@ -364,25 +319,15 @@ impl Render for AlertView {
             AlertKind::DaemonNeedsApproval => self.render_daemon_approval(lang, &theme, cx),
             AlertKind::NotInApplications => self.render_not_in_applications(lang, &theme, cx),
             AlertKind::Error {
-                title_zh,
-                title_en,
-                summary_zh,
-                summary_en,
+                title_key,
+                summary_key,
                 detail,
                 show_extension_settings,
             } => self.render_error_dialog(
                 lang,
                 &theme,
-                if lang == AppLanguage::Zh {
-                    title_zh
-                } else {
-                    title_en
-                },
-                if lang == AppLanguage::Zh {
-                    summary_zh
-                } else {
-                    summary_en
-                },
+                t_key(lang, title_key),
+                t_key(lang, summary_key),
                 detail,
                 show_extension_settings,
                 cx,
@@ -459,21 +404,13 @@ impl AlertView {
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme.foreground)
-                                            .child(tr(
-                                                lang,
-                                                "需要在系统设置中允许 ProxyTap 网络扩展",
-                                                "Allow ProxyTap Network Extension in System Settings",
-                                            )),
+                                            .child(t!(lang, "alert.ext.heading")),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
-                                            .child(tr(
-                                                lang,
-                                                "已为你打开系统设置。请按以下步骤开启 ProxyTap 开关，批准后将自动启动透明代理（无需重启应用）。",
-                                                "System Settings has been opened. Enable ProxyTap below and transparent proxy will start automatically.",
-                                            )),
+                                            .child(t!(lang, "alert.ext.body")),
                                     ),
                             ),
                     )
@@ -487,33 +424,9 @@ impl AlertView {
                             .flex()
                             .flex_col()
                             .gap_2p5()
-                            .child(step_row(
-                                "1",
-                                tr(
-                                    lang,
-                                    "前往「系统设置 → 通用 → 登录项与扩展 → 扩展 → 网络扩展」",
-                                    "Go to System Settings → General → Login Items & Extensions → Network Extensions",
-                                ),
-                                theme,
-                            ))
-                            .child(step_row(
-                                "2",
-                                tr(
-                                    lang,
-                                    "点击「网络扩展」右侧的 ⓘ 按钮，开启 ProxyTap 开关并验证密码或 Touch ID",
-                                    "Click the ⓘ button next to Network Extensions, enable ProxyTap, and authenticate",
-                                ),
-                                theme,
-                            ))
-                            .child(step_row(
-                                "3",
-                                tr(
-                                    lang,
-                                    "批准后本窗口会自动检测并启动，也可点击下方「我已批准，重新检查」",
-                                    "This window checks automatically, or click “Check Again” below once enabled",
-                                ),
-                                theme,
-                            )),
+                            .child(step_row("1", t!(lang, "alert.ext.step_1"), theme))
+                            .child(step_row("2", t!(lang, "alert.ext.step_2"), theme))
+                            .child(step_row("3", t!(lang, "alert.ext.step_3"), theme)),
                     )
                     .child(
                         div()
@@ -549,15 +462,11 @@ impl AlertView {
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
                                             .child(if self.checking {
-                                                tr(
-                                                    lang,
-                                                    "正在启用扩展…若弹出「添加代理配置」请点击「允许」",
-                                                    "Enabling extension… click Allow on the macOS prompt",
-                                                )
+                                                t!(lang, "alert.ext.status_enabling")
                                             } else if self.approved_detected {
-                                                tr(lang, "已检测到批准，正在启动…", "Approved! Starting…")
+                                                t!(lang, "alert.ext.status_approved")
                                             } else {
-                                                tr(lang, "等待在系统设置中批准…", "Waiting for approval…")
+                                                t!(lang, "alert.ext.status_waiting")
                                             }),
                                     ),
                             )
@@ -566,7 +475,7 @@ impl AlertView {
                                     .flex_shrink_0()
                                     .text_xs()
                                     .text_color(theme.muted_foreground.opacity(0.8))
-                                    .child(tr(lang, "每 2 秒自动检测", "Auto-checking every 2s")),
+                                    .child(t!(lang, "alert.ext.auto_check_hint")),
                             ),
                     ),
             )
@@ -583,7 +492,7 @@ impl AlertView {
                     .gap_2()
                     .child(
                         Button::new("alert-ext-later")
-                            .label(tr(lang, "稍后", "Later"))
+                            .label(t!(lang, "common.later"))
                             .on_click(cx.listener(|_this, _, window, cx| {
                                 close_window_deferred(window, cx);
                             })),
@@ -596,9 +505,9 @@ impl AlertView {
                             .child(
                                 Button::new("alert-ext-recheck")
                                     .label(if self.checking {
-                                        tr(lang, "检查中…", "Checking…")
+                                        t!(lang, "common.checking")
                                     } else {
-                                        tr(lang, "我已批准，重新检查", "Check Again")
+                                        t!(lang, "alert.action.recheck")
                                     })
                                     .disabled(self.checking)
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -608,7 +517,7 @@ impl AlertView {
                             .child(
                                 Button::new("alert-ext-open-settings")
                                     .primary()
-                                    .label(tr(lang, "打开系统设置", "Open System Settings"))
+                                    .label(t!(lang, "common.open_system_settings"))
                                     .on_click(cx.listener(|this, _, _window, _cx| {
                                         this.controller.open_network_extension_settings();
                                     })),
@@ -672,21 +581,13 @@ impl AlertView {
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme.foreground)
-                                            .child(tr(
-                                                lang,
-                                                "需要批准 ProxyTap 后台助手以自动切换系统代理",
-                                                "Allow ProxyTap Background Helper to Switch System Proxy",
-                                            )),
+                                            .child(t!(lang, "alert.daemon.heading")),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
-                                            .child(tr(
-                                                lang,
-                                                "本地 HTTP / PAC 代理已在运行，但 macOS 尚未允许 ProxyTap 后台助手修改网络代理设置。请在「系统设置 → 通用 → 登录项与扩展 → 允许在后台」中开启 ProxyTap。",
-                                                "The local HTTP/PAC engine is running, but macOS has not approved the background helper yet. Enable ProxyTap under System Settings → General → Login Items & Extensions → Allow in the Background.",
-                                            )),
+                                            .child(t!(lang, "alert.daemon.body")),
                                     ),
                             ),
                     ),
@@ -705,7 +606,7 @@ impl AlertView {
                     .child(
                         Button::new("alert-daemon-later")
                             .min_w(px(80.))
-                            .label(tr(lang, "稍后", "Later"))
+                            .label(t!(lang, "common.later"))
                             .on_click(cx.listener(|_this, _, window, cx| {
                                 close_window_deferred(window, cx);
                             })),
@@ -718,9 +619,9 @@ impl AlertView {
                             .child(
                                 Button::new("alert-daemon-recheck")
                                     .label(if self.checking {
-                                        tr(lang, "检查中…", "Checking…")
+                                        t!(lang, "common.checking")
                                     } else {
-                                        tr(lang, "我已批准，重新检查", "Check Again")
+                                        t!(lang, "alert.action.recheck")
                                     })
                                     .disabled(self.checking)
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -730,7 +631,7 @@ impl AlertView {
                             .child(
                                 Button::new("alert-daemon-open")
                                     .primary()
-                                    .label(tr(lang, "打开登录项设置", "Open Login Items Settings"))
+                                    .label(t!(lang, "alert.daemon.open_login_items"))
                                     .on_click(cx.listener(|this, _, _window, _cx| {
                                         this.controller.open_approval_settings();
                                     })),
@@ -795,21 +696,13 @@ impl AlertView {
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme.foreground)
-                                            .child(tr(
-                                                lang,
-                                                "请先将 ProxyTap.app 移至「应用程序」文件夹",
-                                                "Move ProxyTap.app to /Applications First",
-                                            )),
+                                            .child(t!(lang, "alert.apps.heading")),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
-                                            .child(tr(
-                                                lang,
-                                                "macOS 安全策略要求包含网络系统扩展的应用必须从 /Applications 启动。请拖入应用程序文件夹后重新打开 ProxyTap。",
-                                                "macOS requires apps with Network System Extensions to run from /Applications. Drag ProxyTap.app there and relaunch.",
-                                            )),
+                                            .child(t!(lang, "alert.apps.body")),
                                     ),
                             ),
                     )
@@ -827,7 +720,7 @@ impl AlertView {
                                 div()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child(tr(lang, "当前运行路径", "Current Location")),
+                                    .child(t!(lang, "alert.apps.current_location")),
                             )
                             .child(
                                 div()
@@ -851,7 +744,7 @@ impl AlertView {
                     .child(
                         Button::new("alert-apps-later")
                             .min_w(px(80.))
-                            .label(tr(lang, "稍后", "Later"))
+                            .label(t!(lang, "common.later"))
                             .on_click(cx.listener(|_this, _, window, cx| {
                                 close_window_deferred(window, cx);
                             })),
@@ -859,11 +752,7 @@ impl AlertView {
                     .child(
                         Button::new("alert-apps-finder")
                             .primary()
-                            .label(tr(
-                                lang,
-                                "在访达中打开 /Applications",
-                                "Open /Applications in Finder",
-                            ))
+                            .label(t!(lang, "alert.apps.open_finder"))
                             .on_click(cx.listener(|_this, _, _window, _cx| {
                                 open_applications_folder();
                             })),
@@ -877,14 +766,14 @@ impl AlertView {
         &self,
         lang: AppLanguage,
         theme: &gpui_kit::component::Theme,
-        title: String,
-        summary: String,
+        title: &'static str,
+        summary: &'static str,
         detail: String,
         show_extension_settings: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let copy_menu_label = tr(lang, "复制", "Copy");
-        let select_all_menu_label = tr(lang, "全选", "Select All");
+        let copy_menu_label = t!(lang, "common.copy");
+        let select_all_menu_label = t!(lang, "common.select_all");
         let detail_for_copy = detail;
 
         div()
@@ -988,18 +877,15 @@ impl AlertView {
                             .gap_2()
                             .child(
                                 Button::new("alert-err-copy")
-                                    .label(tr(lang, "复制错误详情", "Copy Error"))
+                                    .label(t!(lang, "alert.error.copy_button"))
                                     .on_click(cx.listener(move |_this, _, _window, cx| {
                                         write_clipboard(&detail_for_copy);
-                                        show_hud_toast(
-                                            tr(lang, "已复制错误详情", "Copied error details"),
-                                            cx,
-                                        );
+                                        show_hud_toast(t!(lang, "alert.error.copied_toast"), cx);
                                     })),
                             )
                             .child(
                                 Button::new("alert-err-logs")
-                                    .label(tr(lang, "查看日志…", "Show Logs…"))
+                                    .label(t!(lang, "alert.error.view_logs"))
                                     .on_click(cx.listener(|this, _, _window, cx| {
                                         (this.on_open_logs)(cx);
                                     })),
@@ -1013,7 +899,7 @@ impl AlertView {
                             .when(show_extension_settings, |el| {
                                 el.child(
                                     Button::new("alert-err-settings")
-                                        .label(tr(lang, "打开系统设置", "Open Settings"))
+                                        .label(t!(lang, "alert.error.open_settings"))
                                         .on_click(cx.listener(|this, _, _window, _cx| {
                                             this.controller.open_network_extension_settings();
                                         })),
@@ -1023,7 +909,7 @@ impl AlertView {
                                 Button::new("alert-err-ok")
                                     .min_w(px(72.))
                                     .primary()
-                                    .label(tr(lang, "好", "OK"))
+                                    .label(t!(lang, "common.ok"))
                                     .on_click(cx.listener(|_this, _, window, cx| {
                                         close_window_deferred(window, cx);
                                     })),

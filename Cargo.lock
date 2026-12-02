@@ -5220,6 +5220,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "proxytap-core",
  "proxytap-daemon",
+ "proxytap-i18n",
  "proxytap-logger",
  "proxytap-mitm",
  "proxytap-traffic",
@@ -5273,6 +5274,14 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "proxytap-i18n"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -5338,6 +5347,7 @@ dependencies = [
  "percent-encoding",
  "proxytap-core",
  "proxytap-daemon",
+ "proxytap-i18n",
  "proxytap-logger",
  "proxytap-mitm",
  "proxytap-traffic",

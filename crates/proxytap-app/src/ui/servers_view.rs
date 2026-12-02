@@ -6,10 +6,11 @@ use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, IndexPath};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use proxytap_i18n::{t, tf};
 use proxytap_tray::config::{AppLanguage, CipherMethod, ServerConfig};
 use uuid::Uuid;
 
-use super::i18n::{format_controller_error, tr};
+use super::i18n::format_controller_error;
 use super::theme::{active_tab_bg, hover_tab_bg};
 use super::window_shell::close_window_deferred;
 use super::{NoticeCallback, SharedController};
@@ -40,7 +41,7 @@ impl ServerDraft {
         let trimmed = self.remark.trim();
         if trimmed.is_empty() {
             if self.host.is_empty() {
-                tr(lang, "未命名服务器", "Untitled Server").to_string()
+                t!(lang, "servers.untitled").to_string()
             } else {
                 format!("{}:{}", self.host, self.port_text)
             }
@@ -53,7 +54,7 @@ impl ServerDraft {
         if self.host.is_empty() {
             format!(
                 "{} · {}",
-                tr(lang, "未填写地址", "Address not set"),
+                t!(lang, "servers.address_not_set"),
                 self.method.as_str()
             )
         } else {
@@ -69,25 +70,12 @@ impl ServerDraft {
     fn into_server_config(self, lang: AppLanguage) -> Result<ServerConfig, &'static str> {
         let host = self.host.trim().to_string();
         if host.is_empty() {
-            return Err(tr(
-                lang,
-                "请填写所有服务器的地址",
-                "Please enter an address for every server",
-            ));
+            return Err(t!(lang, "servers.err.missing_host"));
         }
-        let port = parse_port_field(&self.port_text).map_err(|_| {
-            tr(
-                lang,
-                "服务器端口必须在 1-65535 之间",
-                "Server port must be between 1 and 65535",
-            )
-        })?;
+        let port =
+            parse_port_field(&self.port_text).map_err(|_| t!(lang, "servers.err.invalid_port"))?;
         if self.password.is_empty() {
-            return Err(tr(
-                lang,
-                "请填写所有服务器的密码",
-                "Please enter a password for every server",
-            ));
+            return Err(t!(lang, "servers.err.missing_password"));
         }
         Ok(ServerConfig {
             id: self.id,
@@ -101,12 +89,9 @@ impl ServerDraft {
 }
 
 pub fn parse_port_field(raw: &str) -> Result<u16, &'static str> {
-    let port: u16 = raw
-        .trim()
-        .parse()
-        .map_err(|_| "服务器端口必须在 1-65535 之间")?;
+    let port: u16 = raw.trim().parse().map_err(|_| "invalid port")?;
     if port == 0 {
-        return Err("服务器端口必须在 1-65535 之间");
+        return Err("invalid port");
     }
     Ok(port)
 }
@@ -149,11 +134,7 @@ impl ServersView {
     ) -> Self {
         let lang = controller.config().language;
         let host_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(tr(
-                lang,
-                "例如 jp1.example.com",
-                "e.g. jp1.example.com",
-            ))
+            InputState::new(window, cx).placeholder(t!(lang, "servers.placeholder.host"))
         });
         let port_input = cx.new(|cx| InputState::new(window, cx).placeholder("8388"));
         let cipher_select = cx.new(|cx| {
@@ -166,11 +147,11 @@ impl ServersView {
         });
         let password_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(tr(lang, "服务器密码", "Server password"))
+                .placeholder(t!(lang, "servers.placeholder.password"))
                 .masked(true)
         });
         let remark_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(tr(lang, "例如 东京 01", "e.g. Tokyo 01"))
+            InputState::new(window, cx).placeholder(t!(lang, "servers.placeholder.remark"))
         });
 
         let cipher_sub = cx.subscribe_in(
@@ -356,10 +337,7 @@ impl ServersView {
         self.flush_inputs_into_selected(cx);
         let lang = self.controller.config().language;
         let next_num = self.drafts.len() + 1;
-        let remark = match lang {
-            AppLanguage::Zh => format!("服务器 {next_num}"),
-            AppLanguage::En => format!("Server {next_num}"),
-        };
+        let remark = tf!(lang, "servers.default_name", num = next_num);
         self.drafts.push(ServerDraft {
             id: Uuid::new_v4().to_string(),
             remark,
@@ -461,15 +439,10 @@ impl Render for ServersView {
         let selected_draft = self.selected_idx.and_then(|i| self.drafts.get(i)).cloned();
         let has_selected = selected_draft.is_some();
         let server_count = self.drafts.len();
-        let count_text = match lang {
-            AppLanguage::Zh => format!("{server_count} 项"),
-            AppLanguage::En => {
-                if server_count == 1 {
-                    "1 item".to_string()
-                } else {
-                    format!("{server_count} items")
-                }
-            }
+        let count_text = if server_count == 1 {
+            t!(lang, "servers.count_one").to_string()
+        } else {
+            tf!(lang, "servers.count_other", count = server_count)
         };
 
         div()
@@ -506,8 +479,7 @@ impl Render for ServersView {
                                             let is_sel = self.selected_idx == Some(idx);
                                             let label = draft.display_label(lang);
                                             let addr = if draft.host.is_empty() {
-                                                tr(lang, "未填写地址", "Address not set")
-                                                    .to_string()
+                                                t!(lang, "servers.address_not_set").to_string()
                                             } else {
                                                 format!("{}:{}", draft.host, draft.port_text)
                                             };
@@ -683,13 +655,10 @@ impl Render for ServersView {
                                             .text_color(theme.muted_foreground.opacity(0.5)),
                                     )
                                     .child(
-                                        div().text_sm().text_color(theme.muted_foreground).child(
-                                            tr(
-                                                lang,
-                                                "点击左下角「＋」添加服务器，或从菜单栏导入 ss:// 链接",
-                                                "Click '+' below to add a server, or import an ss:// URL from the menu bar",
-                                            ),
-                                        ),
+                                        div()
+                                            .text_sm()
+                                            .text_color(theme.muted_foreground)
+                                            .child(t!(lang, "servers.empty_hint")),
                                     )
                             })
                             .when_some(selected_draft, |el, draft| {
@@ -733,28 +702,28 @@ impl Render for ServersView {
                                                 .items_start()
                                                 .gap_3()
                                                 .child(div().flex_1().child(field_block(
-                                                    tr(lang, "服务器地址", "Server Address"),
+                                                    t!(lang, "servers.field.host"),
                                                     &theme,
                                                     Input::new(&self.host_input),
                                                 )))
                                                 .child(div().w(px(110.)).child(field_block(
-                                                    tr(lang, "端口", "Port"),
+                                                    t!(lang, "common.port"),
                                                     &theme,
                                                     Input::new(&self.port_input),
                                                 ))),
                                         )
                                         .child(field_block(
-                                            tr(lang, "加密方法", "Encryption"),
+                                            t!(lang, "servers.field.cipher"),
                                             &theme,
                                             Select::new(&self.cipher_select),
                                         ))
                                         .child(field_block(
-                                            tr(lang, "密码", "Password"),
+                                            t!(lang, "servers.field.password"),
                                             &theme,
                                             Input::new(&self.password_input).mask_toggle(),
                                         ))
                                         .child(field_block(
-                                            tr(lang, "备注", "Remarks"),
+                                            t!(lang, "servers.field.remark"),
                                             &theme,
                                             Input::new(&self.remark_input),
                                         )),
@@ -775,7 +744,7 @@ impl Render for ServersView {
                     .child(
                         Button::new("srv-cancel")
                             .min_w(px(84.))
-                            .label(tr(lang, "取消", "Cancel"))
+                            .label(t!(lang, "common.cancel"))
                             .disabled(self.saving)
                             .on_click(cx.listener(|_this, _, window, cx| {
                                 close_window_deferred(window, cx);
@@ -786,9 +755,9 @@ impl Render for ServersView {
                             .min_w(px(84.))
                             .primary()
                             .label(if self.saving {
-                                tr(lang, "保存中…", "Saving…")
+                                t!(lang, "common.saving")
                             } else {
-                                tr(lang, "确定", "OK")
+                                t!(lang, "common.confirm")
                             })
                             .disabled(self.saving)
                             .on_click(cx.listener(|this, _, window, cx| {

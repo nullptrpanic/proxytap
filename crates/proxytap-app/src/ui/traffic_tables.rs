@@ -6,6 +6,7 @@ use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
 use gpui_kit::component::{ActiveTheme, Icon, IconName};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use proxytap_i18n::{t, tf};
 use proxytap_traffic::{
     HttpExchangeSnapshot, HttpExchangeSummary, HttpKind, TcpConnectionSnapshot, TcpGroupSnapshot,
     TcpProtocol,
@@ -14,7 +15,6 @@ use proxytap_tray::AppLanguage;
 
 use crate::platform::format_byte_size;
 
-use super::i18n::tr;
 use super::theme::{danger_color, soft_pill_bg, success_color, warning_color};
 
 pub type ToggleGroupCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
@@ -50,8 +50,8 @@ impl TimeSort {
 
     pub fn label(self, lang: AppLanguage) -> &'static str {
         match self {
-            Self::Desc => tr(lang, "最新在前 ↓", "Newest ↓"),
-            Self::Asc => tr(lang, "最早在前 ↑", "Oldest ↑"),
+            Self::Desc => t!(lang, "traffic.sort.newest"),
+            Self::Asc => t!(lang, "traffic.sort.oldest"),
         }
     }
 }
@@ -172,7 +172,7 @@ pub fn render_group_state_badge(
         let green = success_color(is_dark);
         render_status_pill(
             dot_id,
-            tr(lang, "活跃中", "Active").to_string(),
+            t!(lang, "traffic.status.active").to_string(),
             true,
             green,
             green.opacity(0.16),
@@ -182,7 +182,7 @@ pub fn render_group_state_badge(
         let red = danger_color(is_dark);
         render_status_pill(
             dot_id,
-            tr(lang, "异常", "Error").to_string(),
+            t!(lang, "common.error").to_string(),
             false,
             red,
             red.opacity(0.16),
@@ -191,7 +191,7 @@ pub fn render_group_state_badge(
     } else {
         render_status_pill(
             dot_id,
-            tr(lang, "未活跃", "Idle").to_string(),
+            t!(lang, "traffic.status.idle").to_string(),
             false,
             muted_fg,
             soft_pill_bg(is_dark),
@@ -212,7 +212,7 @@ pub fn render_conn_state_badge(
         let green = success_color(is_dark);
         render_status_pill(
             dot_id,
-            tr(lang, "活跃中", "Active").to_string(),
+            t!(lang, "traffic.status.active").to_string(),
             true,
             green,
             green.opacity(0.16),
@@ -221,16 +221,16 @@ pub fn render_conn_state_badge(
     } else if let Some(err) = error {
         let red = danger_color(is_dark);
         let label = if err.to_ascii_lowercase().contains("tls") {
-            tr(lang, "TLS 失败", "TLS Fail")
+            t!(lang, "traffic.status.tls_fail")
         } else {
-            tr(lang, "异常", "Error")
+            t!(lang, "common.error")
         };
         render_status_pill(dot_id, label.to_string(), false, red, red.opacity(0.16))
             .into_any_element()
     } else {
         render_status_pill(
             dot_id,
-            tr(lang, "已断连", "Closed").to_string(),
+            t!(lang, "traffic.status.closed").to_string(),
             false,
             muted_fg,
             soft_pill_bg(is_dark),
@@ -245,10 +245,7 @@ fn render_group_error_count_pill(
     is_dark: bool,
 ) -> AnyElement {
     let red = danger_color(is_dark);
-    let label = match lang {
-        AppLanguage::Zh => format!("异常 {error_count}"),
-        AppLanguage::En => format!("{error_count} err"),
-    };
+    let label = tf!(lang, "traffic.status.error_count", count = error_count);
     div()
         .px_1p5()
         .rounded(px(4.))
@@ -434,11 +431,11 @@ fn render_http_status_badge_fields(
             let label = if method == "TLS"
                 || error.is_some_and(|e| e.to_ascii_lowercase().contains("tls"))
             {
-                tr(lang, "TLS 失败", "TLS Fail")
+                t!(lang, "traffic.status.tls_fail")
             } else if error.is_some() {
-                tr(lang, "失败", "Failed")
+                t!(lang, "traffic.status.failed")
             } else {
-                tr(lang, "中断", "Aborted")
+                t!(lang, "traffic.status.aborted")
             };
             render_status_pill(dot_id, label.to_string(), false, red, red.opacity(0.16))
                 .into_any_element()
@@ -591,55 +588,52 @@ pub struct TcpTableDelegate {
 impl TcpTableDelegate {
     fn build_columns(lang: AppLanguage, time_sort: TimeSort) -> Vec<Column> {
         vec![
-            Column::new(
-                "target",
-                tr(lang, "目的 IP : 端口 / 连接", "Dest IP:Port / Conn"),
-            )
-            .width(px(230.))
-            .min_width(px(140.))
-            .max_width(px(620.))
-            .resizable(true)
-            .movable(false),
-            Column::new("time", tr(lang, "请求时间", "Time"))
+            Column::new("target", t!(lang, "traffic.col.dest_ip_port"))
+                .width(px(230.))
+                .min_width(px(140.))
+                .max_width(px(620.))
+                .resizable(true)
+                .movable(false),
+            Column::new("time", t!(lang, "traffic.col.time"))
                 .width(px(94.))
                 .min_width(px(76.))
                 .max_width(px(160.))
                 .sort(time_sort.to_column_sort())
                 .resizable(true)
                 .movable(false),
-            Column::new("process", tr(lang, "进程", "Process"))
+            Column::new("process", t!(lang, "traffic.col.process"))
                 .width(px(86.))
                 .min_width(px(56.))
                 .max_width(px(240.))
                 .resizable(true)
                 .movable(false),
-            Column::new("state", tr(lang, "状态", "Status"))
+            Column::new("state", t!(lang, "traffic.col.status"))
                 .width(px(82.))
                 .min_width(px(66.))
                 .max_width(px(140.))
                 .resizable(true)
                 .movable(false),
-            Column::new("protocol", tr(lang, "协议", "Protocol"))
+            Column::new("protocol", t!(lang, "traffic.col.protocol"))
                 .width(px(90.))
                 .min_width(px(60.))
                 .max_width(px(200.))
                 .resizable(true)
                 .movable(false),
-            Column::new("sent", tr(lang, "↑ 发送", "↑ Sent"))
+            Column::new("sent", t!(lang, "traffic.col.sent"))
                 .width(px(76.))
                 .min_width(px(58.))
                 .max_width(px(160.))
                 .text_right()
                 .resizable(true)
                 .movable(false),
-            Column::new("recv", tr(lang, "↓ 接收", "↓ Recv"))
+            Column::new("recv", t!(lang, "traffic.col.recv"))
                 .width(px(76.))
                 .min_width(px(58.))
                 .max_width(px(160.))
                 .text_right()
                 .resizable(true)
                 .movable(false),
-            Column::new("route", tr(lang, "路由", "Route"))
+            Column::new("route", t!(lang, "traffic.col.route"))
                 .width(px(60.))
                 .min_width(px(48.))
                 .max_width(px(120.))
@@ -763,11 +757,7 @@ impl TableDelegate for TcpTableDelegate {
             .justify_center()
             .text_sm()
             .text_color(cx.theme().muted_foreground)
-            .child(tr(
-                self.lang,
-                "暂无 TCP 流量，发起请求后将实时显示",
-                "No TCP traffic yet — connections will appear live",
-            ))
+            .child(t!(self.lang, "traffic.empty.tcp"))
     }
 
     fn render_tr(
@@ -1043,42 +1033,39 @@ pub struct HttpDomainTableDelegate {
 impl HttpDomainTableDelegate {
     fn build_columns(lang: AppLanguage, time_sort: TimeSort) -> Vec<Column> {
         vec![
-            Column::new(
-                "origin_path",
-                tr(lang, "域名分组 / 请求路径", "Domain / Path"),
-            )
-            .width(px(250.))
-            .min_width(px(140.))
-            .max_width(px(720.))
-            .resizable(true)
-            .movable(false),
-            Column::new("time", tr(lang, "请求时间", "Time"))
+            Column::new("origin_path", t!(lang, "traffic.col.domain_path"))
+                .width(px(250.))
+                .min_width(px(140.))
+                .max_width(px(720.))
+                .resizable(true)
+                .movable(false),
+            Column::new("time", t!(lang, "traffic.col.time"))
                 .width(px(94.))
                 .min_width(px(76.))
                 .max_width(px(160.))
                 .sort(time_sort.to_column_sort())
                 .resizable(true)
                 .movable(false),
-            Column::new("process", tr(lang, "进程", "Process"))
+            Column::new("process", t!(lang, "traffic.col.process"))
                 .width(px(86.))
                 .min_width(px(56.))
                 .max_width(px(240.))
                 .resizable(true)
                 .movable(false),
-            Column::new("status", tr(lang, "状态", "Status"))
+            Column::new("status", t!(lang, "traffic.col.status"))
                 .width(px(84.))
                 .min_width(px(66.))
                 .max_width(px(140.))
                 .resizable(true)
                 .movable(false),
-            Column::new("size", tr(lang, "大小", "Size"))
+            Column::new("size", t!(lang, "traffic.col.size"))
                 .width(px(74.))
                 .min_width(px(56.))
                 .max_width(px(150.))
                 .text_right()
                 .resizable(true)
                 .movable(false),
-            Column::new("duration", tr(lang, "耗时", "Duration"))
+            Column::new("duration", t!(lang, "traffic.col.duration"))
                 .width(px(66.))
                 .min_width(px(52.))
                 .max_width(px(140.))
@@ -1235,11 +1222,7 @@ impl TableDelegate for HttpDomainTableDelegate {
             .justify_center()
             .text_sm()
             .text_color(cx.theme().muted_foreground)
-            .child(tr(
-                self.lang,
-                "暂无匹配的 HTTP / SSE / WebSocket 流量",
-                "No matching HTTP / SSE / WebSocket traffic",
-            ))
+            .child(t!(self.lang, "traffic.empty.http"))
     }
 
     fn render_tr(
@@ -1377,9 +1360,9 @@ impl TableDelegate for HttpDomainTableDelegate {
             HttpDomainRow::Exchange(ex) => match col_ix {
                 0 => {
                     let display_path = if ex.path.is_empty() && ex.method == "TLS" {
-                        tr(self.lang, "(TLS 握手失败)", "(TLS handshake failed)").to_string()
+                        t!(self.lang, "traffic.path.tls_handshake_failed").to_string()
                     } else if ex.path.is_empty() && ex.method == "CONNECT" {
-                        tr(self.lang, "(建连失败)", "(CONNECT failed)").to_string()
+                        t!(self.lang, "traffic.path.connect_failed").to_string()
                     } else {
                         ex.path.clone()
                     };

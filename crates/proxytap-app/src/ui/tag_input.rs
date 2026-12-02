@@ -1,12 +1,12 @@
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::*;
+use proxytap_i18n::t;
 use proxytap_transparent::{
     HostTokenError, HostTokenKind, classify_host_token, split_rule_tokens, validate_app_token,
 };
 use proxytap_tray::config::AppLanguage;
 
-use super::i18n::tr;
 use super::theme::{elevated_card_bg, soft_border, soft_pill_bg};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,24 +103,24 @@ pub fn extract_delimited_tokens(raw: &str) -> Option<(Vec<String>, String)> {
 
 pub fn host_token_label(kind: HostTokenKind, lang: AppLanguage) -> &'static str {
     match kind {
-        HostTokenKind::Any => tr(lang, "任意", "Any"),
+        HostTokenKind::Any => t!(lang, "tag_input.kind.any"),
         HostTokenKind::Ipv4Cidr => "CIDR",
         HostTokenKind::Ipv6Cidr => "IPv6",
-        HostTokenKind::IpRange => tr(lang, "IP段", "Range"),
+        HostTokenKind::IpRange => t!(lang, "tag_input.kind.ip_range"),
         HostTokenKind::ExactIp => "IP",
-        HostTokenKind::WildcardDomain => tr(lang, "通配", "Wildcard"),
-        HostTokenKind::ExactDomain => tr(lang, "域名", "Domain"),
+        HostTokenKind::WildcardDomain => t!(lang, "tag_input.kind.wildcard"),
+        HostTokenKind::ExactDomain => t!(lang, "tag_input.kind.domain"),
         HostTokenKind::Invalid(HostTokenError::InvalidCidr) => {
-            tr(lang, "CIDR 错误", "Invalid CIDR")
+            t!(lang, "tag_input.err.invalid_cidr_short")
         }
         HostTokenKind::Invalid(HostTokenError::InvalidIpRange) => {
-            tr(lang, "起始须≤结束", "Need start ≤ end")
+            t!(lang, "tag_input.err.invalid_ip_range_short")
         }
         HostTokenKind::Invalid(HostTokenError::UnsupportedWildcard) => {
-            tr(lang, "仅支持 *", "Only * allowed")
+            t!(lang, "tag_input.err.unsupported_wildcard_short")
         }
         HostTokenKind::Invalid(HostTokenError::InvalidWhitespace) => {
-            tr(lang, "不能含空格", "No spaces")
+            t!(lang, "tag_input.err.invalid_whitespace_short")
         }
     }
 }
@@ -128,18 +128,16 @@ pub fn host_token_label(kind: HostTokenKind, lang: AppLanguage) -> &'static str 
 pub fn host_token_error_detail(kind: HostTokenKind, lang: AppLanguage) -> &'static str {
     match kind {
         HostTokenKind::Invalid(HostTokenError::InvalidCidr) => {
-            tr(lang, "CIDR 格式错误", "Invalid CIDR")
+            t!(lang, "tag_input.err.invalid_cidr")
         }
-        HostTokenKind::Invalid(HostTokenError::InvalidIpRange) => tr(
-            lang,
-            "IP 段需满足 起始 <= 结束",
-            "IP range needs start <= end",
-        ),
+        HostTokenKind::Invalid(HostTokenError::InvalidIpRange) => {
+            t!(lang, "tag_input.err.invalid_ip_range")
+        }
         HostTokenKind::Invalid(HostTokenError::UnsupportedWildcard) => {
-            tr(lang, "仅支持 * 通配符", "Only * wildcard supported")
+            t!(lang, "tag_input.err.unsupported_wildcard")
         }
         HostTokenKind::Invalid(HostTokenError::InvalidWhitespace) => {
-            tr(lang, "不能包含空格", "Whitespace not allowed")
+            t!(lang, "tag_input.err.invalid_whitespace")
         }
         _ => host_token_label(kind, lang),
     }

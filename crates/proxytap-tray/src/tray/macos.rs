@@ -13,8 +13,9 @@ use objc2_app_kit::{
 use objc2_foundation::{
     NSAttributedString, NSAttributedStringKey, NSDictionary, NSObject, NSObjectProtocol, NSString,
 };
+use proxytap_i18n::t;
 
-use crate::config::{AppLanguage, ProxyMode};
+use crate::config::ProxyMode;
 use crate::tray::icon::{
     mitm_symbol, paper_plane_icon, power_symbol, proxy_mode_symbol, system_proxy_symbol,
     traffic_panel_symbol, transparent_proxy_symbol,
@@ -26,14 +27,6 @@ use crate::tray::model::{
 };
 
 pub type WillOpenSnapshotFn = Box<dyn Fn() -> TraySnapshot>;
-
-#[inline]
-fn tr(lang: AppLanguage, zh: &'static str, en: &'static str) -> &'static str {
-    match lang {
-        AppLanguage::Zh => zh,
-        AppLanguage::En => en,
-    }
-}
 
 struct DelegateIvars {
     mtm: MainThreadMarker,
@@ -142,11 +135,7 @@ impl TrayMenuDelegate {
         self.reset_actions();
 
         if snapshot.helper_needs_approval {
-            let warning_label = tr(
-                lang,
-                "⚠ 系统代理未生效，点此批准",
-                "⚠ System Proxy Inactive — Click to Approve",
-            );
+            let warning_label = t!(lang, "tray.warning.system_proxy_needs_approval");
             let item = self.action_item(warning_label, TrayEvent::OpenApprovalSettings, false);
             let attr = build_warning_title(warning_label);
             item.setAttributedTitle(Some(&attr));
@@ -162,17 +151,9 @@ impl TrayMenuDelegate {
             toggle.setImage(Some(&sym));
         }
         let toggle_tip = if snapshot.enabled {
-            tr(
-                lang,
-                "ProxyTap 正在运行，点击关闭并恢复系统代理",
-                "ProxyTap is running. Click to turn off and restore system proxy.",
-            )
+            t!(lang, "tray.toggle.tooltip_on")
         } else {
-            tr(
-                lang,
-                "当前已关闭，点击开启 ProxyTap 本地代理服务",
-                "ProxyTap is off. Click to start the local proxy service.",
-            )
+            t!(lang, "tray.toggle.tooltip_off")
         };
         toggle.setToolTip(Some(&NSString::from_str(toggle_tip)));
         menu.addItem(&toggle);
@@ -180,8 +161,8 @@ impl TrayMenuDelegate {
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 
         for (mode, label) in [
-            (ProxyMode::Pac, tr(lang, "PAC 自动模式", "PAC Auto Mode")),
-            (ProxyMode::Global, tr(lang, "全局模式", "Global Mode")),
+            (ProxyMode::Pac, t!(lang, "tray.mode.pac")),
+            (ProxyMode::Global, t!(lang, "tray.mode.global")),
         ] {
             let item = self.action_item(label, TrayEvent::SetMode(mode), snapshot.mode == mode);
             let tip = format_mode_tooltip(mode, snapshot);
@@ -194,7 +175,7 @@ impl TrayMenuDelegate {
         let servers_menu = NSMenu::new(mtm);
         servers_menu.setAutoenablesItems(false);
         if snapshot.servers.is_empty() {
-            servers_menu.addItem(&self.disabled_item(tr(lang, "暂无服务器", "No Servers")));
+            servers_menu.addItem(&self.disabled_item(t!(lang, "tray.servers.empty")));
         } else {
             for srv in &snapshot.servers {
                 servers_menu.addItem(&self.action_item(
@@ -206,16 +187,12 @@ impl TrayMenuDelegate {
         }
         servers_menu.addItem(&NSMenuItem::separatorItem(mtm));
         servers_menu.addItem(&self.action_item(
-            tr(lang, "服务器设置…", "Server Settings…"),
+            t!(lang, "tray.servers.settings"),
             TrayEvent::OpenServers,
             false,
         ));
         servers_menu.addItem(&self.action_item(
-            tr(
-                lang,
-                "从剪贴板导入 ss:// 链接",
-                "Import ss:// URL from Clipboard",
-            ),
+            t!(lang, "tray.servers.import_clipboard"),
             TrayEvent::ImportFromClipboard,
             false,
         ));
@@ -224,24 +201,23 @@ impl TrayMenuDelegate {
         let pac_menu = NSMenu::new(mtm);
         pac_menu.setAutoenablesItems(false);
         let pac_overview = self.action_item(
-            tr(lang, "查看完整 PAC 规则…", "View Effective PAC Rules…"),
+            t!(lang, "tray.pac.view_effective"),
             TrayEvent::OpenPacOverview,
             false,
         );
-        pac_overview.setToolTip(Some(&NSString::from_str(tr(
+        pac_overview.setToolTip(Some(&NSString::from_str(t!(
             lang,
-            "查看 GFWList 与用户规则合并后的整体生效规则及生成的 proxy.pac",
-            "Inspect merged GFWList + user rules and the generated proxy.pac script",
+            "tray.pac.view_effective_tooltip"
         ))));
         pac_menu.addItem(&pac_overview);
         pac_menu.addItem(&self.action_item(
-            tr(lang, "编辑 PAC 用户规则…", "Edit PAC User Rules…"),
+            t!(lang, "tray.pac.edit_user_rules"),
             TrayEvent::OpenPacRules,
             false,
         ));
         pac_menu.addItem(&NSMenuItem::separatorItem(mtm));
         pac_menu.addItem(&self.action_item(
-            tr(lang, "从 GFWList 更新 PAC", "Update PAC from GFWList"),
+            t!(lang, "tray.pac.update_gfwlist"),
             TrayEvent::UpdateGfwlist,
             false,
         ));
@@ -253,7 +229,7 @@ impl TrayMenuDelegate {
         let proxy_mode_menu = NSMenu::new(mtm);
         proxy_mode_menu.setAutoenablesItems(false);
 
-        let sys_title = tr(lang, "系统代理", "System Proxy");
+        let sys_title = t!(lang, "tray.system_proxy.title");
         let sys_checked = snapshot.system_proxy_enabled && snapshot.mode != ProxyMode::Manual;
         let sys_item = self.action_item(sys_title, TrayEvent::ToggleSystemProxy, sys_checked);
         apply_badge_or_suffix(
@@ -262,17 +238,16 @@ impl TrayMenuDelegate {
             format_system_proxy_badge(snapshot),
             false,
         );
-        sys_item.setToolTip(Some(&NSString::from_str(tr(
+        sys_item.setToolTip(Some(&NSString::from_str(t!(
             lang,
-            "将当前分流模式（PAC / 全局）写入 macOS 系统代理；关闭后不修改系统代理，仅运行本地端口",
-            "Apply current routing mode (PAC / Global) to macOS System Proxy; turn off to keep only the local port",
+            "tray.system_proxy.tooltip"
         ))));
         if let Some(symbol) = system_proxy_symbol() {
             sys_item.setImage(Some(&symbol));
         }
         proxy_mode_menu.addItem(&sys_item);
 
-        let tp_title = tr(lang, "透明代理", "Transparent Proxy");
+        let tp_title = t!(lang, "tray.transparent.title");
         let tp_checked = snapshot.transparent_enabled
             && !matches!(
                 snapshot.transparent_status,
@@ -288,17 +263,16 @@ impl TrayMenuDelegate {
             format_transparent_badge(snapshot),
             false,
         );
-        transparent.setToolTip(Some(&NSString::from_str(tr(
+        transparent.setToolTip(Some(&NSString::from_str(t!(
             lang,
-            "基于 macOS NETransparentProxyProvider 拦截出站 TCP 并按规则转发；可与系统代理同时开启",
-            "Intercept outbound TCP via macOS NETransparentProxyProvider; can coexist with System Proxy",
+            "tray.transparent.tooltip"
         ))));
         if let Some(symbol) = transparent_proxy_symbol() {
             transparent.setImage(Some(&symbol));
         }
         proxy_mode_menu.addItem(&transparent);
 
-        let proxy_mode_title = tr(lang, "代理模式", "Proxy Mode");
+        let proxy_mode_title = t!(lang, "tray.proxy_mode.title");
         let proxy_mode_item = self.submenu_item(proxy_mode_title, &proxy_mode_menu);
         apply_badge_or_suffix(
             &proxy_mode_item,
@@ -306,41 +280,32 @@ impl TrayMenuDelegate {
             format_proxy_mode_badge(snapshot),
             false,
         );
-        proxy_mode_item.setToolTip(Some(&NSString::from_str(tr(
+        proxy_mode_item.setToolTip(Some(&NSString::from_str(t!(
             lang,
-            "独立控制系统代理与透明代理（可双开、单开，或全关仅运行本地代理端口）",
-            "Independently toggle System Proxy and Transparent Proxy (both, either, or local-only)",
+            "tray.proxy_mode.tooltip"
         ))));
         if let Some(symbol) = proxy_mode_symbol() {
             proxy_mode_item.setImage(Some(&symbol));
         }
         menu.addItem(&proxy_mode_item);
 
-        let mitm_title = tr(lang, "中间人解密", "MITM Decryption");
+        let mitm_title = t!(lang, "tray.mitm.title");
         let mitm_item = self.action_item(mitm_title, TrayEvent::ToggleMitm, snapshot.mitm_enabled);
         let mitm_badge = if snapshot.mitm_enabled {
-            tr(lang, "已开启", "On")
+            t!(lang, "common.on")
         } else {
-            tr(lang, "已关闭", "Off")
+            t!(lang, "common.off")
         };
         apply_badge_or_suffix(&mitm_item, mitm_title, mitm_badge, false);
-        mitm_item.setToolTip(Some(&NSString::from_str(tr(
-            lang,
-            "开启或关闭 HTTPS 中间人解密（需先在偏好设置中安装并信任根证书）",
-            "Toggle HTTPS MITM decryption (requires installing & trusting the Root CA in Preferences)",
-        ))));
+        mitm_item.setToolTip(Some(&NSString::from_str(t!(lang, "tray.mitm.tooltip"))));
         if let Some(symbol) = mitm_symbol() {
             mitm_item.setImage(Some(&symbol));
         }
         menu.addItem(&mitm_item);
 
-        let traffic_title = tr(lang, "流量看板…", "Traffic Dashboard…");
+        let traffic_title = t!(lang, "tray.traffic.title");
         let traffic = self.action_item(traffic_title, TrayEvent::OpenTrafficPanel, false);
-        traffic.setToolTip(Some(&NSString::from_str(tr(
-            lang,
-            "实时 TCP 连接分组与 HTTP / SSE / WebSocket 流量看板",
-            "Live TCP connection groups and HTTP / SSE / WebSocket traffic inspector",
-        ))));
+        traffic.setToolTip(Some(&NSString::from_str(t!(lang, "tray.traffic.tooltip"))));
         if let Some(symbol) = traffic_panel_symbol() {
             traffic.setImage(Some(&symbol));
         }
@@ -349,7 +314,7 @@ impl TrayMenuDelegate {
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 
         menu.addItem(&self.action_item(
-            tr(lang, "复制终端代理命令", "Copy Terminal Proxy Command"),
+            t!(lang, "tray.action.copy_shell_cmd"),
             TrayEvent::CopyShellCommand,
             false,
         ));
@@ -357,24 +322,16 @@ impl TrayMenuDelegate {
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 
         menu.addItem(&self.action_item(
-            tr(lang, "偏好设置…", "Preferences…"),
+            t!(lang, "tray.action.preferences"),
             TrayEvent::OpenPreferences,
             false,
         ));
-        menu.addItem(&self.action_item(
-            tr(lang, "显示日志…", "Show Logs…"),
-            TrayEvent::OpenLogs,
-            false,
-        ));
+        menu.addItem(&self.action_item(t!(lang, "common.show_logs"), TrayEvent::OpenLogs, false));
 
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 
-        menu.addItem(&self.action_item(
-            tr(lang, "关于 ProxyTap", "About ProxyTap"),
-            TrayEvent::OpenAbout,
-            false,
-        ));
-        menu.addItem(&self.action_item(tr(lang, "退出", "Quit"), TrayEvent::Quit, false));
+        menu.addItem(&self.action_item(t!(lang, "tray.action.about"), TrayEvent::OpenAbout, false));
+        menu.addItem(&self.action_item(t!(lang, "tray.action.quit"), TrayEvent::Quit, false));
     }
 
     fn action_item(&self, title: &str, event: TrayEvent, checked: bool) -> Retained<NSMenuItem> {

@@ -15,12 +15,13 @@ use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, TableState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use proxytap_i18n::{t, tf};
 use proxytap_logger::normalize_log_file;
 use proxytap_tray::AppLanguage;
 
 use crate::platform::{LogPollOutcome, LogTailer, show_hud_toast, write_clipboard};
 
-use super::i18n::{format_controller_error, tr};
+use super::i18n::format_controller_error;
 use super::theme::{active_tab_bg, json_syntax_colors};
 use super::{NoticeCallback, SharedController};
 
@@ -45,7 +46,7 @@ impl LogLevelFilter {
 
     fn label(self, lang: AppLanguage) -> &'static str {
         match self {
-            LogLevelFilter::All => tr(lang, "全部", "All"),
+            LogLevelFilter::All => t!(lang, "common.all"),
             LogLevelFilter::Info => "INFO",
             LogLevelFilter::Warn => "WARN",
             LogLevelFilter::Error => "ERROR",
@@ -471,26 +472,26 @@ struct LogsTableDelegate {
 impl LogsTableDelegate {
     fn build_columns(lang: AppLanguage) -> Vec<Column> {
         vec![
-            Column::new("time", tr(lang, "时间", "Time"))
+            Column::new("time", t!(lang, "logs.col.time"))
                 .width(px(158.))
                 .min_width(px(110.))
                 .max_width(px(280.))
                 .resizable(true)
                 .movable(false),
-            Column::new("level", tr(lang, "级别", "Level"))
+            Column::new("level", t!(lang, "logs.col.level"))
                 .width(px(74.))
                 .min_width(px(58.))
                 .max_width(px(120.))
                 .text_center()
                 .resizable(true)
                 .movable(false),
-            Column::new("source", tr(lang, "来源文件", "Source"))
+            Column::new("source", t!(lang, "logs.col.source"))
                 .width(px(152.))
                 .min_width(px(85.))
                 .max_width(px(420.))
                 .resizable(true)
                 .movable(false),
-            Column::new("content", tr(lang, "日志内容", "Message"))
+            Column::new("content", t!(lang, "logs.col.content"))
                 .width(px(760.))
                 .min_width(px(220.))
                 .max_width(px(3200.))
@@ -582,7 +583,7 @@ impl TableDelegate for LogsTableDelegate {
             .justify_center()
             .text_sm()
             .text_color(cx.theme().muted_foreground)
-            .child(tr(self.lang, "暂无匹配的日志", "No matching logs"))
+            .child(t!(self.lang, "logs.empty"))
     }
 
     fn render_td(
@@ -685,9 +686,8 @@ impl LogsView {
     ) -> Self {
         let lang = controller.config().language;
         let is_dark_flag = Arc::new(AtomicBool::new(cx.theme().is_dark()));
-        let filter_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(tr(lang, "过滤关键字…", "Filter keyword…"))
-        });
+        let filter_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder(t!(lang, "logs.placeholder.filter")));
         let split_state = cx.new(|_| ResizableState::default());
         let table_state = cx.new(|cx| {
             TableState::new(LogsTableDelegate::new(lang), window, cx)
@@ -1074,8 +1074,8 @@ impl Render for LogsView {
         let selected_row = self.selected_log_row(cx);
         let show_inspector = self.inspector_visible && selected_row.is_some();
 
-        let copy_menu_label = tr(lang, "复制", "Copy");
-        let select_all_menu_label = tr(lang, "全选", "Select All");
+        let copy_menu_label = t!(lang, "common.copy");
+        let select_all_menu_label = t!(lang, "common.select_all");
 
         let inspector_pane = if let Some(row) = selected_row {
             let (lvl_bg, lvl_fg) = level_colors(&row.level, is_dark);
@@ -1137,7 +1137,7 @@ impl Render for LogsView {
                                 .when(row.is_json && self.inspector_pretty, |el| {
                                     el.child(
                                         Button::new("log-insp-fold")
-                                            .label(tr(lang, "折叠", "Fold"))
+                                            .label(t!(lang, "common.fold"))
                                             .on_click(cx.listener(|this, _, _window, cx| {
                                                 this.json_editor.update(cx, |ed, cx| {
                                                     if has_nested_fold_candidate(
@@ -1152,7 +1152,7 @@ impl Render for LogsView {
                                     )
                                     .child(
                                         Button::new("log-insp-unfold")
-                                            .label(tr(lang, "展开", "Unfold"))
+                                            .label(t!(lang, "common.unfold"))
                                             .on_click(cx.listener(|this, _, _window, cx| {
                                                 this.json_editor.update(cx, |ed, cx| {
                                                     ed.unfold_all(cx);
@@ -1164,9 +1164,9 @@ impl Render for LogsView {
                                     el.child(
                                         Button::new("log-insp-fmt")
                                             .label(if self.inspector_pretty {
-                                                tr(lang, "原始", "Raw")
+                                                t!(lang, "common.raw")
                                             } else {
-                                                tr(lang, "美化", "Pretty")
+                                                t!(lang, "common.pretty")
                                             })
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.inspector_pretty = !this.inspector_pretty;
@@ -1177,13 +1177,10 @@ impl Render for LogsView {
                                 })
                                 .child(
                                     Button::new("log-insp-copy")
-                                        .label(tr(lang, "复制", "Copy"))
+                                        .label(t!(lang, "common.copy"))
                                         .on_click(cx.listener(move |_this, _, _window, cx| {
                                             write_clipboard(&copy_text);
-                                            show_hud_toast(
-                                                tr(lang, "已复制日志 JSON", "Copied log JSON"),
-                                                cx,
-                                            );
+                                            show_hud_toast(t!(lang, "logs.toast.json_copied"), cx);
                                         })),
                                 )
                                 .child(
@@ -1227,17 +1224,8 @@ impl Render for LogsView {
             div().into_any_element()
         };
 
-        let log_file_label = match lang {
-            AppLanguage::Zh => format!("日志文件：{path_text}"),
-            AppLanguage::En => format!("Log file: {path_text}"),
-        };
-        let row_summary = match lang {
-            AppLanguage::Zh => format!("共 {} 条 · 右侧支持划词/双击复制", self.row_count),
-            AppLanguage::En => format!(
-                "{} entries · Drag or double-click right pane to copy",
-                self.row_count
-            ),
-        };
+        let log_file_label = tf!(lang, "logs.footer.file", path = path_text);
+        let row_summary = tf!(lang, "logs.footer.summary", count = self.row_count);
 
         div()
             .flex()
@@ -1302,9 +1290,9 @@ impl Render for LogsView {
                     .child(
                         Button::new("logs-sort-order")
                             .label(if self.newest_first {
-                                tr(lang, "最新在前 ↓", "Newest ↓")
+                                t!(lang, "logs.sort.newest")
                             } else {
-                                tr(lang, "时间正序 ↑", "Oldest ↑")
+                                t!(lang, "logs.sort.oldest")
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.newest_first = !this.newest_first;
@@ -1314,7 +1302,7 @@ impl Render for LogsView {
                     .child(
                         Button::new("logs-refresh")
                             .min_w(px(64.))
-                            .label(tr(lang, "刷新", "Refresh"))
+                            .label(t!(lang, "common.refresh"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.tailer.reset();
                                 this.refresh_if_changed_with_scroll(true, window, cx);
@@ -1322,9 +1310,9 @@ impl Render for LogsView {
                     )
                     .when(self.has_pending_logs, |el| {
                         let lbl = if self.newest_first {
-                            tr(lang, "↑ 有新日志 · 回顶部", "↑ New Logs · Top")
+                            t!(lang, "logs.pending.top")
                         } else {
-                            tr(lang, "↓ 有新日志 · 到底部", "↓ New Logs · Bottom")
+                            t!(lang, "logs.pending.bottom")
                         };
                         el.child(
                             Button::new("logs-resume-live")
@@ -1339,9 +1327,9 @@ impl Render for LogsView {
                     .child(
                         Button::new("logs-toggle-inspector")
                             .label(if show_inspector {
-                                tr(lang, "隐藏详情", "Hide JSON")
+                                t!(lang, "logs.inspector.hide")
                             } else {
-                                tr(lang, "JSON 详情", "JSON Detail")
+                                t!(lang, "logs.inspector.show")
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.inspector_visible = !this.inspector_visible;
@@ -1358,7 +1346,7 @@ impl Render for LogsView {
                     .child(
                         Button::new("logs-clear")
                             .min_w(px(64.))
-                            .label(tr(lang, "清空", "Clear"))
+                            .label(t!(lang, "common.clear"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.clear_logs(window, cx);
                             })),
