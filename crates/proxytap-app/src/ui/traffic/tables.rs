@@ -15,7 +15,7 @@ use proxytap_tray::AppLanguage;
 
 use crate::platform::format_byte_size;
 
-use super::theme::{danger_color, soft_pill_bg, success_color, warning_color};
+use super::super::theme::{danger_color, soft_pill_bg, success_color, warning_color};
 
 pub type ToggleGroupCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
 

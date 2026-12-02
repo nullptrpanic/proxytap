@@ -117,7 +117,7 @@ fn parse_ss_url_rejects_plugins_unsupported_ciphers_and_malformed_inputs() {
     ))
     .unwrap_err();
     assert!(
-        plugin_err.to_string().contains("不支持插件"),
+        matches!(plugin_err, proxytap_tray::SsUrlError::PluginUnsupported),
         "unexpected error: {plugin_err}"
     );
 

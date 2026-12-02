@@ -5,8 +5,8 @@ use thiserror::Error;
 use tokio::runtime::{Builder, Runtime};
 use tokio_util::sync::CancellationToken;
 
-use crate::mitm_proxy::{MitmPacRoutePolicy, MitmRuntime};
 use crate::pac::{PacError, PacServer, fetch_gfwlist as fetch_gfwlist_async};
+use crate::proxy::{MitmPacRoutePolicy, MitmRuntime};
 use crate::shadowsocks::{EndpointConfig, ShadowsocksError, ShadowsocksHttpServer};
 use proxytap_mitm::MitmConfig;
 use proxytap_traffic::TrafficReporter;
@@ -29,15 +29,15 @@ pub struct EngineStatus {
 
 #[derive(Debug, Error)]
 pub enum CoreError {
-    #[error("创建异步运行时失败：{0}")]
+    #[error("failed to create async runtime: {0}")]
     Runtime(#[from] std::io::Error),
     #[error("{0}")]
     Shadowsocks(#[from] ShadowsocksError),
     #[error("{0}")]
     Pac(#[from] PacError),
-    #[error("代理引擎未运行")]
+    #[error("proxy engine is not running")]
     NotRunning,
-    #[error("引擎内部状态锁异常")]
+    #[error("proxy engine internal lock poisoned")]
     LockPoisoned,
 }
 

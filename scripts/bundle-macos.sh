@@ -138,8 +138,12 @@ build_target() {
 
 EXT_SOURCES=(
   "$EXT_SRC_DIR/main.swift"
+  "$EXT_SRC_DIR/Models.swift"
+  "$EXT_SRC_DIR/IPAddressUtil.swift"
   "$EXT_SRC_DIR/ProtocolSniffer.swift"
   "$EXT_SRC_DIR/RuleEngine.swift"
+  "$EXT_SRC_DIR/ProcessIdentityResolver.swift"
+  "$EXT_SRC_DIR/TunnelSettingsCoordinator.swift"
   "$EXT_SRC_DIR/TcpRelay.swift"
   "$EXT_SRC_DIR/TransparentProxyProvider.swift"
 )

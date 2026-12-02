@@ -3,15 +3,13 @@ pub mod alert_view;
 pub mod i18n;
 pub mod logs_view;
 pub mod pac_rules_view;
-pub mod prefs_mitm;
-pub mod prefs_transparent;
-pub mod prefs_view;
+pub mod prefs;
 mod selectable_text;
 pub mod servers_view;
+pub mod syntax;
 pub mod tag_input;
 pub mod theme;
-mod traffic_tables;
-pub mod traffic_view;
+pub mod traffic;
 pub mod window_shell;
 
 use std::rc::Rc;

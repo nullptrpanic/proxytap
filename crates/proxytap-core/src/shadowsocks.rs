@@ -27,7 +27,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::dns_resolve::RemoteDnsCache;
-use crate::mitm_proxy::{MitmRuntime, serve_http_or_mitm_connection};
+use crate::proxy::{MitmRuntime, serve_http_or_mitm_connection};
 use proxytap_traffic::TrafficReporter;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -111,13 +111,13 @@ pub struct EndpointConfig {
 
 #[derive(Debug, Error)]
 pub enum ShadowsocksError {
-    #[error("不支持的加密方法：{0}")]
+    #[error("unsupported cipher method: {0}")]
     UnsupportedCipher(String),
-    #[error("无效的监听地址：{0}")]
+    #[error("invalid listen address: {0}")]
     InvalidListenAddr(String),
-    #[error("无效的服务器配置：{0}")]
+    #[error("invalid server config: {0}")]
     InvalidServerConfig(String),
-    #[error("启动本地 HTTP 代理失败：{0}")]
+    #[error("failed to start local HTTP proxy: {0}")]
     Io(#[from] std::io::Error),
 }
 

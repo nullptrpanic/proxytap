@@ -58,7 +58,7 @@ pub struct CompiledRulesDetailed {
 pub fn decode_gfwlist(raw: &str) -> Result<String, PacError> {
     let cleaned: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
     if cleaned.is_empty() {
-        return Err(PacError::InvalidBase64("内容为空".to_string()));
+        return Err(PacError::EmptyContent);
     }
     let decoded = STANDARD
         .decode(&cleaned)

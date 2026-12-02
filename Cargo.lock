@@ -5215,6 +5215,7 @@ dependencies = [
  "async-channel",
  "chrono",
  "gpui-kit",
+ "libc",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
@@ -5318,6 +5319,7 @@ dependencies = [
  "flate2",
  "httparse",
  "serde",
+ "serde_json",
  "sha2 0.11.3",
  "x509-parser",
 ]

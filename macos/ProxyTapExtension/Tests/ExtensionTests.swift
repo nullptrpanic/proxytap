@@ -208,9 +208,7 @@ func runRuleEngineTests() {
                 action: .proxy,
                 proxyId: "does-not-exist"
             )
-        ],
-        pacProxyDomains: ["google.com"],
-        pacDirectDomains: ["cn.google.com"]
+        ]
     )
     engine.update(snapshot: snap)
 
@@ -303,9 +301,7 @@ func runRuleEngineTests() {
                 action: .direct,
                 proxyId: nil
             )
-        ],
-        pacProxyDomains: nil,
-        pacDirectDomains: nil
+        ]
     )
     engine.update(snapshot: rangeSnap)
     assertEqual(
@@ -336,9 +332,7 @@ func runRuleEngineTests() {
         hostPid: 9999,
         ssServerHost: "1.2.3.4",
         ssServerPort: 8388,
-        rules: [],
-        pacProxyDomains: nil,
-        pacDirectDomains: nil
+        rules: []
     )
     engine.update(snapshot: manualSnap)
     assertEqual(
@@ -402,9 +396,7 @@ func runRuleEngineTests() {
                 ),
             ]
         ),
-        mitmInternalToken: "tok123",
-        pacProxyDomains: nil,
-        pacDirectDomains: nil
+        mitmInternalToken: "tok123"
     )
     engine.update(snapshot: mitmSnap)
     assertEqual(engine.mitmInternalToken(), "tok123", "MITM internal token exposed")
@@ -421,43 +413,6 @@ func runRuleEngineTests() {
         .direct,
         "Direct flow bypassed by MITM settles immediately without peeking"
     )
-}
-
-struct SharedPacFixture: Decodable {
-    struct Case: Decodable {
-        let host: String
-        let expectProxy: Bool
-        enum CodingKeys: String, CodingKey {
-            case host
-            case expectProxy = "expect_proxy"
-        }
-    }
-    let proxyDomains: [String]
-    let directDomains: [String]
-    let cases: [Case]
-    enum CodingKeys: String, CodingKey {
-        case proxyDomains = "proxy_domains"
-        case directDomains = "direct_domains"
-        case cases
-    }
-}
-
-func runSharedPacParityTests() {
-    let fixturePath = "tests/fixtures/pac_routing_cases.json"
-    guard let data = FileManager.default.contents(atPath: fixturePath),
-          let fixture = try? JSONDecoder().decode(SharedPacFixture.self, from: data) else {
-        fputs("FAIL: unable to load \(fixturePath)\n", stderr)
-        exit(1)
-    }
-
-    let engine = RuleEngine()
-    let proxySet = Set(fixture.proxyDomains.map { IPAddressUtil.normalize($0) })
-    let directSet = Set(fixture.directDomains.map { IPAddressUtil.normalize($0) })
-
-    for c in fixture.cases {
-        let isProxy = engine.pacShouldProxy(host: c.host, proxySet: proxySet, directSet: directSet)
-        assertEqual(isProxy, c.expectProxy, "Shared PAC parity mismatch for host \(c.host)")
-    }
 }
 
 struct SharedTransparentFixture: Decodable {
@@ -501,9 +456,7 @@ func runSharedTransparentRuleParityTests() {
             hostPid: 4242,
             ssServerHost: "9.9.9.9",
             ssServerPort: 8388,
-            rules: fixture.rules,
-            pacProxyDomains: ["google.com"],
-            pacDirectDomains: ["cn.google.com"]
+            rules: fixture.rules
         ))
         let decision = engine.evaluateFull(FlowInput(
             pid: 123,
@@ -627,6 +580,62 @@ func runHttpRewriteExtensionTests() {
     assertTrue(!engine.shouldHttpRewrite(otherFlow), "Other domain does not rewrite")
     assertEqual(engine.evaluatePrePeek(otherFlow), .direct, "Other domain stays fast-path direct")
 
+    // Invalid / forbidden header rewrites MUST NOT trigger interception (parity with proxytap-mitm::rewrite).
+    let invalidRewriteCases: [HeaderRewriteActionConfig] = [
+        HeaderRewriteActionConfig(enabled: true, op: .set, name: "Content-Length", value: "999"),
+        HeaderRewriteActionConfig(enabled: true, op: .set, name: "Transfer-Encoding", value: "chunked"),
+        HeaderRewriteActionConfig(enabled: true, op: .set, name: ":authority", value: "evil.com"),
+        HeaderRewriteActionConfig(enabled: true, op: .set, name: "Bad Header", value: "1"),
+        HeaderRewriteActionConfig(enabled: true, op: .set, name: "X-Inject", value: "foo\r\nBar: baz"),
+        HeaderRewriteActionConfig(enabled: true, op: .remove, name: "Host", value: ""),
+        HeaderRewriteActionConfig(enabled: true, op: .append, name: "Host", value: "a.example.com"),
+        HeaderRewriteActionConfig(enabled: true, op: .set, name: "Host", value: "bad/host"),
+    ]
+    for badAction in invalidRewriteCases {
+        assertTrue(!badAction.isActiveCandidate, "Invalid/forbidden header rewrite '\(badAction.name)' must not be active")
+    }
+    assertTrue(
+        HeaderRewriteActionConfig(enabled: true, op: .set, name: "Host", value: "api.example.com:8443").isActiveCandidate,
+        "Valid Host authority rewrite is active"
+    )
+    assertTrue(
+        HeaderRewriteActionConfig(enabled: true, op: .remove, name: "X-Track", value: "\r\n").isActiveCandidate,
+        "Remove action ignores value validation just like Rust"
+    )
+    let forbiddenOnlySnap = RuntimeSnapshot(
+        cmd: "update_config",
+        proxyActive: true,
+        mode: .pac,
+        localHttpHost: "127.0.0.1",
+        localHttpPort: 1087,
+        defaultAction: .direct,
+        defaultProxyId: nil,
+        proxies: [],
+        hostPid: 9999,
+        ssServerHost: nil,
+        ssServerPort: 0,
+        rules: [],
+        mitm: MitmSnapshotConfig(
+            enabled: false,
+            rules: [
+                MitmRuleConfig(
+                    id: "bad-rw",
+                    name: "Bad Rewrite Only",
+                    enabled: true,
+                    apps: [],
+                    hosts: ["*.forbidden.test"],
+                    action: .decrypt,
+                    headerRewrites: invalidRewriteCases
+                )
+            ]
+        )
+    )
+    let badEngine = RuleEngine()
+    badEngine.update(snapshot: forbiddenOnlySnap)
+    let forbiddenFlow = FlowInput(pid: 1234, appIdentities: ["curl"], hostname: "a.forbidden.test", remoteIP: "1.2.3.4", remotePort: 80)
+    assertTrue(!badEngine.shouldHttpRewrite(forbiddenFlow), "Forbidden-only rewrites must not trigger HTTP rewrite")
+    assertEqual(badEngine.evaluatePrePeek(forbiddenFlow), .direct, "Forbidden-only rewrites stay fast-path direct")
+
     // Third-party custom HTTP proxy chaining: must hairpin through localProxy FIRST with
     // X-ProxyTap-Route: upstream, X-ProxyTap-Upstream, X-ProxyTap-Upstream-Auth, and X-ProxyTap-Remote-IP.
     let localProxy = ResolvedProxy(host: "127.0.0.1", port: 1087, username: nil, password: nil, isLocalBuiltin: true)
@@ -715,9 +724,7 @@ func runSettingsCoordinatorAndAuditTokenTests() {
             ssServerPort: 8388,
             rules: [],
             mitm: MitmSnapshotConfig(enabled: false, rules: []),
-            mitmInternalToken: nil,
-            pacProxyDomains: nil,
-            pacDirectDomains: nil
+            mitmInternalToken: nil
         )
     }
 
@@ -856,7 +863,6 @@ struct ExtensionTestRunner {
     static func main() {
         runSnifferTests()
         runRuleEngineTests()
-        runSharedPacParityTests()
         runSharedTransparentRuleParityTests()
         runRelayPolicyTests()
         runHttpRewriteExtensionTests()

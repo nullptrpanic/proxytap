@@ -8,17 +8,39 @@ use uuid::Uuid;
 
 use super::model::{CipherMethod, ServerConfig, format_host_port};
 
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum SsUrlFormatReason {
+    #[error("empty content")]
+    Empty,
+    #[error("missing '@' separator")]
+    MissingAtSeparator,
+    #[error("missing method:password separator")]
+    MissingMethodPasswordSeparator,
+    #[error("empty password")]
+    EmptyPassword,
+    #[error("IPv6 address missing closing ']'")]
+    Ipv6MissingClosingBracket,
+    #[error("missing port")]
+    MissingPort,
+    #[error("empty server host")]
+    EmptyHost,
+    #[error("base64 decode failed: {0}")]
+    Base64Decode(String),
+    #[error("UTF-8 decode failed: {0}")]
+    Utf8Decode(String),
+}
+
 #[derive(Debug, Error)]
 pub enum SsUrlError {
-    #[error("链接必须以 ss:// 开头")]
+    #[error("URL must start with ss://")]
     InvalidScheme,
-    #[error("暂不支持带插件的 Shadowsocks 链接（不支持插件）")]
+    #[error("Shadowsocks URLs with plugins are not supported")]
     PluginUnsupported,
-    #[error("无效的 Shadowsocks 链接格式：{0}")]
-    InvalidFormat(String),
-    #[error("不支持的加密方法：{0}")]
+    #[error("invalid Shadowsocks URL format: {0}")]
+    InvalidFormat(SsUrlFormatReason),
+    #[error("unsupported cipher method: {0}")]
     UnsupportedCipher(String),
-    #[error("无效的端口：{0}")]
+    #[error("invalid port: {0}")]
     InvalidPort(String),
 }
 
@@ -28,7 +50,7 @@ pub fn parse_ss_url(input: &str) -> Result<ServerConfig, SsUrlError> {
         .strip_prefix("ss://")
         .ok_or(SsUrlError::InvalidScheme)?;
     if rest.is_empty() {
-        return Err(SsUrlError::InvalidFormat("内容为空".to_string()));
+        return Err(SsUrlError::InvalidFormat(SsUrlFormatReason::Empty));
     }
 
     let (without_fragment, raw_remark) = match rest.split_once('#') {
@@ -60,9 +82,9 @@ pub fn parse_ss_url(input: &str) -> Result<ServerConfig, SsUrlError> {
         } else {
             // Legacy format: ss://base64(method:password@host:port)
             let decoded = decode_base64_utf8(authority)?;
-            let (userinfo_part, host_port_part) = decoded
-                .rsplit_once('@')
-                .ok_or_else(|| SsUrlError::InvalidFormat("缺少 @ 分隔符".to_string()))?;
+            let (userinfo_part, host_port_part) = decoded.rsplit_once('@').ok_or(
+                SsUrlError::InvalidFormat(SsUrlFormatReason::MissingAtSeparator),
+            )?;
             let (method, password) = parse_method_password(userinfo_part)?;
             let (host, port) = parse_host_port(host_port_part)?;
             (method, password, host, port)
@@ -90,7 +112,7 @@ fn parse_userinfo(raw: &str) -> Result<(CipherMethod, String), SsUrlError> {
         && let Ok(method) = CipherMethod::from_str(method_str)
     {
         if password.is_empty() {
-            return Err(SsUrlError::InvalidFormat("密码为空".to_string()));
+            return Err(SsUrlError::InvalidFormat(SsUrlFormatReason::EmptyPassword));
         }
         return Ok((method, password.to_string()));
     }
@@ -100,13 +122,13 @@ fn parse_userinfo(raw: &str) -> Result<(CipherMethod, String), SsUrlError> {
 }
 
 fn parse_method_password(raw: &str) -> Result<(CipherMethod, String), SsUrlError> {
-    let (method_str, password) = raw
-        .split_once(':')
-        .ok_or_else(|| SsUrlError::InvalidFormat("缺少加密方法与密码分隔符".to_string()))?;
+    let (method_str, password) = raw.split_once(':').ok_or(SsUrlError::InvalidFormat(
+        SsUrlFormatReason::MissingMethodPasswordSeparator,
+    ))?;
     let method = CipherMethod::from_str(method_str)
         .map_err(|_| SsUrlError::UnsupportedCipher(method_str.to_string()))?;
     if password.is_empty() {
-        return Err(SsUrlError::InvalidFormat("密码为空".to_string()));
+        return Err(SsUrlError::InvalidFormat(SsUrlFormatReason::EmptyPassword));
     }
     Ok((method, password.to_string()))
 }
@@ -114,22 +136,22 @@ fn parse_method_password(raw: &str) -> Result<(CipherMethod, String), SsUrlError
 fn parse_host_port(raw: &str) -> Result<(String, u16), SsUrlError> {
     let trimmed = raw.trim();
     let (host, port_str) = if let Some(after_open) = trimmed.strip_prefix('[') {
-        let (ipv6, rest) = after_open
-            .split_once(']')
-            .ok_or_else(|| SsUrlError::InvalidFormat("IPv6 地址缺少 ]".to_string()))?;
+        let (ipv6, rest) = after_open.split_once(']').ok_or(SsUrlError::InvalidFormat(
+            SsUrlFormatReason::Ipv6MissingClosingBracket,
+        ))?;
         let port_str = rest
             .strip_prefix(':')
-            .ok_or_else(|| SsUrlError::InvalidFormat("缺少端口".to_string()))?;
+            .ok_or(SsUrlError::InvalidFormat(SsUrlFormatReason::MissingPort))?;
         (ipv6.trim(), port_str.trim())
     } else {
         let (h, p) = trimmed
             .rsplit_once(':')
-            .ok_or_else(|| SsUrlError::InvalidFormat("缺少端口".to_string()))?;
+            .ok_or(SsUrlError::InvalidFormat(SsUrlFormatReason::MissingPort))?;
         (h.trim(), p.trim())
     };
 
     if host.is_empty() {
-        return Err(SsUrlError::InvalidFormat("服务器地址为空".to_string()));
+        return Err(SsUrlError::InvalidFormat(SsUrlFormatReason::EmptyHost));
     }
     let port: u16 = port_str
         .parse()
@@ -147,6 +169,7 @@ fn decode_base64_utf8(raw: &str) -> Result<String, SsUrlError> {
         .or_else(|_| STANDARD_NO_PAD.decode(&cleaned))
         .or_else(|_| URL_SAFE.decode(&cleaned))
         .or_else(|_| URL_SAFE_NO_PAD.decode(&cleaned))
-        .map_err(|e| SsUrlError::InvalidFormat(format!("Base64 解码失败：{e}")))?;
-    String::from_utf8(bytes).map_err(|e| SsUrlError::InvalidFormat(format!("UTF-8 解码失败：{e}")))
+        .map_err(|e| SsUrlError::InvalidFormat(SsUrlFormatReason::Base64Decode(e.to_string())))?;
+    String::from_utf8(bytes)
+        .map_err(|e| SsUrlError::InvalidFormat(SsUrlFormatReason::Utf8Decode(e.to_string())))
 }

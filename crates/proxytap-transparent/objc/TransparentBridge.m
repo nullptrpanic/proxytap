@@ -7,20 +7,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#import "TransparentBridge.h"
+
 static NSString *const kExtensionBundleID = @"com.nullptrpanic.proxytap.extension";
 static NSString *const kManagerDescription = @"ProxyTap Transparent Proxy";
 static NSString *const kConfigJsonKey = @"config_json";
-
-enum {
-    PT_STATUS_ERROR = -1,
-    PT_STATUS_OK = 0,
-    PT_STATUS_NOT_IN_APPLICATIONS = 1,
-    PT_STATUS_NOT_INSTALLED = 2,
-    PT_STATUS_NEEDS_APPROVAL = 3,
-    PT_STATUS_STOPPED = 4,
-    PT_STATUS_STARTING = 5,
-    PT_STATUS_RUNNING = 6,
-};
 
 enum {
     PT_EXT_STATE_UNKNOWN = 0,
@@ -87,31 +78,38 @@ static BOOL pt_ext_state_is_enabled(int32_t state) {
     return (state == PT_EXT_STATE_ENABLED_MATCHING || state == PT_EXT_STATE_ENABLED_STALE);
 }
 
-static NSString *pt_format_error(NSError * _Nullable error, NSString *fallback) {
+static NSString * _Nullable pt_format_nserror(NSError * _Nullable error) {
     if (!error) {
-        return fallback ?: @"Unknown error";
+        return nil;
     }
-    NSString *desc = error.localizedDescription.length > 0 ? error.localizedDescription : (fallback ?: @"Unknown error");
+    NSString *desc = error.localizedDescription.length > 0 ? error.localizedDescription : nil;
     NSError *underlying = error.userInfo[NSUnderlyingErrorKey];
-    if (underlying && underlying.localizedDescription.length > 0) {
+    if (desc && underlying && underlying.localizedDescription.length > 0) {
         return [NSString stringWithFormat:@"%@ (%@ Code=%ld: %@)",
                 desc,
                 error.domain ?: @"Error",
                 (long)error.code,
                 underlying.localizedDescription];
     }
-    return [NSString stringWithFormat:@"%@ (%@ Code=%ld)",
-            desc,
+    if (desc) {
+        return [NSString stringWithFormat:@"%@ (%@ Code=%ld)",
+                desc,
+                error.domain ?: @"Error",
+                (long)error.code];
+    }
+    return [NSString stringWithFormat:@"%@ Code=%ld",
             error.domain ?: @"Error",
             (long)error.code];
 }
 
-static void pt_set_error(char **out_error, NSString *message) {
-    if (out_error == NULL) {
+static void pt_set_error(char **out_error, NSString * _Nullable message) {
+    if (out_error == NULL || message == nil || message.length == 0) {
         return;
     }
-    const char *utf8 = message ? message.UTF8String : "Unknown error";
-    *out_error = strdup(utf8 ? utf8 : "Unknown error");
+    const char *utf8 = message.UTF8String;
+    if (utf8 != NULL && utf8[0] != '\0') {
+        *out_error = strdup(utf8);
+    }
 }
 
 static BOOL pt_is_in_applications(void) {
@@ -134,7 +132,15 @@ static NETransparentProxyManager *pt_find_manager(NSArray<NETransparentProxyMana
     return nil;
 }
 
-static NETransparentProxyManager *pt_load_manager_sync(double timeoutSeconds, NSError **outErr) {
+static NETransparentProxyManager *pt_load_manager_sync(double timeoutSeconds,
+                                                       int32_t *outErrCode,
+                                                       NSError **outErr) {
+    if (outErrCode) {
+        *outErrCode = PT_STATUS_OK;
+    }
+    if (outErr) {
+        *outErr = nil;
+    }
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     __block NETransparentProxyManager *found = nil;
     __block NSError *loadErr = nil;
@@ -149,15 +155,19 @@ static NETransparentProxyManager *pt_load_manager_sync(double timeoutSeconds, NS
 
     dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeoutSeconds * NSEC_PER_SEC));
     if (dispatch_semaphore_wait(sem, deadline) != 0) {
-        if (outErr) {
-            *outErr = [NSError errorWithDomain:@"com.nullptrpanic.proxytap.transparent"
-                                          code:-1001
-                                      userInfo:@{NSLocalizedDescriptionKey: @"加载透明代理配置超时"}];
+        if (outErrCode) {
+            *outErrCode = PT_ERR_LOAD_CONFIG_TIMEOUT;
         }
         return nil;
     }
-    if (outErr) {
-        *outErr = loadErr;
+    if (loadErr) {
+        if (outErrCode) {
+            *outErrCode = PT_ERR_LOAD_CONFIG_FAILED;
+        }
+        if (outErr) {
+            *outErr = loadErr;
+        }
+        return nil;
     }
     return found;
 }
@@ -242,15 +252,15 @@ didFinishWithResult:(OSSystemExtensionRequestResult)result {
         [self signalOnceWithCode:PT_STATUS_OK error:nil];
     } else {
         atomic_store(&gNeedsApproval, YES);
-        [self signalOnceWithCode:PT_STATUS_NEEDS_APPROVAL error:@"系统扩展将在重启后生效"];
+        [self signalOnceWithCode:PT_STATUS_NEEDS_APPROVAL error:nil];
     }
     [self releaseSelfFromActiveSet];
 }
 
 - (void)request:(OSSystemExtensionRequest *)request didFailWithError:(NSError *)error {
     (void)request;
-    NSString *desc = pt_format_error(error, @"激活系统扩展失败");
-    [self signalOnceWithCode:PT_STATUS_ERROR error:desc];
+    NSString *desc = pt_format_nserror(error);
+    [self signalOnceWithCode:PT_ERR_ACTIVATE_FAILED error:desc];
     [self releaseSelfFromActiveSet];
 }
 
@@ -389,9 +399,10 @@ int32_t proxytap_transparent_status(char **out_error) {
             return PT_STATUS_NOT_IN_APPLICATIONS;
         }
 
+        int32_t loadErrCode = PT_STATUS_OK;
         NSError *err = nil;
-        NETransparentProxyManager *mgr = pt_load_manager_sync(3.0, &err);
-        if (!err && mgr && mgr.connection.status == NEVPNStatusConnected) {
+        NETransparentProxyManager *mgr = pt_load_manager_sync(3.0, &loadErrCode, &err);
+        if (loadErrCode == PT_STATUS_OK && mgr && mgr.connection.status == NEVPNStatusConnected) {
             atomic_store(&gNeedsApproval, NO);
             return PT_STATUS_RUNNING;
         }
@@ -402,9 +413,9 @@ int32_t proxytap_transparent_status(char **out_error) {
             return PT_STATUS_NEEDS_APPROVAL;
         }
 
-        if (err) {
-            pt_set_error(out_error, pt_format_error(err, @"加载透明代理配置超时"));
-            return PT_STATUS_ERROR;
+        if (loadErrCode != PT_STATUS_OK) {
+            pt_set_error(out_error, pt_format_nserror(err));
+            return loadErrCode;
         }
         if (!mgr) {
             if (pt_ext_state_is_enabled(extState)) {
@@ -442,7 +453,7 @@ static int32_t pt_transparent_install_inner(char **out_error, BOOL *outTransient
 
         PTExtensionActivationDelegate *delegate = [[PTExtensionActivationDelegate alloc] init];
         delegate.semaphore = dispatch_semaphore_create(0);
-        delegate.resultCode = PT_STATUS_ERROR;
+        delegate.resultCode = PT_ERR_UNKNOWN;
 
         @synchronized (pt_active_delegates()) {
             [pt_active_delegates() addObject:delegate];
@@ -457,13 +468,13 @@ static int32_t pt_transparent_install_inner(char **out_error, BOOL *outTransient
         dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_SEC));
         long waited = dispatch_semaphore_wait(delegate.semaphore, deadline);
 
-        int32_t code = PT_STATUS_ERROR;
+        int32_t code = PT_ERR_UNKNOWN;
         NSString *errMsg = nil;
         if (waited != 0) {
             if (outTransientTimeout) {
                 *outTransientTimeout = YES;
             }
-            errMsg = @"激活系统扩展超时，请检查系统设置中的网络扩展权限";
+            code = PT_ERR_ACTIVATE_TIMEOUT;
             // Safety cap cleanup only if no callback ever arrived after timeout.
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_SEC)),
                            pt_bridge_queue(), ^{
@@ -496,7 +507,7 @@ static int32_t pt_transparent_install_inner(char **out_error, BOOL *outTransient
             atomic_store(&gExtensionActivatedThisRun, NO);
         }
 
-        if (code == PT_STATUS_ERROR && errMsg) {
+        if (code < 0 && errMsg) {
             pt_set_error(out_error, errMsg);
         }
         return code;
@@ -507,18 +518,16 @@ int32_t proxytap_transparent_install(char **out_error) {
     return pt_transparent_install_inner(out_error, NULL);
 }
 
-static BOOL pt_send_message_sync(NETunnelProviderSession *session,
-                                 NSString *configStr,
-                                 double timeoutSeconds,
-                                 NSError **outErr) {
+static int32_t pt_send_message_sync(NETunnelProviderSession *session,
+                                    NSString *configStr,
+                                    double timeoutSeconds,
+                                    NSString **outDetail) {
+    if (outDetail) {
+        *outDetail = nil;
+    }
     NSData *payload = [configStr dataUsingEncoding:NSUTF8StringEncoding];
     if (!payload) {
-        if (outErr) {
-            *outErr = [NSError errorWithDomain:@"com.nullptrpanic.proxytap.transparent"
-                                          code:-1002
-                                      userInfo:@{NSLocalizedDescriptionKey: @"透明代理配置不是有效 UTF-8"}];
-        }
-        return NO;
+        return PT_ERR_INVALID_UTF8;
     }
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     __block NSData *replyData = nil;
@@ -530,86 +539,45 @@ static BOOL pt_send_message_sync(NETunnelProviderSession *session,
         dispatch_semaphore_signal(sem);
     }];
     if (!queued) {
-        if (outErr) {
-            *outErr = sendErr;
+        if (outDetail) {
+            *outDetail = pt_format_nserror(sendErr);
         }
-        return NO;
+        return PT_ERR_SYNC_FAILED;
     }
     dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeoutSeconds * NSEC_PER_SEC));
     if (dispatch_semaphore_wait(sem, deadline) != 0) {
-        if (outErr) {
-            *outErr = [NSError errorWithDomain:@"com.nullptrpanic.proxytap.transparent"
-                                          code:-1003
-                                      userInfo:@{NSLocalizedDescriptionKey: @"同步透明代理配置超时"}];
-        }
-        return NO;
+        return PT_ERR_SYNC_TIMEOUT;
     }
     if (replyData.length == 0) {
-        if (outErr) {
-            *outErr = [NSError errorWithDomain:@"com.nullptrpanic.proxytap.transparent"
-                                          code:-1004
-                                      userInfo:@{NSLocalizedDescriptionKey: @"透明代理扩展未返回配置同步确认"}];
-        }
-        return NO;
+        return PT_ERR_SYNC_NO_ACK;
     }
     NSError *jsonErr = nil;
     id parsed = [NSJSONSerialization JSONObjectWithData:replyData options:0 error:&jsonErr];
     if (![parsed isKindOfClass:[NSDictionary class]]) {
-        if (outErr) {
-            *outErr = [NSError errorWithDomain:@"com.nullptrpanic.proxytap.transparent"
-                                          code:-1005
-                                      userInfo:@{NSLocalizedDescriptionKey: @"透明代理扩展返回了无效的配置同步响应"}];
+        if (outDetail) {
+            *outDetail = pt_format_nserror(jsonErr);
         }
-        return NO;
+        return PT_ERR_SYNC_INVALID_RESPONSE;
     }
     NSDictionary *dict = (NSDictionary *)parsed;
     if (![dict[@"ok"] boolValue]) {
         NSString *errDetail = [dict[@"error"] isKindOfClass:[NSString class]] ? dict[@"error"] : nil;
-        NSString *msg = errDetail.length > 0
-            ? [NSString stringWithFormat:@"透明代理扩展拒绝了配置更新：%@", errDetail]
-            : @"透明代理扩展拒绝了配置更新";
-        if (outErr) {
-            *outErr = [NSError errorWithDomain:@"com.nullptrpanic.proxytap.transparent"
-                                          code:-1006
-                                      userInfo:@{NSLocalizedDescriptionKey: msg}];
+        if (outDetail && errDetail.length > 0) {
+            *outDetail = errDetail;
         }
-        return NO;
+        return PT_ERR_SYNC_REJECTED;
     }
-    return YES;
-}
-
-static BOOL pt_is_config_rejection_error(NSError * _Nullable err) {
-    return (err != nil &&
-            [err.domain isEqualToString:@"com.nullptrpanic.proxytap.transparent"] &&
-            err.code == -1006);
-}
-
-static void pt_best_effort_persist_config(NETransparentProxyManager *mgr, NSString *configStr) {
-    if (![mgr.protocolConfiguration isKindOfClass:[NETunnelProviderProtocol class]]) {
-        return;
-    }
-    NETunnelProviderProtocol *proto =
-        (NETunnelProviderProtocol *)[mgr.protocolConfiguration copy];
-    proto.providerConfiguration = @{ kConfigJsonKey: configStr };
-    mgr.protocolConfiguration = proto;
-    dispatch_semaphore_t saveSem = dispatch_semaphore_create(0);
-    [mgr saveToPreferencesWithCompletionHandler:^(NSError * _Nullable error) {
-        (void)error;
-        dispatch_semaphore_signal(saveSem);
-    }];
-    (void)dispatch_semaphore_wait(saveSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2000 * NSEC_PER_MSEC)));
+    return PT_STATUS_OK;
 }
 
 int32_t proxytap_transparent_start(const char *config_json, char **out_error) {
     @autoreleasepool {
         if (!config_json) {
-            pt_set_error(out_error, @"透明代理配置为空");
-            return PT_STATUS_ERROR;
+            return PT_ERR_EMPTY_CONFIG;
         }
         NSString *configStr = [NSString stringWithUTF8String:config_json];
         if (!configStr) {
-            pt_set_error(out_error, @"透明代理配置不是有效 UTF-8");
-            return PT_STATUS_ERROR;
+            return PT_ERR_INVALID_UTF8;
         }
 
         if (!pt_is_in_applications()) {
@@ -634,7 +602,7 @@ int32_t proxytap_transparent_start(const char *config_json, char **out_error) {
                 // On cold macOS boot, `sysextd` activation can transiently time out even
                 // though the exact bundled extension version is already installed and enabled.
                 // Never mask non-timeout activation failures or stale extension versions.
-                if (installCode == PT_STATUS_ERROR &&
+                if (installCode < 0 &&
                     installTransient &&
                     pt_query_extension_state_sync(2.0) == PT_EXT_STATE_ENABLED_MATCHING) {
                     free(installErr);
@@ -651,33 +619,33 @@ int32_t proxytap_transparent_start(const char *config_json, char **out_error) {
             }
         }
 
+        int32_t loadErrCode = PT_STATUS_OK;
         NSError *loadErr = nil;
-        NETransparentProxyManager *mgr = pt_load_manager_sync(5.0, &loadErr);
-        if (loadErr) {
-            pt_set_error(out_error, pt_format_error(loadErr, @"加载透明代理配置超时"));
-            return PT_STATUS_ERROR;
+        NETransparentProxyManager *mgr = pt_load_manager_sync(5.0, &loadErrCode, &loadErr);
+        if (loadErrCode != PT_STATUS_OK) {
+            pt_set_error(out_error, pt_format_nserror(loadErr));
+            return loadErrCode;
         }
 
         // If an existing enabled manager already has a live connected tunnel, try hot-syncing
-        // BEFORE mutating `providerConfiguration` so an explicit config rejection (`-1006`)
-        // neither corrupts persisted preferences nor tears down a healthy session.
+        // in memory BEFORE mutating preferences so an explicit config rejection neither
+        // disrupts preferences nor tears down a healthy session.
         if (mgr != nil && mgr.enabled && mgr.connection.status == NEVPNStatusConnected) {
             NETunnelProviderSession *liveSession = (NETunnelProviderSession *)mgr.connection;
-            NSError *msgErr = nil;
-            if (pt_send_message_sync(liveSession, configStr, 3.0, &msgErr)) {
-                pt_best_effort_persist_config(mgr, configStr);
+            NSString *msgDetail = nil;
+            int32_t syncCode = pt_send_message_sync(liveSession, configStr, 3.0, &msgDetail);
+            if (syncCode == PT_STATUS_OK) {
                 return PT_STATUS_RUNNING;
             }
-            if (pt_is_config_rejection_error(msgErr)) {
-                pt_set_error(out_error, pt_format_error(msgErr, @"透明代理扩展拒绝了配置更新"));
-                return PT_STATUS_ERROR;
+            if (syncCode == PT_ERR_SYNC_REJECTED) {
+                pt_set_error(out_error, msgDetail);
+                return syncCode;
             }
             // Transport failure or timeout (e.g. unresponsive stale session after sleep/reboot):
             // stop cleanly and confirm disconnect before saving preferences and starting fresh.
             [liveSession stopVPNTunnel];
             if (!pt_wait_for_disconnect(liveSession, 2.5)) {
-                pt_set_error(out_error, @"停止异常透明代理隧道超时，请稍后重试");
-                return PT_STATUS_ERROR;
+                return PT_ERR_STOP_UNHEALTHY_TIMEOUT;
             }
         }
 
@@ -693,9 +661,13 @@ int32_t proxytap_transparent_start(const char *config_json, char **out_error) {
             proto = [[NETunnelProviderProtocol alloc] init];
         }
         proto.providerBundleIdentifier = kExtensionBundleID;
-        // Placeholder required by NETunnelProviderProtocol; actual proxy endpoint comes from config_json.
+        // Placeholder required by NETunnelProviderProtocol; actual live snapshot (including
+        // ephemeral `mitm_internal_token` and optional custom proxy credentials) is passed
+        // strictly in memory via `startVPNTunnelWithOptions:` / `sendProviderMessage:` and
+        // MUST NEVER be persisted into `providerConfiguration`. Setting an empty dict here
+        // also scrubs any legacy `config_json` saved by older versions.
         proto.serverAddress = @"127.0.0.1";
-        proto.providerConfiguration = @{ kConfigJsonKey: configStr };
+        proto.providerConfiguration = @{};
 
         mgr.localizedDescription = kManagerDescription;
         mgr.protocolConfiguration = proto;
@@ -724,17 +696,15 @@ int32_t proxytap_transparent_start(const char *config_json, char **out_error) {
         }];
         int64_t saveTimeoutSec = isNewManager ? 60 : 15;
         if (dispatch_semaphore_wait(saveSem, dispatch_time(DISPATCH_TIME_NOW, saveTimeoutSec * NSEC_PER_SEC)) != 0) {
-            pt_set_error(out_error, @"保存透明代理网络配置超时");
-            return PT_STATUS_ERROR;
+            return PT_ERR_SAVE_PREFS_TIMEOUT;
         }
         if (saveErr) {
             if ([saveErr.domain isEqualToString:NEVPNErrorDomain] &&
                 saveErr.code == NEVPNErrorConfigurationReadWriteFailed) {
-                pt_set_error(out_error, @"未授予添加代理配置权限，请重新开启透明代理并在系统弹窗中点击「允许」");
-            } else {
-                pt_set_error(out_error, pt_format_error(saveErr, @"保存透明代理网络配置失败"));
+                return PT_ERR_PERMISSION_DENIED;
             }
-            return PT_STATUS_ERROR;
+            pt_set_error(out_error, pt_format_nserror(saveErr));
+            return PT_ERR_SAVE_PREFS_FAILED;
         }
 
         dispatch_semaphore_t reloadSem = dispatch_semaphore_create(0);
@@ -744,33 +714,31 @@ int32_t proxytap_transparent_start(const char *config_json, char **out_error) {
             dispatch_semaphore_signal(reloadSem);
         }];
         if (dispatch_semaphore_wait(reloadSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC))) != 0) {
-            pt_set_error(out_error, @"重载透明代理网络配置超时");
-            return PT_STATUS_ERROR;
+            return PT_ERR_RELOAD_PREFS_TIMEOUT;
         }
         if (reloadErr) {
-            pt_set_error(out_error, pt_format_error(reloadErr, @"重载透明代理网络配置失败"));
-            return PT_STATUS_ERROR;
+            pt_set_error(out_error, pt_format_nserror(reloadErr));
+            return PT_ERR_RELOAD_PREFS_FAILED;
         }
 
         NETunnelProviderSession *session = (NETunnelProviderSession *)mgr.connection;
         if (session.status == NEVPNStatusConnected) {
-            NSError *msgErr = nil;
-            if (pt_send_message_sync(session, configStr, 3.0, &msgErr)) {
+            NSString *msgDetail = nil;
+            int32_t syncCode = pt_send_message_sync(session, configStr, 3.0, &msgDetail);
+            if (syncCode == PT_STATUS_OK) {
                 return PT_STATUS_RUNNING;
             }
-            if (pt_is_config_rejection_error(msgErr)) {
-                pt_set_error(out_error, pt_format_error(msgErr, @"透明代理扩展拒绝了配置更新"));
-                return PT_STATUS_ERROR;
+            if (syncCode == PT_ERR_SYNC_REJECTED) {
+                pt_set_error(out_error, msgDetail);
+                return syncCode;
             }
             [session stopVPNTunnel];
             if (!pt_wait_for_disconnect(session, 2.5)) {
-                pt_set_error(out_error, @"停止异常透明代理隧道超时，请稍后重试");
-                return PT_STATUS_ERROR;
+                return PT_ERR_STOP_UNHEALTHY_TIMEOUT;
             }
         } else if (session.status == NEVPNStatusDisconnecting) {
             if (!pt_wait_for_disconnect(session, 2.5)) {
-                pt_set_error(out_error, @"等待透明代理隧道断开超时，请稍后重试");
-                return PT_STATUS_ERROR;
+                return PT_ERR_WAIT_DISCONNECT_TIMEOUT;
             }
         }
 
@@ -811,8 +779,8 @@ int32_t proxytap_transparent_start(const char *config_json, char **out_error) {
                                            andReturnError:&startErr];
         if (!started) {
             [[NSNotificationCenter defaultCenter] removeObserver:observer];
-            pt_set_error(out_error, pt_format_error(startErr, @"启动透明代理隧道失败"));
-            return PT_STATUS_ERROR;
+            pt_set_error(out_error, pt_format_nserror(startErr));
+            return PT_ERR_START_TUNNEL_FAILED;
         }
 
         if (session.status != NEVPNStatusConnected) {
@@ -826,7 +794,7 @@ int32_t proxytap_transparent_start(const char *config_json, char **out_error) {
         }
         NEVPNStatus finalStatus = session.status;
         if (finalStatus == NEVPNStatusConnected) {
-            // `startProxy` already applied `configStr` from `startVPNTunnelWithOptions:` / `providerConfiguration`.
+            // `startProxy` already applied `configStr` delivered in memory via `startVPNTunnelWithOptions:`.
             return PT_STATUS_RUNNING;
         }
         if (finalStatus == NEVPNStatusConnecting || finalStatus == NEVPNStatusReasserting) {
@@ -837,11 +805,9 @@ int32_t proxytap_transparent_start(const char *config_json, char **out_error) {
             finalStatus == NEVPNStatusInvalid) {
             NSError *disconnectErr = pt_fetch_last_disconnect_error(session, 1.5);
             if (disconnectErr) {
-                pt_set_error(out_error, pt_format_error(disconnectErr, @"透明代理隧道未能保持连接，请检查系统扩展授权状态"));
-            } else {
-                pt_set_error(out_error, @"透明代理隧道未能保持连接，请检查系统扩展授权状态");
+                pt_set_error(out_error, pt_format_nserror(disconnectErr));
             }
-            return PT_STATUS_ERROR;
+            return PT_ERR_TUNNEL_DISCONNECTED;
         }
         return PT_STATUS_STARTING;
     }
@@ -854,43 +820,40 @@ int32_t proxytap_transparent_sync(const char *config_json, char **out_error) {
         }
         NSString *configStr = [NSString stringWithUTF8String:config_json];
         if (!configStr) {
-            pt_set_error(out_error, @"透明代理配置不是有效 UTF-8");
-            return PT_STATUS_ERROR;
+            return PT_ERR_INVALID_UTF8;
         }
+        int32_t loadErrCode = PT_STATUS_OK;
         NSError *loadErr = nil;
-        NETransparentProxyManager *mgr = pt_load_manager_sync(2.0, &loadErr);
-        if (loadErr) {
-            pt_set_error(out_error, pt_format_error(loadErr, @"加载透明代理配置超时"));
-            return PT_STATUS_ERROR;
+        NETransparentProxyManager *mgr = pt_load_manager_sync(2.0, &loadErrCode, &loadErr);
+        if (loadErrCode != PT_STATUS_OK) {
+            pt_set_error(out_error, pt_format_nserror(loadErr));
+            return loadErrCode;
         }
         if (!mgr) {
-            pt_set_error(out_error, @"透明代理扩展尚未配置，规则未同步到扩展");
-            return PT_STATUS_ERROR;
+            return PT_ERR_NOT_CONFIGURED;
         }
         NETunnelProviderSession *session = (NETunnelProviderSession *)mgr.connection;
         if (session.status != NEVPNStatusConnected && session.status != NEVPNStatusConnecting) {
-            pt_set_error(out_error, @"透明代理扩展当前未连接，规则尚未应用到扩展");
-            return PT_STATUS_ERROR;
+            return PT_ERR_NOT_CONNECTED;
         }
-        NSError *msgErr = nil;
-        if (!pt_send_message_sync(session, configStr, 3.0, &msgErr)) {
-            pt_set_error(out_error, pt_format_error(msgErr, @"同步透明代理配置失败"));
-            return PT_STATUS_ERROR;
+        NSString *msgDetail = nil;
+        int32_t syncCode = pt_send_message_sync(session, configStr, 3.0, &msgDetail);
+        if (syncCode != PT_STATUS_OK) {
+            pt_set_error(out_error, msgDetail);
+            return syncCode;
         }
-        // Best-effort persist the latest snapshot into `providerConfiguration` so a macOS
-        // system-initiated extension restart never boots with stale rules or MITM settings.
-        pt_best_effort_persist_config(mgr, configStr);
         return PT_STATUS_OK;
     }
 }
 
 int32_t proxytap_transparent_stop(char **out_error) {
     @autoreleasepool {
+        int32_t loadErrCode = PT_STATUS_OK;
         NSError *loadErr = nil;
-        NETransparentProxyManager *mgr = pt_load_manager_sync(1.2, &loadErr);
-        if (loadErr) {
-            pt_set_error(out_error, pt_format_error(loadErr, @"加载透明代理配置超时"));
-            return PT_STATUS_ERROR;
+        NETransparentProxyManager *mgr = pt_load_manager_sync(1.2, &loadErrCode, &loadErr);
+        if (loadErrCode != PT_STATUS_OK) {
+            pt_set_error(out_error, pt_format_nserror(loadErr));
+            return loadErrCode;
         }
         if (!mgr) {
             return PT_STATUS_OK;
@@ -901,8 +864,7 @@ int32_t proxytap_transparent_stop(char **out_error) {
         }
         [conn stopVPNTunnel];
         if (!pt_wait_for_disconnect(conn, 1.8)) {
-            pt_set_error(out_error, @"停止透明代理隧道超时，扩展仍在断开中");
-            return PT_STATUS_ERROR;
+            return PT_ERR_STOP_TIMEOUT;
         }
         return PT_STATUS_OK;
     }

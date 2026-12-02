@@ -2,16 +2,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::rewrite::HeaderRewriteAction;
 
-/// Retained only for backwards-compatible deserialization of older `config.json` files.
-/// MITM rules now use a single flat first-match-wins list with no special locked scope cards.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MitmScope {
-    #[default]
-    Whitelist,
-    AllExcept,
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MitmRuleAction {
@@ -53,9 +43,6 @@ impl MitmRule {
 pub struct MitmConfig {
     #[serde(default)]
     pub enabled: bool,
-    /// Legacy field kept for backwards-compatible JSON loading; evaluation uses `rules` directly.
-    #[serde(default)]
-    pub scope: MitmScope,
     #[serde(default)]
     pub rules: Vec<MitmRule>,
     /// Tracks whether starter rules have been seeded once so intentionally clearing all rules
@@ -110,7 +97,6 @@ impl Default for MitmConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            scope: MitmScope::AllExcept,
             rules: Self::default_rules(),
             rules_initialized: true,
         }

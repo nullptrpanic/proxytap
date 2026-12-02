@@ -2,8 +2,9 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::matcher::{MitmFlowContext, is_self_process, rule_matches, strip_brackets};
+use crate::matcher::{MitmFlowContext, is_self_process, rule_matches};
 use crate::model::MitmConfig;
+use crate::net_match::strip_brackets;
 
 /// Target HTTP message direction for a header rewrite action.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

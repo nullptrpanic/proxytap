@@ -1,7 +1,7 @@
 use sha2::{Digest, Sha256};
 use x509_parser::prelude::*;
 
-use crate::model::{TcpProtocol, TlsCertSummary, TlsHandshakeInfo};
+use crate::model::{ProtocolReason, TcpProtocol, TlsCertSummary, TlsHandshakeInfo};
 
 /// Classifies a TCP connection's protocol from initial client/server wire samples and destination port.
 /// Returns `(protocol, reason, optional_tls_handshake_info)`.
@@ -9,19 +9,21 @@ pub fn identify_protocol(
     dest_port: u16,
     client_sample: &[u8],
     server_sample: &[u8],
-) -> (TcpProtocol, String, Option<TlsHandshakeInfo>) {
+) -> (TcpProtocol, ProtocolReason, Option<TlsHandshakeInfo>) {
     // 1. Passive TLS ClientHello / ServerHello / TLS 1.2 Certificate parsing.
     if let Some(mut tls) = parse_tls_client_hello(client_sample) {
         if !server_sample.is_empty() {
             enrich_tls_from_server_handshake(&mut tls, server_sample);
         }
-        let reason = format!("TLS 握手嗅探 ({})", tls.tls_version);
+        let reason = ProtocolReason::TlsHandshake {
+            version: tls.tls_version.clone(),
+        };
         return (TcpProtocol::Tls, reason, Some(tls));
     }
 
     // 2. Plaintext HTTP request prefix sniffing.
     if looks_like_plaintext_http(client_sample) {
-        return (TcpProtocol::Http, "明文 HTTP 请求头嗅探".to_string(), None);
+        return (TcpProtocol::Http, ProtocolReason::PlaintextHttp, None);
     }
 
     // 3. SSH banner sniffing (either direction).
@@ -31,16 +33,19 @@ pub fn identify_protocol(
         } else {
             client_sample
         });
-        return (TcpProtocol::Ssh, format!("SSH Banner ({banner})"), None);
+        return (TcpProtocol::Ssh, ProtocolReason::SshBanner { banner }, None);
     }
 
     // 4. Well-known port mapping.
     if let Some(proto) = protocol_from_well_known_port(dest_port) {
-        let reason = format!("知名端口 (:{dest_port})");
-        return (proto, reason, None);
+        return (
+            proto,
+            ProtocolReason::WellKnownPort { port: dest_port },
+            None,
+        );
     }
 
-    (TcpProtocol::Tcp, "TCP 透传".to_string(), None)
+    (TcpProtocol::Tcp, ProtocolReason::TcpPassthrough, None)
 }
 
 pub fn protocol_from_well_known_port(port: u16) -> Option<TcpProtocol> {
@@ -620,11 +625,17 @@ mod tests {
     fn identifies_ssh_banner_and_well_known_ports() {
         let (proto, reason, tls) = identify_protocol(22, b"", b"SSH-2.0-OpenSSH_9.7\r\n");
         assert_eq!(proto, TcpProtocol::Ssh);
-        assert!(reason.contains("SSH-2.0-OpenSSH_9.7"));
+        assert_eq!(
+            reason,
+            ProtocolReason::SshBanner {
+                banner: "SSH-2.0-OpenSSH_9.7".to_string(),
+            }
+        );
         assert!(tls.is_none());
 
-        let (pg, _, _) = identify_protocol(5432, b"\x00\x00\x00\x08", b"");
+        let (pg, pg_reason, _) = identify_protocol(5432, b"\x00\x00\x00\x08", b"");
         assert_eq!(pg, TcpProtocol::Postgresql);
+        assert_eq!(pg_reason, ProtocolReason::WellKnownPort { port: 5432 });
     }
 
     #[test]

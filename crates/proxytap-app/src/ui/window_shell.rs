@@ -6,16 +6,19 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use proxytap_i18n::t;
 
-use crate::platform::{show_hud_toast, write_clipboard};
+use crate::platform::{
+    bring_ns_window_front, close_hidden_ns_window, order_out_ns_window, show_hud_toast,
+    write_clipboard,
+};
 
 use super::about_view::render_about_view;
 use super::alert_view::{AlertKind, AlertView};
 use super::logs_view::LogsView;
 use super::pac_rules_view::{PacRulesView, PacTab};
-use super::prefs_view::{PrefsTab, PrefsView};
+use super::prefs::{PrefsTab, PrefsView};
 use super::servers_view::ServersView;
 use super::theme::sync_macos_theme;
-use super::traffic_view::TrafficView;
+use super::traffic::TrafficView;
 use super::{Banner, NoticeCallback, SharedController, ToggleMitmCallback, WindowId};
 
 /// Brings a GPUI window back to the foreground after an external macOS modal dialog
@@ -41,26 +44,7 @@ pub fn restore_window_focus(window: &mut Window, cx: &mut App) {
 fn bring_window_front_now(window: &mut Window, cx: &mut App) {
     cx.activate(true);
     window.activate_window();
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(rwh) = raw_window_handle::HasWindowHandle::window_handle(window)
-            && let raw_window_handle::RawWindowHandle::AppKit(appkit) = rwh.as_raw()
-        {
-            unsafe {
-                let ns_view: *mut objc2::runtime::AnyObject = appkit.ns_view.as_ptr().cast();
-                if !ns_view.is_null() {
-                    let ns_window: *mut objc2::runtime::AnyObject =
-                        objc2::msg_send![ns_view, window];
-                    if !ns_window.is_null() {
-                        let _: () = objc2::msg_send![
-                            ns_window,
-                            makeKeyAndOrderFront: std::ptr::null_mut::<objc2::runtime::AnyObject>()
-                        ];
-                    }
-                }
-            }
-        }
-    }
+    bring_ns_window_front(window);
 }
 
 /// Closes a GPUI window safely outside the synchronous `mouseUp:` / `performClose:` stack:
@@ -75,53 +59,24 @@ pub fn close_window_deferred(window: &mut Window, cx: &mut App) {
 
     let handle = window.window_handle();
     cx.spawn(async move |cx| {
-        #[cfg(target_os = "macos")]
-        {
-            let ns_window_addr: Option<usize> = cx.update(|cx| {
-                let mut addr = None;
-                let _ = handle.update(cx, |_, window, _| {
-                    if let Ok(rwh) = raw_window_handle::HasWindowHandle::window_handle(window)
-                        && let raw_window_handle::RawWindowHandle::AppKit(appkit) = rwh.as_raw()
-                    {
-                        unsafe {
-                            let ns_view: *mut objc2::runtime::AnyObject =
-                                appkit.ns_view.as_ptr().cast();
-                            if !ns_view.is_null() {
-                                let ns_window: *mut objc2::runtime::AnyObject =
-                                    objc2::msg_send![ns_view, window];
-                                if !ns_window.is_null() {
-                                    let is_visible: bool = objc2::msg_send![ns_window, isVisible];
-                                    if is_visible {
-                                        let _: () = objc2::msg_send![
-                                            ns_window,
-                                            orderOut: std::ptr::null_mut::<objc2::runtime::AnyObject>()
-                                        ];
-                                        addr = Some(ns_window as usize);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                });
-                addr
+        let ns_window_addr: Option<usize> = cx.update(|cx| {
+            let mut addr = None;
+            let _ = handle.update(cx, |_, window, _| {
+                addr = order_out_ns_window(window);
             });
+            addr
+        });
 
-            if let Some(addr) = ns_window_addr {
-                cx.background_executor()
-                    .timer(Duration::from_millis(120))
-                    .await;
-                cx.update(|cx| {
-                    let _ = handle.update(cx, |_, _window, _| unsafe {
-                        let ns_window = addr as *mut objc2::runtime::AnyObject;
-                        // Skip closing if the user re-opened and re-showed this window during the delay.
-                        let is_visible: bool = objc2::msg_send![ns_window, isVisible];
-                        if !is_visible {
-                            let _: () = objc2::msg_send![ns_window, close];
-                        }
-                    });
+        if let Some(addr) = ns_window_addr {
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            cx.update(|cx| {
+                let _ = handle.update(cx, |_, _window, _| {
+                    close_hidden_ns_window(addr);
                 });
-                return;
-            }
+            });
+            return;
         }
 
         cx.update(|cx| {
@@ -344,16 +299,20 @@ impl WindowShell {
         }
     }
 
-    pub fn sync_language(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Synchronizes language AND live controller runtime status across every open window
+    /// without clobbering unsaved user drafts.
+    pub fn sync_from_controller(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let lang = self.controller.config().language;
         if !matches!(self.content, WindowContent::Alert(_)) {
             window.set_window_title(self.win_id.title(lang));
         }
         match &self.content {
-            WindowContent::Servers(view) => view.update(cx, |_v, cx| cx.notify()),
-            WindowContent::Preferences(view) => {
-                view.update(cx, |v, cx| v.sync_language(window, cx))
-            }
+            WindowContent::Servers(view) => view.update(cx, |v, cx| {
+                v.sync_from_controller_preserving_drafts(window, cx);
+            }),
+            WindowContent::Preferences(view) => view.update(cx, |v, cx| {
+                v.sync_language(window, cx);
+            }),
             WindowContent::Pac(view) => view.update(cx, |v, cx| v.sync_language(lang, cx)),
             WindowContent::Logs(view) => view.update(cx, |v, cx| v.sync_language(lang, cx)),
             WindowContent::Traffic(view) => {

@@ -49,25 +49,31 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
 
             self.relayRegistry.beginAccepting()
 
-            let initialJson = (options?["config_json"] as? String)
-                ?? ((self.protocolConfiguration as? NETunnelProviderProtocol)?
-                    .providerConfiguration?["config_json"] as? String)
-
-            let initialSnap: RuntimeSnapshot
-            if let json = initialJson, let snapshot = self.decodeSnapshot(from: json) {
-                if !self.armHostPidWatchdog(pid_t(snapshot.hostPid)) {
-                    self.relayRegistry.cancelAllAndStop()
-                    let err = NSError(
-                        domain: "com.nullptrpanic.proxytap.extension",
-                        code: -1,
-                        userInfo: [NSLocalizedDescriptionKey: "Host ProxyTap process is no longer running"]
-                    )
-                    completionHandler(err)
-                    return
-                }
-                initialSnap = snapshot
-            } else {
-                initialSnap = self.ruleEngine.currentSnapshot()
+            // Live runtime snapshots (carrying ephemeral `mitm_internal_token` and optional
+            // custom proxy credentials) are delivered strictly in memory via `startVPNTunnel`
+            // options — never persisted into `providerConfiguration`. Fail closed if missing so
+            // any OS-initiated restart without host options drops to Disconnected and lets the
+            // host app watchdog restart cleanly with fresh in-memory state.
+            guard let initialJson = options?["config_json"] as? String,
+                  let initialSnap = self.decodeSnapshot(from: initialJson) else {
+                self.relayRegistry.cancelAllAndStop()
+                let err = NSError(
+                    domain: "com.nullptrpanic.proxytap.extension",
+                    code: -2,
+                    userInfo: [NSLocalizedDescriptionKey: "missing_runtime_config"]
+                )
+                completionHandler(err)
+                return
+            }
+            if !self.armHostPidWatchdog(pid_t(initialSnap.hostPid)) {
+                self.relayRegistry.cancelAllAndStop()
+                let err = NSError(
+                    domain: "com.nullptrpanic.proxytap.extension",
+                    code: -1,
+                    userInfo: [NSLocalizedDescriptionKey: "Host ProxyTap process is no longer running"]
+                )
+                completionHandler(err)
+                return
             }
 
             Self.logger.info(

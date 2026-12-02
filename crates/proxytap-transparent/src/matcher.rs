@@ -1,5 +1,7 @@
-use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
+
+pub use proxytap_mitm::net_match::is_builtin_bypass_host;
+use proxytap_mitm::net_match::{matches_apps, matches_hosts, parse_ip_range, strip_brackets};
 
 use crate::model::{
     ResolvedProxyEndpoint, TransparentAction, TransparentRule, TransparentRuntimeSnapshot,
@@ -147,45 +149,6 @@ pub fn classify_host_token(raw: &str) -> Option<HostTokenKind> {
     }
 }
 
-/// Returns true if `host` (domain or IP literal) is loopback, link-local, or private RFC1918/ULA LAN.
-pub fn is_builtin_bypass_host(host: &str) -> bool {
-    let trimmed = normalize_host(host);
-    if trimmed.is_empty() {
-        return false;
-    }
-    if trimmed == "localhost" || trimmed.ends_with(".localhost") || trimmed.ends_with(".local") {
-        return true;
-    }
-    if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        return is_bypass_ip(ip);
-    }
-    false
-}
-
-fn is_bypass_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-        }
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_bypass_ip(IpAddr::V4(mapped));
-            }
-            let seg0 = v6.segments()[0];
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 ULA
-                || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
-        }
-    }
-}
-
 fn is_self_process(flow: &FlowContext, host_pid: u32) -> bool {
     if flow.verified_self_component {
         return true;
@@ -297,25 +260,6 @@ fn rule_matches(rule: &TransparentRule, flow: &FlowContext) -> bool {
         )
 }
 
-fn matches_apps(patterns: &[String], identities: &[String]) -> bool {
-    if patterns.is_empty()
-        || patterns
-            .iter()
-            .any(|p| p.trim().is_empty() || p.trim() == "*")
-    {
-        return true;
-    }
-    if identities.is_empty() {
-        return false;
-    }
-    patterns.iter().any(|pat| {
-        let p = pat.trim().to_ascii_lowercase();
-        identities
-            .iter()
-            .any(|id| wildcard_match(&p, &id.trim().to_ascii_lowercase()))
-    })
-}
-
 fn matches_ports(patterns: &[String], port: u16) -> bool {
     if patterns.is_empty()
         || patterns
@@ -343,220 +287,12 @@ fn matches_ports(patterns: &[String], port: u16) -> bool {
     })
 }
 
-fn matches_hosts(patterns: &[String], hostname: Option<&str>, remote_ip: Option<&str>) -> bool {
-    if patterns.is_empty()
-        || patterns
-            .iter()
-            .any(|p| p.trim().is_empty() || p.trim() == "*")
-    {
-        return true;
-    }
-    let norm_host = hostname.map(normalize_host).filter(|s| !s.is_empty());
-    let parsed_ip = remote_ip
-        .map(normalize_host)
-        .and_then(|s| s.parse::<IpAddr>().ok())
-        .or_else(|| norm_host.as_deref().and_then(|h| h.parse::<IpAddr>().ok()));
-
-    patterns.iter().any(|raw| {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed == "*" {
-            return true;
-        }
-        // CIDR check
-        if trimmed.contains('/') {
-            if let Some(ip) = parsed_ip {
-                return cidr_contains(trimmed, ip);
-            }
-            return false;
-        }
-        // Inclusive IPv4 / IPv6 range check (e.g. 1.1.1.1-2.2.2.2)
-        if parse_ip_range(trimmed).is_some() {
-            if let Some(ip) = parsed_ip {
-                return ip_range_contains(trimmed, ip);
-            }
-            return false;
-        }
-        // Exact IP literal check
-        if let Ok(pat_ip) = strip_brackets(trimmed).parse::<IpAddr>() {
-            return parsed_ip
-                .map(|ip| exact_ip_equals(pat_ip, ip))
-                .unwrap_or(false);
-        }
-        // Strict `*`-only wildcard / exact domain check (case-insensitive)
-        let pat = normalize_host(trimmed);
-        if let Some(host) = norm_host.as_deref() {
-            return wildcard_match(&pat, host);
-        }
-        false
-    })
-}
-
-pub fn pac_should_proxy(host: &str, proxy_domains: &[String], direct_domains: &[String]) -> bool {
-    let h = normalize_host(host);
-    if h.is_empty() || !h.contains('.') || is_builtin_bypass_host(&h) || h.parse::<IpAddr>().is_ok()
-    {
-        return false;
-    }
-
-    let direct_set: HashSet<&str> = direct_domains.iter().map(String::as_str).collect();
-    let proxy_set: HashSet<&str> = proxy_domains.iter().map(String::as_str).collect();
-    // Walk from most-specific hostname up to parent domains (matching generated PAC JS & Swift):
-    // more-specific rule wins, and direct wins ties at the exact same specificity level.
-    let mut current: &str = &h;
-    loop {
-        if direct_set.contains(current) {
-            return false;
-        }
-        if proxy_set.contains(current) {
-            return true;
-        }
-        match current.find('.') {
-            Some(idx) => current = &current[idx + 1..],
-            None => return false,
-        }
-    }
-}
-
-fn strip_brackets(raw: &str) -> &str {
-    raw.strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(raw)
-}
-
-fn parse_ip_range(raw: &str) -> Option<(IpAddr, IpAddr)> {
-    let (lhs, rhs) = raw.trim().split_once('-')?;
-    if rhs.contains('-') {
-        return None;
-    }
-    let start = strip_brackets(lhs.trim()).parse::<IpAddr>().ok()?;
-    let end = strip_brackets(rhs.trim()).parse::<IpAddr>().ok()?;
-    match (start, end) {
-        (IpAddr::V4(a), IpAddr::V4(b)) if u32::from(a) <= u32::from(b) => {
-            Some((IpAddr::V4(a), IpAddr::V4(b)))
-        }
-        (IpAddr::V6(a), IpAddr::V6(b)) if u128::from(a) <= u128::from(b) => {
-            Some((IpAddr::V6(a), IpAddr::V6(b)))
-        }
-        _ => None,
-    }
-}
-
-fn ip_range_contains(range: &str, target: IpAddr) -> bool {
-    let Some((start, end)) = parse_ip_range(range) else {
-        return false;
-    };
-    match (start, end, target) {
-        (IpAddr::V4(s), IpAddr::V4(e), IpAddr::V4(t)) => {
-            let tv = u32::from(t);
-            tv >= u32::from(s) && tv <= u32::from(e)
-        }
-        (IpAddr::V4(s), IpAddr::V4(e), IpAddr::V6(t)) => t
-            .to_ipv4_mapped()
-            .map(|v4| {
-                let tv = u32::from(v4);
-                tv >= u32::from(s) && tv <= u32::from(e)
-            })
-            .unwrap_or(false),
-        (IpAddr::V6(s), IpAddr::V6(e), IpAddr::V6(t)) => {
-            let tv = u128::from(t);
-            tv >= u128::from(s) && tv <= u128::from(e)
-        }
-        _ => false,
-    }
-}
-
-fn exact_ip_equals(a: IpAddr, b: IpAddr) -> bool {
-    match (a, b) {
-        (IpAddr::V4(x), IpAddr::V4(y)) => x == y,
-        (IpAddr::V6(x), IpAddr::V6(y)) => x == y,
-        (IpAddr::V4(x), IpAddr::V6(y)) => y.to_ipv4_mapped() == Some(x),
-        (IpAddr::V6(x), IpAddr::V4(y)) => x.to_ipv4_mapped() == Some(y),
-    }
-}
-
-fn cidr_contains(cidr: &str, ip: IpAddr) -> bool {
-    let Some((net_s, prefix_s)) = cidr.split_once('/') else {
-        return false;
-    };
-    let Ok(net_ip) = strip_brackets(net_s.trim()).parse::<IpAddr>() else {
-        return false;
-    };
-    let Ok(prefix) = prefix_s.trim().parse::<u32>() else {
-        return false;
-    };
-    match (net_ip, ip) {
-        (IpAddr::V4(net), IpAddr::V4(target)) => ipv4_in_cidr(net, target, prefix),
-        (IpAddr::V6(net), IpAddr::V6(target)) => ipv6_in_cidr(net, target, prefix),
-        (IpAddr::V4(net), IpAddr::V6(target)) => target
-            .to_ipv4_mapped()
-            .map(|v4| ipv4_in_cidr(net, v4, prefix))
-            .unwrap_or(false),
-        _ => false,
-    }
-}
-
-fn ipv4_in_cidr(net: Ipv4Addr, target: Ipv4Addr, prefix: u32) -> bool {
-    if prefix > 32 {
-        return false;
-    }
-    if prefix == 0 {
-        return true;
-    }
-    let mask = u32::MAX << (32 - prefix);
-    (u32::from(net) & mask) == (u32::from(target) & mask)
-}
-
-fn ipv6_in_cidr(net: Ipv6Addr, target: Ipv6Addr, prefix: u32) -> bool {
-    if prefix > 128 {
-        return false;
-    }
-    if prefix == 0 {
-        return true;
-    }
-    let mask = u128::MAX << (128 - prefix);
-    (u128::from(net) & mask) == (u128::from(target) & mask)
-}
-
-fn normalize_host(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let stripped = strip_brackets(trimmed);
-    let without_scope = stripped.split('%').next().unwrap_or(stripped);
-    without_scope.trim_end_matches('.').to_ascii_lowercase()
-}
-
-fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_idx: Option<usize> = None;
-    let mut match_idx = 0usize;
-
-    while ti < t.len() {
-        if pi < p.len() && p[pi] == t[ti] {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_idx = Some(pi);
-            match_idx = ti;
-            pi += 1;
-        } else if let Some(si) = star_idx {
-            pi = si + 1;
-            match_idx += 1;
-            ti = match_idx;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{TransparentMode, TransparentProxyServer};
+    use proxytap_mitm::net_match::{cidr_contains, pac_domain_should_proxy};
+    use std::collections::HashSet;
 
     fn base_snapshot(mode: TransparentMode) -> TransparentRuntimeSnapshot {
         TransparentRuntimeSnapshot {
@@ -569,7 +305,7 @@ mod tests {
             default_proxy_id: None,
             proxies: vec![TransparentProxyServer {
                 id: "corp".to_string(),
-                name: "公司代理".to_string(),
+                name: "Corp Proxy".to_string(),
                 host: "10.9.0.1".to_string(),
                 port: 8080,
                 username: None,
@@ -581,8 +317,6 @@ mod tests {
             rules: Vec::new(),
             mitm: Default::default(),
             mitm_internal_token: None,
-            pac_proxy_domains: Some(vec!["google.com".to_string(), "github.com".to_string()]),
-            pac_direct_domains: Some(vec!["cn.google.com".to_string()]),
         }
     }
 
@@ -858,9 +592,10 @@ mod tests {
 
         let raw = include_str!("../../../tests/fixtures/pac_routing_cases.json");
         let fixture: Fixture = serde_json::from_str(raw).expect("valid fixture json");
+        let proxy_set: HashSet<String> = fixture.proxy_domains.into_iter().collect();
+        let direct_set: HashSet<String> = fixture.direct_domains.into_iter().collect();
         for case in fixture.cases {
-            let actual =
-                pac_should_proxy(&case.host, &fixture.proxy_domains, &fixture.direct_domains);
+            let actual = pac_domain_should_proxy(&case.host, &proxy_set, &direct_set);
             assert_eq!(
                 actual, case.expect_proxy,
                 "matcher mismatch for host {}",
@@ -908,8 +643,6 @@ mod tests {
                 rules: fixture.rules.clone(),
                 mitm: Default::default(),
                 mitm_internal_token: None,
-                pac_proxy_domains: Some(vec!["google.com".to_string()]),
-                pac_direct_domains: Some(vec!["cn.google.com".to_string()]),
             };
             let decision = evaluate_flow(
                 &snap,

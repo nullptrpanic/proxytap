@@ -3,7 +3,7 @@ use objc2_service_management::{SMAppService, SMAppServiceStatus};
 use proxytap_logger::{LoggerEntry, info, warn};
 
 use crate::xpc::send_request;
-use crate::{DAEMON_PLIST_NAME, DaemonMode, DaemonRequest, SysProxyError};
+use crate::{DAEMON_PLIST_NAME, DaemonErrorCode, DaemonMode, DaemonRequest, SysProxyError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DaemonStatus {
@@ -96,8 +96,9 @@ impl SysProxyClient {
         if resp.ok {
             Ok(())
         } else {
-            Err(SysProxyError::SystemConfiguration(
-                resp.error.unwrap_or_else(|| "应用 PAC 失败".to_string()),
+            Err(SysProxyError::from_response(
+                resp,
+                DaemonErrorCode::ApplyPacFailed,
             ))
         }
     }
@@ -113,8 +114,9 @@ impl SysProxyClient {
         if resp.ok {
             Ok(())
         } else {
-            Err(SysProxyError::SystemConfiguration(
-                resp.error.unwrap_or_else(|| "应用全局代理失败".to_string()),
+            Err(SysProxyError::from_response(
+                resp,
+                DaemonErrorCode::ApplyGlobalFailed,
             ))
         }
     }
@@ -124,8 +126,9 @@ impl SysProxyClient {
         if resp.ok {
             Ok(())
         } else {
-            Err(SysProxyError::SystemConfiguration(
-                resp.error.unwrap_or_else(|| "清除系统代理失败".to_string()),
+            Err(SysProxyError::from_response(
+                resp,
+                DaemonErrorCode::ClearSystemProxyFailed,
             ))
         }
     }

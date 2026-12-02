@@ -1,18 +1,18 @@
 use thiserror::Error;
 
 use crate::bridge;
-use crate::model::{TransparentRuntimeSnapshot, TransparentStatus};
+use crate::model::{TransparentBridgeError, TransparentRuntimeSnapshot, TransparentStatus};
 
 #[derive(Debug, Error)]
 pub enum TransparentError {
-    #[error("请先将 ProxyTap.app 移动到「/Applications（应用程序）」目录后再启用透明代理")]
+    #[error("ProxyTap.app must be moved to /Applications before enabling Transparent Proxy")]
     NotInApplications,
-    #[error("请在「系统设置 → 登录项与扩展 → 网络扩展」中批准 ProxyTap 系统扩展，然后重新开启")]
+    #[error("ProxyTap Network Extension requires approval in System Settings")]
     NeedsApproval,
-    #[error("透明代理配置序列化失败：{0}")]
+    #[error("failed to serialize transparent proxy configuration: {0}")]
     Serialization(#[from] serde_json::Error),
-    #[error("透明代理操作失败：{0}")]
-    Bridge(String),
+    #[error("transparent proxy bridge failed: {0}")]
+    Bridge(TransparentBridgeError),
 }
 
 pub trait TransparentProxyBackend: Send + Sync {

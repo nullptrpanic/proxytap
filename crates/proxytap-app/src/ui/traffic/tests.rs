@@ -1,0 +1,169 @@
+use std::collections::HashSet;
+
+use proxytap_traffic::{HeaderRewriteRecord, TrafficRewriteOp};
+use proxytap_tray::AppLanguage;
+
+use super::kv_panel::{diagnose_traffic_error, match_header_rewrite_annotations};
+use super::{HttpConnFilter, scroll_offset_is_at_latest};
+
+#[test]
+fn scroll_offset_is_at_latest_pauses_when_scrolled_away_from_edge() {
+    assert!(scroll_offset_is_at_latest(0.0, 0.0, true));
+    assert!(scroll_offset_is_at_latest(2.0, 500.0, true));
+    assert!(!scroll_offset_is_at_latest(48.0, 500.0, true));
+    assert!(scroll_offset_is_at_latest(498.0, 500.0, false));
+    assert!(!scroll_offset_is_at_latest(300.0, 500.0, false));
+}
+
+#[test]
+fn http_conn_filter_matches_single_and_group_connections() {
+    let single = HttpConnFilter::Single(42);
+    assert!(single.matches(42));
+    assert!(!single.matches(43));
+    assert_eq!(single.chip_label(), "TCP #42 ×");
+
+    let group = HttpConnFilter::Group {
+        label: "104.18.32.47:443".to_string(),
+        conn_ids: HashSet::from([10, 12, 15]),
+    };
+    assert!(group.matches(12));
+    assert!(!group.matches(99));
+    assert_eq!(group.chip_label(), "104.18.32.47:443 ×");
+}
+
+#[test]
+fn match_header_rewrite_annotations_tags_set_append_and_removed_accurately() {
+    let rows = vec![
+        ("host".to_string(), "api.example.com".to_string()),
+        ("x-env".to_string(), "staging".to_string()),
+        ("x-lgw-os-type".to_string(), "0".to_string()),
+        ("set-cookie".to_string(), "orig=1".to_string()),
+        ("set-cookie".to_string(), "canary=1".to_string()),
+    ];
+    let changes = vec![
+        HeaderRewriteRecord {
+            name: "X-Env".to_string(),
+            op: TrafficRewriteOp::Set,
+            value: Some("staging".to_string()),
+            old_value: Some("prod".to_string()),
+        },
+        HeaderRewriteRecord {
+            name: "x-lgw-os-type".to_string(),
+            op: TrafficRewriteOp::Replace,
+            value: Some("0".to_string()),
+            old_value: Some("2".to_string()),
+        },
+        HeaderRewriteRecord {
+            name: "Set-Cookie".to_string(),
+            op: TrafficRewriteOp::Append,
+            value: Some("canary=1".to_string()),
+            old_value: None,
+        },
+        HeaderRewriteRecord {
+            name: "X-Fingerprint".to_string(),
+            op: TrafficRewriteOp::Remove,
+            value: None,
+            old_value: Some("fp-999".to_string()),
+        },
+    ];
+
+    let (badges, removed) = match_header_rewrite_annotations(&rows, &changes);
+    assert_eq!(badges[0], None);
+    assert_eq!(
+        badges[1],
+        Some((TrafficRewriteOp::Set, Some("prod".to_string())))
+    );
+    assert_eq!(
+        badges[2],
+        Some((TrafficRewriteOp::Replace, Some("2".to_string())))
+    );
+    assert_eq!(badges[3], None); // Original Set-Cookie remains untagged!
+    assert_eq!(badges[4], Some((TrafficRewriteOp::Append, None)));
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0].name, "X-Fingerprint");
+    assert_eq!(removed[0].old_value.as_deref(), Some("fp-999"));
+
+    // Append followed by Set on the same header must NOT leave a stale Append badge!
+    let rows2 = vec![("x-tag".to_string(), "v1".to_string())];
+    let changes2 = vec![
+        HeaderRewriteRecord {
+            name: "X-Tag".to_string(),
+            op: TrafficRewriteOp::Append,
+            value: Some("v1".to_string()),
+            old_value: None,
+        },
+        HeaderRewriteRecord {
+            name: "X-Tag".to_string(),
+            op: TrafficRewriteOp::Set,
+            value: Some("v1".to_string()),
+            old_value: Some("orig, v1".to_string()),
+        },
+    ];
+    let (badges2, _) = match_header_rewrite_annotations(&rows2, &changes2);
+    assert_eq!(
+        badges2[0],
+        Some((TrafficRewriteOp::Set, Some("orig, v1".to_string())))
+    );
+}
+
+#[test]
+fn diagnose_traffic_error_gives_actionable_hint_for_common_network_failures() {
+    let zh_down = diagnose_traffic_error(
+        "downstream TLS handshake failed for chatgpt.com: tls handshake eof",
+        AppLanguage::Zh,
+    )
+    .expect("downstream TLS error must produce Chinese hint");
+    assert!(zh_down.contains("NODE_USE_SYSTEM_CA"));
+
+    let en_up = diagnose_traffic_error(
+        "upstream TLS handshake failed for example.com: invalid peer certificate",
+        AppLanguage::En,
+    )
+    .expect("upstream TLS error must produce English hint");
+    assert!(en_up.contains("Upstream TLS handshake failed"));
+
+    let ss = diagnose_traffic_error(
+        "shadowsocks connect to example.com:443 failed: connection refused",
+        AppLanguage::Zh,
+    )
+    .expect("Shadowsocks failure must produce hint");
+    assert!(ss.contains("Shadowsocks"));
+
+    let dns = diagnose_traffic_error(
+        "failed to resolve upstream HTTP proxy proxy.local:8080",
+        AppLanguage::Zh,
+    )
+    .expect("upstream proxy / DNS error must produce hint");
+    assert!(!dns.is_empty());
+
+    let pure_dns = diagnose_traffic_error(
+            "direct connect to nope.invalid:443 failed: failed to lookup address information: nodename nor servname provided",
+            AppLanguage::Zh,
+        )
+        .expect("DNS lookup failure must produce DNS hint");
+    assert!(pure_dns.contains("DNS"));
+
+    let refused = diagnose_traffic_error(
+        "direct connect to 127.0.0.1:9999 failed: Connection refused (os error 61)",
+        AppLanguage::Zh,
+    )
+    .expect("connection refused must produce hint");
+    assert!(refused.contains("拒绝"));
+
+    let timeout = diagnose_traffic_error(
+        "upstream HTTP/2 handshake failed: timed out",
+        AppLanguage::Zh,
+    )
+    .expect("upstream HTTP/2 error must produce hint");
+    assert!(timeout.contains("HTTP"));
+
+    let reset = diagnose_traffic_error("connection reset by peer", AppLanguage::Zh)
+        .expect("connection reset must produce hint");
+    assert!(reset.contains("重置"));
+
+    let body = diagnose_traffic_error("response body error: unexpected EOF", AppLanguage::Zh)
+        .expect("response body error must produce hint");
+    assert!(body.contains("响应体"));
+
+    assert!(diagnose_traffic_error("plain tcp reset", AppLanguage::En).is_none());
+}

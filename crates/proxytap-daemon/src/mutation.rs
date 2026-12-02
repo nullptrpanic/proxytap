@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{DaemonMode, DaemonRequest, GLOBAL_EXCEPTIONS, SysProxyError};
+use crate::{DaemonErrorCode, DaemonMode, DaemonRequest, GLOBAL_EXCEPTIONS, SysProxyError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProxyValue {
@@ -36,7 +36,7 @@ pub fn build_patch(req: &DaemonRequest) -> Result<ProxyPatch, SysProxyError> {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| SysProxyError::InvalidRequest("缺少 PAC 地址".to_string()))?;
+                .ok_or_else(|| SysProxyError::invalid_request(DaemonErrorCode::MissingPacUrl))?;
             patch
                 .set
                 .insert("ProxyAutoConfigEnable".to_string(), ProxyValue::Int(1));
@@ -65,8 +65,8 @@ pub fn build_patch(req: &DaemonRequest) -> Result<ProxyPatch, SysProxyError> {
             ..
         } => {
             if *http_port == 0 {
-                return Err(SysProxyError::InvalidRequest(
-                    "HTTP 端口不能为 0".to_string(),
+                return Err(SysProxyError::invalid_request(
+                    DaemonErrorCode::ZeroHttpPort,
                 ));
             }
             let host = normalize_connect_host(http_host);
@@ -123,8 +123,8 @@ pub fn build_patch(req: &DaemonRequest) -> Result<ProxyPatch, SysProxyError> {
             ]);
         }
         DaemonRequest::Version => {
-            return Err(SysProxyError::InvalidRequest(
-                "Version 请求不产生系统代理变更".to_string(),
+            return Err(SysProxyError::invalid_request(
+                DaemonErrorCode::VersionNoMutation,
             ));
         }
     }

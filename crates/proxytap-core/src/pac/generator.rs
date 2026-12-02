@@ -112,12 +112,20 @@ pub fn generate_pac_with_mitm(
 }
 
 function mitmStripIpLiteral(s) {
-  var t = s;
+  var t = s.replace(/^\s+|\s+$/g, "");
   if (t.length >= 2 && t.charAt(0) === "[" && t.charAt(t.length - 1) === "]") {
     t = t.slice(1, -1);
   }
   var pct = t.indexOf("%");
   if (pct !== -1) t = t.slice(0, pct);
+  return t;
+}
+
+function mitmNormalizeHost(s) {
+  var t = mitmStripIpLiteral(s).toLowerCase();
+  while (t.length > 0 && t.charAt(t.length - 1) === ".") {
+    t = t.slice(0, -1);
+  }
   return t;
 }
 
@@ -173,6 +181,14 @@ function mitmParseIPv6(s) {
   return out;
 }
 
+function mitmExtractMappedIPv4(ip6) {
+  if (!ip6 || ip6.length !== 8) return null;
+  if (ip6[0] === 0 && ip6[1] === 0 && ip6[2] === 0 && ip6[3] === 0 && ip6[4] === 0 && ip6[5] === 0xffff) {
+    return (((ip6[6] << 16) | ip6[7]) >>> 0);
+  }
+  return null;
+}
+
 function mitmIPv6Compare(a, b) {
   for (var i = 0; i < 8; i++) {
     if (a[i] < b[i]) return -1;
@@ -199,21 +215,27 @@ function mitmHostMatches(hosts, h) {
   if (!hosts || hosts.length === 0) return true;
   var ip4 = mitmParseIPv4(h);
   var ip6 = ip4 === null ? mitmParseIPv6(h) : null;
+  var effectiveIp4 = ip4 !== null ? ip4 : (ip6 !== null ? mitmExtractMappedIPv4(ip6) : null);
   for (var i = 0; i < hosts.length; i++) {
-    var pat = hosts[i];
+    var pat = hosts[i].replace(/^\s+|\s+$/g, "");
     if (!pat || pat === "*") return true;
     if (pat.indexOf("/") !== -1) {
       var cp = pat.split("/");
-      var pfx = parseInt(cp[1], 10);
-      if (ip4 !== null) {
-        var net4 = mitmParseIPv4(cp[0]);
-        if (net4 !== null && pfx >= 0 && pfx <= 32) {
-          var mask = pfx === 0 ? 0 : (0xffffffff << (32 - pfx)) >>> 0;
-          if (((ip4 & mask) >>> 0) === ((net4 & mask) >>> 0)) return true;
+      if (cp.length === 2) {
+        var pfxStr = cp[1].replace(/^\s+|\s+$/g, "");
+        if (/^\d+$/.test(pfxStr)) {
+          var pfx = parseInt(pfxStr, 10);
+          var net4 = mitmParseIPv4(cp[0]);
+          if (net4 !== null) {
+            if (effectiveIp4 !== null && pfx >= 0 && pfx <= 32) {
+              var mask = pfx === 0 ? 0 : (0xffffffff << (32 - pfx)) >>> 0;
+              if (((effectiveIp4 & mask) >>> 0) === ((net4 & mask) >>> 0)) return true;
+            }
+          } else if (ip6 !== null) {
+            var net6 = mitmParseIPv6(cp[0]);
+            if (net6 !== null && mitmIPv6CidrMatch(ip6, net6, pfx)) return true;
+          }
         }
-      } else if (ip6 !== null) {
-        var net6 = mitmParseIPv6(cp[0]);
-        if (net6 !== null && mitmIPv6CidrMatch(ip6, net6, pfx)) return true;
       }
       continue;
     }
@@ -221,33 +243,38 @@ function mitmHostMatches(hosts, h) {
     if (dash !== -1) {
       var leftPat = pat.slice(0, dash);
       var rightPat = pat.slice(dash + 1);
-      var a4 = mitmParseIPv4(leftPat);
-      var b4 = mitmParseIPv4(rightPat);
-      if (a4 !== null && b4 !== null) {
-        if (ip4 !== null && a4 <= b4 && ip4 >= a4 && ip4 <= b4) return true;
-        continue;
-      }
-      var a6 = mitmParseIPv6(leftPat);
-      var b6 = mitmParseIPv6(rightPat);
-      if (a6 !== null && b6 !== null) {
-        if (ip6 !== null && mitmIPv6Compare(a6, b6) <= 0 &&
-            mitmIPv6Compare(ip6, a6) >= 0 && mitmIPv6Compare(ip6, b6) <= 0) {
-          return true;
+      if (rightPat.indexOf("-") === -1) {
+        var a4 = mitmParseIPv4(leftPat);
+        var b4 = mitmParseIPv4(rightPat);
+        if (a4 !== null && b4 !== null) {
+          if (effectiveIp4 !== null && a4 <= b4 && effectiveIp4 >= a4 && effectiveIp4 <= b4) return true;
+          continue;
         }
-        continue;
+        var a6 = mitmParseIPv6(leftPat);
+        var b6 = mitmParseIPv6(rightPat);
+        if (a6 !== null && b6 !== null) {
+          if (ip6 !== null && mitmIPv6Compare(a6, b6) <= 0 &&
+              mitmIPv6Compare(ip6, a6) >= 0 && mitmIPv6Compare(ip6, b6) <= 0) {
+            return true;
+          }
+          continue;
+        }
       }
     }
     var pat4 = mitmParseIPv4(pat);
     if (pat4 !== null) {
-      if (ip4 !== null && ip4 === pat4) return true;
+      if (effectiveIp4 !== null && effectiveIp4 === pat4) return true;
       continue;
     }
     var pat6 = mitmParseIPv6(pat);
     if (pat6 !== null) {
       if (ip6 !== null && mitmIPv6Compare(ip6, pat6) === 0) return true;
+      var patMapped4 = mitmExtractMappedIPv4(pat6);
+      if (ip4 !== null && patMapped4 !== null && ip4 === patMapped4) return true;
       continue;
     }
-    if (mitmWildcardMatch(pat, h)) return true;
+    var normPat = mitmNormalizeHost(pat);
+    if (normPat && mitmWildcardMatch(normPat, h)) return true;
   }
   return false;
 }

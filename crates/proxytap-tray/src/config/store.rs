@@ -16,9 +16,9 @@ static STORE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
-    #[error("读写配置文件失败：{0}")]
+    #[error("failed to read or write config file: {0}")]
     Io(#[from] std::io::Error),
-    #[error("序列化配置失败：{0}")]
+    #[error("failed to serialize config: {0}")]
     Serialize(#[from] serde_json::Error),
 }
 
@@ -81,7 +81,13 @@ impl ConfigStore {
                 }
                 // 2) Older `transparent.mitm_enabled` without top-level `mitm` -> migrate enabled flag.
                 let has_mitm_key = raw_obj.as_ref().and_then(|v| v.get("mitm")).is_some();
-                if !has_mitm_key && cfg.transparent.mitm_enabled {
+                let legacy_tp_mitm_enabled = raw_obj
+                    .as_ref()
+                    .and_then(|v| v.get("transparent"))
+                    .and_then(|t| t.get("mitm_enabled"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if !has_mitm_key && legacy_tp_mitm_enabled {
                     cfg.mitm.enabled = true;
                 }
                 // 3) Upgrade older configs that had empty MITM rules (before starter rules existed)

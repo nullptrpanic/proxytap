@@ -2,6 +2,7 @@
 
 mod entry;
 mod file_sink;
+mod tailer;
 use chrono::Local;
 pub use entry::*;
 pub use file_sink::*;
@@ -13,6 +14,7 @@ use serde::{Serialize, Serializer};
 use std::io;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
+pub use tailer::*;
 
 const ENTRY_KEY: &str = "entry";
 

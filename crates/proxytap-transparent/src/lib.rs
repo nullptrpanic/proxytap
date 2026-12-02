@@ -19,7 +19,7 @@ pub use matcher::{
     is_builtin_bypass_host, split_rule_tokens, validate_app_token,
 };
 pub use model::{
-    ResolvedProxyEndpoint, TransparentAction, TransparentConfig, TransparentMode,
-    TransparentProxyServer, TransparentRule, TransparentRuntimeSnapshot, TransparentStatus,
-    is_valid_proxy_host,
+    ResolvedProxyEndpoint, TransparentAction, TransparentBridgeError, TransparentBridgeErrorCode,
+    TransparentConfig, TransparentMode, TransparentProxyServer, TransparentRule,
+    TransparentRuntimeSnapshot, TransparentStatus, is_valid_proxy_host,
 };

@@ -245,8 +245,29 @@ impl ServersView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.saving {
+            cx.notify();
+            return;
+        }
         if !self.has_unsaved_changes(cx) {
-            self.reload_from_controller(window, cx);
+            let cfg = self.controller.config();
+            let next_drafts: Vec<ServerDraft> = cfg
+                .servers
+                .into_iter()
+                .map(ServerDraft::from_config)
+                .collect();
+            let next_selected_id = cfg
+                .selected_server
+                .as_deref()
+                .and_then(|id| next_drafts.iter().find(|s| s.id == id))
+                .or_else(|| next_drafts.first())
+                .map(|s| s.id.clone());
+            if next_drafts != self.baseline_drafts || next_selected_id != self.baseline_selected_id
+            {
+                self.reload_from_controller(window, cx);
+            } else {
+                cx.notify();
+            }
             return;
         }
         self.flush_inputs_into_selected(cx);
@@ -260,13 +281,11 @@ impl ServersView {
                 added_any = true;
             }
         }
-        if added_any {
-            if self.selected_idx.is_none() && !self.drafts.is_empty() {
-                self.selected_idx = Some(0);
-                self.load_selected_into_inputs(window, cx);
-            }
-            cx.notify();
+        if added_any && self.selected_idx.is_none() && !self.drafts.is_empty() {
+            self.selected_idx = Some(0);
+            self.load_selected_into_inputs(window, cx);
         }
+        cx.notify();
     }
 
     fn flush_inputs_into_selected(&mut self, cx: &App) {

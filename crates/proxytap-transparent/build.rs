@@ -1,8 +1,10 @@
 fn main() {
     #[cfg(target_os = "macos")]
     {
+        println!("cargo:rerun-if-changed=objc/TransparentBridge.h");
         println!("cargo:rerun-if-changed=objc/TransparentBridge.m");
         cc::Build::new()
+            .include("objc")
             .file("objc/TransparentBridge.m")
             .flag("-fobjc-arc")
             .flag("-Wall")

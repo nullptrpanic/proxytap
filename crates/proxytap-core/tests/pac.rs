@@ -536,7 +536,10 @@ async fn fetch_gfwlist_rejects_oversized_response() {
     let err = fetch_gfwlist(&format!("http://{addr}/huge"), None)
         .await
         .expect_err("oversized gfwlist must be rejected");
-    assert!(err.to_string().contains("体积"), "unexpected err: {err}");
+    assert!(
+        matches!(err, proxytap_core::pac::PacError::ResponseTooLarge { .. }),
+        "unexpected err: {err}"
+    );
     task.abort();
 }
 
@@ -592,4 +595,74 @@ fn generate_pac_handles_ipv6_loopback_and_domains_starting_with_127_or_169_254()
             "PROXY localhost:1087; DIRECT", // google.com uses localhost:1087
         ]
     );
+}
+
+#[test]
+fn generate_pac_with_mitm_matches_rust_on_ipv4_mapped_ipv6_trailing_dots_and_multi_dash() {
+    let compiled = compile_rules("", "");
+    let mitm = proxytap_mitm::MitmConfig {
+        enabled: true,
+        rules: vec![proxytap_mitm::MitmRule {
+            id: "parity".to_string(),
+            name: "Parity edge cases".to_string(),
+            enabled: true,
+            apps: Vec::new(),
+            hosts: vec![
+                "1.2.3.0/24".to_string(),
+                "10.20.0.1-10.20.0.5".to_string(),
+                "8.8.4.4".to_string(),
+                "*.example.com.".to_string(),
+                "my-multi-dash-host.org".to_string(),
+                "1.2.3.0/24/8".to_string(),
+                "9.9.9.1-9.9.9.2-extra".to_string(),
+                ".".to_string(),
+            ],
+            action: proxytap_mitm::MitmRuleAction::Decrypt,
+            header_rewrites: Vec::new(),
+        }],
+        rules_initialized: true,
+    };
+    let pac = generate_pac_with_mitm(&compiled, Some(&mitm), "127.0.0.1", 1087);
+
+    let hosts = [
+        "[::ffff:1.2.3.99]",
+        "::ffff:10.20.0.3",
+        "::ffff:8.8.4.4",
+        "::ffff:1.2.4.1",
+        "api.example.com.",
+        "api.example.com",
+        "my-multi-dash-host.org",
+        "9.9.9.1",
+        "9.9.9.1-9.9.9.2-extra",
+        "unmatched.example",
+    ];
+    let js_calls: Vec<String> = hosts
+        .iter()
+        .map(|h| format!("FindProxyForURL('https://{h}/', '{h}')"))
+        .collect();
+    let script = format!("{pac}\nJSON.stringify([{}]);\n", js_calls.join(", "));
+    let output = Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", &script])
+        .output()
+        .expect("osascript runs on macOS");
+    assert!(
+        output.status.success(),
+        "osascript failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let results: Vec<String> =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).unwrap();
+
+    for (host, actual) in hosts.iter().zip(results.iter()) {
+        let rust_decrypt = proxytap_mitm::evaluate_mitm_for_pac_host(&mitm, host);
+        let expected = if rust_decrypt {
+            "PROXY 127.0.0.1:1087; DIRECT"
+        } else {
+            "DIRECT"
+        };
+        assert_eq!(
+            actual, expected,
+            "PAC JS / Rust mismatch for host '{host}' (rust_decrypt={rust_decrypt})"
+        );
+    }
 }

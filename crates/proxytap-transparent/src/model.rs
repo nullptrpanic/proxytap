@@ -66,8 +66,6 @@ pub struct TransparentConfig {
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
-    pub mitm_enabled: bool,
-    #[serde(default)]
     pub default_action: TransparentAction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_proxy_id: Option<String>,
@@ -109,7 +107,7 @@ impl TransparentConfig {
 
         ResolvedProxyEndpoint {
             id: None,
-            name: "本地 ProxyTap HTTP 代理".to_string(),
+            name: "Local ProxyTap HTTP Proxy".to_string(),
             host: local_http_host.trim().to_string(),
             port: local_http_port,
             username: None,
@@ -132,10 +130,67 @@ pub struct ResolvedProxyEndpoint {
 
 impl ResolvedProxyEndpoint {
     pub fn display_address(&self) -> String {
-        if self.host.contains(':') && !self.host.starts_with('[') {
-            format!("[{}]:{}", self.host, self.port)
-        } else {
-            format!("{}:{}", self.host, self.port)
+        proxytap_mitm::net_match::format_host_port(&self.host, self.port)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransparentBridgeErrorCode {
+    Unknown,
+    ActivateTimeout,
+    ActivateFailed,
+    LoadConfigTimeout,
+    LoadConfigFailed,
+    PermissionDenied,
+    SavePrefsTimeout,
+    SavePrefsFailed,
+    ReloadPrefsTimeout,
+    ReloadPrefsFailed,
+    SyncTimeout,
+    SyncNoAck,
+    SyncInvalidResponse,
+    SyncRejected,
+    SyncFailed,
+    EmptyConfig,
+    InvalidUtf8,
+    NulByte,
+    StartTunnelFailed,
+    TunnelDisconnected,
+    StopUnhealthyTimeout,
+    WaitDisconnectTimeout,
+    NotConfigured,
+    NotConnected,
+    StopTimeout,
+    NeedsApproval,
+    NotInApplications,
+    NotReady,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransparentBridgeError {
+    pub code: TransparentBridgeErrorCode,
+    pub detail: Option<String>,
+}
+
+impl TransparentBridgeError {
+    pub fn new(code: TransparentBridgeErrorCode) -> Self {
+        Self { code, detail: None }
+    }
+
+    pub fn with_detail(code: TransparentBridgeErrorCode, detail: impl Into<String>) -> Self {
+        let d = detail.into();
+        Self {
+            code,
+            detail: (!d.trim().is_empty()).then_some(d),
+        }
+    }
+}
+
+impl std::fmt::Display for TransparentBridgeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.detail.as_deref() {
+            Some(detail) => write!(f, "{:?}: {detail}", self.code),
+            None => write!(f, "{:?}", self.code),
         }
     }
 }
@@ -148,25 +203,11 @@ pub enum TransparentStatus {
     Stopped,
     Starting,
     Running,
-    Error(String),
+    Error(TransparentBridgeError),
 }
 
-impl TransparentStatus {
-    pub fn badge_label(&self) -> &'static str {
-        match self {
-            TransparentStatus::NotInApplications => "需移至 /Applications",
-            TransparentStatus::NotInstalled => "未安装扩展",
-            TransparentStatus::NeedsApproval => "等待系统批准",
-            TransparentStatus::Stopped => "已停止",
-            TransparentStatus::Starting => "启动中",
-            TransparentStatus::Running => "运行中",
-            TransparentStatus::Error(_) => "状态异常",
-        }
-    }
-}
-
-/// Wire JSON snapshot sent to `NETransparentProxyProvider` via `startVPNTunnel` options,
-/// `providerConfiguration`, and `sendProviderMessage`.
+/// Wire JSON snapshot sent to `NETransparentProxyProvider` via `startVPNTunnel` options
+/// and `sendProviderMessage` (in memory only — never persisted to `providerConfiguration`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransparentRuntimeSnapshot {
     pub cmd: String,
@@ -193,17 +234,12 @@ pub struct TransparentRuntimeSnapshot {
     /// NetworkExtension attaches `X-ProxyTap-App` / `X-ProxyTap-Route` headers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mitm_internal_token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pac_proxy_domains: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pac_direct_domains: Option<Vec<String>>,
 }
 
 impl TransparentRuntimeSnapshot {
     pub fn resolve_proxy(&self, proxy_id: Option<&str>) -> ResolvedProxyEndpoint {
         let cfg = TransparentConfig {
             enabled: self.proxy_active,
-            mitm_enabled: self.mitm.enabled,
             default_action: self.default_action,
             default_proxy_id: self.default_proxy_id.clone(),
             proxies: self.proxies.clone(),
@@ -229,7 +265,6 @@ mod tests {
     fn default_config_is_disabled_and_empty() {
         let cfg: TransparentConfig = serde_json::from_str("{}").expect("deserialize empty object");
         assert!(!cfg.enabled);
-        assert!(!cfg.mitm_enabled);
         assert!(cfg.default_proxy_id.is_none());
         assert!(cfg.proxies.is_empty());
         assert!(cfg.rules.is_empty());
@@ -252,12 +287,11 @@ mod tests {
     fn resolve_proxy_supports_custom_and_dangling_id_fallback() {
         let cfg = TransparentConfig {
             enabled: true,
-            mitm_enabled: false,
             default_action: TransparentAction::Proxy,
             default_proxy_id: Some("corp".to_string()),
             proxies: vec![TransparentProxyServer {
                 id: "corp".to_string(),
-                name: "公司代理".to_string(),
+                name: "Corp Proxy".to_string(),
                 host: "10.0.0.5".to_string(),
                 port: 8080,
                 username: Some("alice".to_string()),

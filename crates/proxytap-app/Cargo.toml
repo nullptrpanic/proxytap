@@ -7,6 +7,7 @@ edition = { workspace = true }
 async-channel = { workspace = true }
 chrono = { workspace = true }
 gpui-kit = { workspace = true }
+libc = { workspace = true }
 objc2 = { workspace = true }
 objc2-app-kit = { workspace = true }
 objc2-foundation = { workspace = true }

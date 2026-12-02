@@ -16,7 +16,7 @@ use crate::platform::{
 };
 
 use super::SharedController;
-use super::i18n::{format_controller_error, format_transparent_detail};
+use super::i18n::{format_controller_error, format_transparent_bridge_error};
 use super::window_shell::close_window_deferred;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,9 +278,11 @@ impl AlertView {
                     Ok(TransparentStatus::NotInApplications) => {
                         this.set_kind(AlertKind::NotInApplications, window, cx);
                     }
-                    Ok(TransparentStatus::Error(err_msg)) => {
+                    Ok(TransparentStatus::Error(err)) => {
                         this.set_kind(
-                            AlertKind::transparent_error(format_transparent_detail(lang, &err_msg)),
+                            AlertKind::transparent_error(format_transparent_bridge_error(
+                                lang, &err,
+                            )),
                             window,
                             cx,
                         );

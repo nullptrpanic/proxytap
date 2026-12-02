@@ -1,4 +1,3 @@
-use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,8 +6,7 @@ use std::time::Duration;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{
-    Copy, Editor, EditorState, FoldRange, HighlightStyleResolver, Input, InputEdit, InputEvent,
-    InputHighlighter, InputState, Rope, SelectAll,
+    Copy, Editor, EditorState, Input, InputEvent, InputState, SelectAll,
 };
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
 use gpui_kit::component::scroll::ScrollbarMode;
@@ -16,13 +14,16 @@ use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableEvent, T
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use proxytap_i18n::{t, tf};
-use proxytap_logger::normalize_log_file;
+use proxytap_logger::{LogPollOutcome, LogTailer, normalize_log_file};
 use proxytap_tray::AppLanguage;
 
-use crate::platform::{LogPollOutcome, LogTailer, show_hud_toast, write_clipboard};
+use crate::platform::{show_hud_toast, write_clipboard};
 
 use super::i18n::format_controller_error;
-use super::theme::{active_tab_bg, json_syntax_colors};
+use super::syntax::{
+    JsonLogHighlighter, compute_json_fold_ranges, has_nested_fold_candidate, pretty_format_json,
+};
+use super::theme::active_tab_bg;
 use super::{NoticeCallback, SharedController};
 
 const MAX_DISPLAY_LOG_ROWS: usize = 500;
@@ -71,11 +72,6 @@ pub struct LogRow {
     pub level: String,
     pub source: String,
     pub is_json: bool,
-}
-
-pub fn pretty_format_json(raw: &str) -> Option<String> {
-    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
-    serde_json::to_string_pretty(&val).ok()
 }
 
 pub fn parse_log_row(line: &str) -> LogRow {
@@ -153,314 +149,6 @@ pub fn parse_log_row(line: &str) -> LogRow {
         source,
         is_json: true,
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JsonTokenKind {
-    Key,
-    String,
-    Number,
-    Keyword,
-    Punctuation,
-    Plain,
-}
-
-/// Tokenizes a single line of JSON (pretty-printed or compact) for syntax highlighting.
-pub fn tokenize_json_line(line: &str) -> Vec<(JsonTokenKind, String)> {
-    let mut tokens = Vec::new();
-    let bytes = line.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-
-    while i < len {
-        let b = bytes[i];
-
-        // Preserve leading / inline whitespace cleanly.
-        if b.is_ascii_whitespace() {
-            let start = i;
-            while i < len && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            tokens.push((JsonTokenKind::Plain, line[start..i].to_string()));
-            continue;
-        }
-
-        // JSON string literal (key if followed by whitespace + ':').
-        if b == b'"' {
-            let start = i;
-            i += 1;
-            let mut escaped = false;
-            while i < len {
-                let c = bytes[i];
-                i += 1;
-                if escaped {
-                    escaped = false;
-                } else if c == b'\\' {
-                    escaped = true;
-                } else if c == b'"' {
-                    break;
-                }
-            }
-            let mut lookahead = i;
-            while lookahead < len && bytes[lookahead].is_ascii_whitespace() {
-                lookahead += 1;
-            }
-            let kind = if lookahead < len && bytes[lookahead] == b':' {
-                JsonTokenKind::Key
-            } else {
-                JsonTokenKind::String
-            };
-            tokens.push((kind, line[start..i].to_string()));
-            continue;
-        }
-
-        // Structural punctuation.
-        if matches!(b, b'{' | b'}' | b'[' | b']' | b':' | b',') {
-            tokens.push((JsonTokenKind::Punctuation, (b as char).to_string()));
-            i += 1;
-            continue;
-        }
-
-        // Number literal.
-        if b == b'-' || b.is_ascii_digit() {
-            let start = i;
-            i += 1;
-            while i < len
-                && (bytes[i].is_ascii_digit()
-                    || matches!(bytes[i], b'.' | b'e' | b'E' | b'+' | b'-'))
-            {
-                i += 1;
-            }
-            tokens.push((JsonTokenKind::Number, line[start..i].to_string()));
-            continue;
-        }
-
-        // Keywords: true / false / null.
-        if line[i..].starts_with("true") && is_token_boundary(bytes, i + 4) {
-            tokens.push((JsonTokenKind::Keyword, "true".to_string()));
-            i += 4;
-            continue;
-        }
-        if line[i..].starts_with("false") && is_token_boundary(bytes, i + 5) {
-            tokens.push((JsonTokenKind::Keyword, "false".to_string()));
-            i += 5;
-            continue;
-        }
-        if line[i..].starts_with("null") && is_token_boundary(bytes, i + 4) {
-            tokens.push((JsonTokenKind::Keyword, "null".to_string()));
-            i += 4;
-            continue;
-        }
-
-        // Fallback plain text run (for non-JSON log lines).
-        let start = i;
-        let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
-        i += ch_len;
-        while i < len
-            && !matches!(
-                bytes[i],
-                b'"' | b'{' | b'}' | b'[' | b']' | b':' | b',' | b' ' | b'\t'
-            )
-        {
-            let step = line[i..].chars().next().map_or(1, char::len_utf8);
-            i += step;
-        }
-        tokens.push((JsonTokenKind::Plain, line[start..i].to_string()));
-    }
-
-    tokens
-}
-
-fn is_token_boundary(bytes: &[u8], pos: usize) -> bool {
-    pos >= bytes.len()
-        || bytes[pos].is_ascii_whitespace()
-        || matches!(bytes[pos], b',' | b'}' | b']' | b':')
-}
-
-/// Lightweight parser-free JSON syntax highlighter feeding `gpui_kit::component::input::Editor`
-/// so the log detail panel provides native drag/double-click/triple-click selection and copying
-/// without pulling in tree-sitter or syntect grammars.
-pub(super) struct JsonLogHighlighter {
-    is_dark: Arc<AtomicBool>,
-    spans: Vec<(Range<usize>, JsonTokenKind)>,
-}
-
-impl JsonLogHighlighter {
-    pub(super) fn new(is_dark: Arc<AtomicBool>) -> Self {
-        Self {
-            is_dark,
-            spans: Vec::new(),
-        }
-    }
-
-    fn reparse(&mut self, full_text: &str) {
-        self.spans.clear();
-        let mut offset = 0usize;
-        for chunk in full_text.split_inclusive('\n') {
-            let line_body = chunk.trim_end_matches(['\r', '\n']);
-            let mut cursor = offset;
-            for (kind, tok) in tokenize_json_line(line_body) {
-                let end = cursor + tok.len();
-                if end > cursor {
-                    self.spans.push((cursor..end, kind));
-                }
-                cursor = end;
-            }
-            let chunk_end = offset + chunk.len();
-            if chunk_end > cursor {
-                self.spans.push((cursor..chunk_end, JsonTokenKind::Plain));
-            }
-            offset = chunk_end;
-        }
-    }
-}
-
-impl InputHighlighter for JsonLogHighlighter {
-    fn language(&self) -> SharedString {
-        "json".into()
-    }
-
-    fn update(
-        &mut self,
-        _edit: Option<InputEdit>,
-        text: &Rope,
-        _folding: bool,
-        _window: &mut Window,
-        _cx: &mut Context<EditorState>,
-    ) {
-        self.reparse(&text.to_string());
-    }
-
-    fn styles(
-        &self,
-        range: &Range<usize>,
-        _resolver: &dyn HighlightStyleResolver,
-    ) -> Vec<(Range<usize>, HighlightStyle)> {
-        if range.start >= range.end {
-            return Vec::new();
-        }
-        let palette = json_syntax_colors(self.is_dark.load(Ordering::Relaxed));
-        let mut runs = Vec::new();
-        let mut cursor = range.start;
-
-        let start_idx = self
-            .spans
-            .partition_point(|(span, _)| span.end <= range.start);
-        for (span, kind) in &self.spans[start_idx..] {
-            if span.start >= range.end {
-                break;
-            }
-            let seg_start = span.start.max(range.start);
-            let seg_end = span.end.min(range.end);
-            if seg_start > cursor {
-                runs.push((cursor..seg_start, HighlightStyle::default()));
-            }
-            if seg_end > seg_start {
-                let style = match kind {
-                    JsonTokenKind::Key => HighlightStyle {
-                        color: Some(palette.key),
-                        ..Default::default()
-                    },
-                    JsonTokenKind::String => HighlightStyle {
-                        color: Some(palette.string),
-                        ..Default::default()
-                    },
-                    JsonTokenKind::Number => HighlightStyle {
-                        color: Some(palette.number),
-                        ..Default::default()
-                    },
-                    JsonTokenKind::Keyword => HighlightStyle {
-                        color: Some(palette.keyword),
-                        ..Default::default()
-                    },
-                    JsonTokenKind::Punctuation => HighlightStyle {
-                        color: Some(palette.punctuation),
-                        ..Default::default()
-                    },
-                    JsonTokenKind::Plain => HighlightStyle::default(),
-                };
-                runs.push((seg_start..seg_end, style));
-                cursor = seg_end;
-            }
-        }
-        if cursor < range.end {
-            runs.push((cursor..range.end, HighlightStyle::default()));
-        }
-        runs
-    }
-
-    fn fold_ranges(&self, text: &Rope) -> Vec<FoldRange> {
-        compute_json_fold_ranges(&text.to_string())
-    }
-}
-
-/// Computes multi-line JSON object (`{ ... }`) and array (`[ ... ]`) fold ranges so
-/// every JSON key with a nested object/array value gets a native fold chevron in the gutter.
-pub(super) fn compute_json_fold_ranges(text: &str) -> Vec<FoldRange> {
-    let mut stack: Vec<(u8, usize)> = Vec::new();
-    let mut by_start: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut line = 0usize;
-
-    for &b in text.as_bytes() {
-        if b == b'\n' {
-            line += 1;
-            continue;
-        }
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_string = true,
-            b'{' | b'[' => stack.push((b, line)),
-            b'}' | b']' => {
-                let expected = if b == b'}' { b'{' } else { b'[' };
-                if let Some(&(open, start_line)) = stack.last()
-                    && open == expected
-                {
-                    stack.pop();
-                    if line > start_line {
-                        // Keep the outermost fold range when multiple brackets open on the same line.
-                        by_start
-                            .entry(start_line)
-                            .and_modify(|end| *end = (*end).max(line))
-                            .or_insert(line);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    by_start
-        .into_iter()
-        .map(|(start, end)| FoldRange::new(start, end))
-        .collect()
-}
-
-/// Returns true when at least one fold candidate sits strictly inside another (e.g. a
-/// nested JSON key object/array inside a root `{ ... }`), so `fold_at_level(2)` collapses
-/// top-level keys while leaving the root brace open.
-pub(super) fn has_nested_fold_candidate(candidates: &[FoldRange]) -> bool {
-    let mut open: Vec<usize> = Vec::new();
-    for c in candidates {
-        while open.last().is_some_and(|&end| end < c.end_line) {
-            open.pop();
-        }
-        if !open.is_empty() {
-            return true;
-        }
-        open.push(c.end_line);
-    }
-    false
 }
 
 struct LogsTableDelegate {
@@ -1411,10 +1099,8 @@ impl Render for LogsView {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        JsonTokenKind, compute_json_fold_ranges, has_nested_fold_candidate, parse_log_row,
-        pretty_format_json, tokenize_json_line,
-    };
+    use super::parse_log_row;
+    use crate::ui::syntax::pretty_format_json;
 
     #[test]
     fn parse_log_row_extracts_structured_fields_and_falls_back_for_plain_text() {
@@ -1444,54 +1130,5 @@ mod tests {
                 .unwrap()
                 .contains("\"gpui-pre-0.3.14/src/window.rs\"")
         );
-    }
-
-    #[test]
-    fn tokenize_json_line_classifies_keys_strings_numbers_keywords_and_punctuation() {
-        let tokens = tokenize_json_line(r#"  "ok": true, "port": 1087, "msg": "hi""#);
-        assert!(
-            tokens
-                .iter()
-                .any(|(k, v)| *k == JsonTokenKind::Key && v == "\"ok\"")
-        );
-        assert!(
-            tokens
-                .iter()
-                .any(|(k, v)| *k == JsonTokenKind::Keyword && v == "true")
-        );
-        assert!(
-            tokens
-                .iter()
-                .any(|(k, v)| *k == JsonTokenKind::Number && v == "1087")
-        );
-        assert!(
-            tokens
-                .iter()
-                .any(|(k, v)| *k == JsonTokenKind::String && v == "\"hi\"")
-        );
-        assert!(
-            tokens
-                .iter()
-                .any(|(k, v)| *k == JsonTokenKind::Punctuation && v == ":")
-        );
-    }
-
-    #[test]
-    fn compute_json_fold_ranges_handles_nested_keys_arrays_and_braces_in_strings() {
-        let json = "{\n  \"msg\": \"literal { not a brace }\",\n  \"tls\": {\n    \"sni\": \"chatgpt.com\",\n    \"groups\": [\n      \"X25519\",\n      \"secp256r1\"\n    ]\n  },\n  \"empty\": {}\n}";
-        let ranges = compute_json_fold_ranges(json);
-        let pairs: Vec<(usize, usize)> =
-            ranges.iter().map(|r| (r.start_line, r.end_line)).collect();
-        assert_eq!(pairs, vec![(0, 10), (2, 8), (4, 7)]);
-        assert!(has_nested_fold_candidate(&ranges));
-
-        let flat = compute_json_fold_ranges("{\n  \"a\": 1,\n  \"b\": 2\n}");
-        assert_eq!(
-            flat.iter()
-                .map(|r| (r.start_line, r.end_line))
-                .collect::<Vec<_>>(),
-            vec![(0, 3)]
-        );
-        assert!(!has_nested_fold_candidate(&flat));
     }
 }

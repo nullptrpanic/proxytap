@@ -19,12 +19,22 @@ pub use updater::fetch_gfwlist;
 
 #[derive(Debug, Error)]
 pub enum PacError {
-    #[error("GFWList Base64 解码失败：{0}")]
+    #[error("GFWList content is empty")]
+    EmptyContent,
+    #[error("failed to decode GFWList Base64: {0}")]
     InvalidBase64(String),
-    #[error("GFWList 内容不是有效的 UTF-8 文本：{0}")]
+    #[error("GFWList content is not valid UTF-8: {0}")]
     InvalidUtf8(String),
-    #[error("启动 PAC 服务失败：{0}")]
+    #[error("failed to start local PAC server: {0}")]
     Io(#[from] std::io::Error),
-    #[error("下载 GFWList 失败：{0}")]
+    #[error("invalid proxy URL for GFWList download: {0}")]
+    InvalidProxyUrl(String),
+    #[error("GFWList download failed with HTTP {0}")]
+    HttpStatus(u16),
+    #[error("GFWList response exceeds size limit ({limit} bytes)")]
+    ResponseTooLarge { actual: Option<u64>, limit: usize },
+    #[error("GFWList update superseded by a newer request")]
+    Superseded,
+    #[error("failed to download GFWList: {0}")]
     Download(String),
 }

@@ -194,6 +194,24 @@ pub struct WsFrame {
     pub truncated: bool,
 }
 
+/// Structured reason describing how a TCP connection's protocol was identified.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProtocolReason {
+    TlsHandshake {
+        version: String,
+    },
+    PlaintextHttp,
+    SshBanner {
+        banner: String,
+    },
+    WellKnownPort {
+        port: u16,
+    },
+    #[default]
+    TcpPassthrough,
+}
+
 /// Snapshot of a single TCP connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TcpConnectionSnapshot {
@@ -215,7 +233,7 @@ pub struct TcpConnectionSnapshot {
     pub sent_bytes: u64,
     pub recv_bytes: u64,
     pub protocol: TcpProtocol,
-    pub protocol_reason: String,
+    pub protocol_reason: ProtocolReason,
     pub route: TrafficRoute,
     pub source: TrafficSource,
     pub process: Option<ProcessInfo>,
@@ -312,9 +330,11 @@ impl HttpRewriteSummary {
     }
 }
 
-/// Snapshot of a single HTTP/1.1, HTTP/2, SSE, or WebSocket exchange (full detail payload).
+/// Shared metadata fields for every HTTP/1.1, HTTP/2, SSE, or WebSocket exchange, flattened
+/// transparently into both `HttpExchangeSnapshot` (full detail) and `HttpExchangeSummary`
+/// (list view) so neither JSON serialization nor field access duplicates these 25 fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HttpExchangeSnapshot {
+pub struct HttpExchangeMeta {
     pub id: u64,
     pub conn_id: u64,
     pub stream_id: Option<u32>,
@@ -337,69 +357,16 @@ pub struct HttpExchangeSnapshot {
     pub ended_at_ms: Option<i64>,
     pub req_bytes: u64,
     pub resp_bytes: u64,
-    pub resp_wire_bytes: u64,
     pub content_type: Option<String>,
     pub content_encoding: Option<String>,
     pub route: TrafficRoute,
     pub source: TrafficSource,
     pub process: Option<ProcessInfo>,
-    pub request_headers: Vec<(String, String)>,
-    pub request_body: Vec<u8>,
-    pub request_body_truncated: bool,
-    pub response_headers: Vec<(String, String)>,
-    #[serde(default)]
-    pub headers_truncated: bool,
-    /// Decompressed response body when `content_encoding` is gzip/deflate/br, else raw bytes.
-    pub response_body: Vec<u8>,
-    pub response_body_truncated: bool,
-    pub response_decompressed: bool,
-    pub sse_events: Vec<SseEvent>,
-    pub sse_truncated: bool,
-    pub ws_frames: Vec<WsFrame>,
-    pub ws_truncated: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rewrite: Option<HttpRewriteSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
-/// Lightweight summary of an HTTP/SSE/WebSocket exchange for list & domain-tree rendering
-/// without cloning request/response bodies, headers, SSE events, or WebSocket frames.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HttpExchangeSummary {
-    pub id: u64,
-    pub conn_id: u64,
-    pub stream_id: Option<u32>,
-    pub kind: HttpKind,
-    pub method: String,
-    pub scheme: String,
-    pub host: String,
-    pub port: u16,
-    pub path: String,
-    pub protocol: String,
-    pub status: Option<u16>,
-    pub status_text: String,
-    pub active: bool,
-    pub incomplete: bool,
-    pub started_at_ms: i64,
-    pub ttfb_ms: Option<u64>,
-    pub ended_at_ms: Option<i64>,
-    pub req_bytes: u64,
-    pub resp_bytes: u64,
-    pub content_type: Option<String>,
-    pub content_encoding: Option<String>,
-    pub route: TrafficRoute,
-    pub source: TrafficSource,
-    pub process: Option<ProcessInfo>,
-    pub sse_event_count: usize,
-    pub ws_frame_count: usize,
-    #[serde(default)]
-    pub rewrite_count: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-impl HttpExchangeSummary {
+impl HttpExchangeMeta {
     pub fn origin(&self) -> String {
         format_origin(&self.scheme, &self.host, self.port)
     }
@@ -424,6 +391,70 @@ impl HttpExchangeSummary {
     /// Returns `true` for 4xx/5xx responses, explicit proxy/TLS errors, or aborted/incomplete exchanges.
     pub fn has_error(&self) -> bool {
         self.has_network_error() || self.status.is_some_and(|s| s >= 400)
+    }
+}
+
+/// Snapshot of a single HTTP/1.1, HTTP/2, SSE, or WebSocket exchange (full detail payload).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpExchangeSnapshot {
+    #[serde(flatten)]
+    pub meta: HttpExchangeMeta,
+    pub resp_wire_bytes: u64,
+    pub request_headers: Vec<(String, String)>,
+    pub request_body: Vec<u8>,
+    pub request_body_truncated: bool,
+    pub response_headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub headers_truncated: bool,
+    /// Decompressed response body when `content_encoding` is gzip/deflate/br, else raw bytes.
+    pub response_body: Vec<u8>,
+    pub response_body_truncated: bool,
+    pub response_decompressed: bool,
+    pub sse_events: Vec<SseEvent>,
+    pub sse_truncated: bool,
+    pub ws_frames: Vec<WsFrame>,
+    pub ws_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewrite: Option<HttpRewriteSummary>,
+}
+
+impl std::ops::Deref for HttpExchangeSnapshot {
+    type Target = HttpExchangeMeta;
+
+    fn deref(&self) -> &Self::Target {
+        &self.meta
+    }
+}
+
+impl std::ops::DerefMut for HttpExchangeSnapshot {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.meta
+    }
+}
+
+/// Lightweight summary of an HTTP/SSE/WebSocket exchange for list & domain-tree rendering
+/// without cloning request/response bodies, headers, SSE events, or WebSocket frames.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpExchangeSummary {
+    #[serde(flatten)]
+    pub meta: HttpExchangeMeta,
+    pub sse_event_count: usize,
+    pub ws_frame_count: usize,
+    #[serde(default)]
+    pub rewrite_count: usize,
+}
+
+impl std::ops::Deref for HttpExchangeSummary {
+    type Target = HttpExchangeMeta;
+
+    fn deref(&self) -> &Self::Target {
+        &self.meta
+    }
+}
+
+impl std::ops::DerefMut for HttpExchangeSummary {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.meta
     }
 }
 
@@ -456,65 +487,15 @@ pub struct CurlCommand {
 }
 
 impl HttpExchangeSnapshot {
-    pub fn origin(&self) -> String {
-        format_origin(&self.scheme, &self.host, self.port)
-    }
-
-    pub fn full_url(&self) -> String {
-        format!("{}{}", self.origin(), self.path)
-    }
-
-    pub fn duration_ms(&self, now_ms: i64) -> u64 {
-        let end = self.ended_at_ms.unwrap_or(now_ms);
-        end.saturating_sub(self.started_at_ms) as u64
-    }
-
-    /// Returns `true` for transport/TLS/CONNECT/proxy errors or aborted/incomplete exchanges
-    /// (excluding normal HTTP 4xx/5xx responses returned cleanly by an upstream server).
-    pub fn has_network_error(&self) -> bool {
-        self.error.is_some()
-            || (self.incomplete && !self.active)
-            || (self.status.is_none() && !self.active)
-    }
-
-    /// Returns `true` for 4xx/5xx responses, explicit proxy/TLS errors, or aborted/incomplete exchanges.
-    pub fn has_error(&self) -> bool {
-        self.has_network_error() || self.status.is_some_and(|s| s >= 400)
-    }
-
     pub fn to_summary(&self) -> HttpExchangeSummary {
         HttpExchangeSummary {
-            id: self.id,
-            conn_id: self.conn_id,
-            stream_id: self.stream_id,
-            kind: self.kind,
-            method: self.method.clone(),
-            scheme: self.scheme.clone(),
-            host: self.host.clone(),
-            port: self.port,
-            path: self.path.clone(),
-            protocol: self.protocol.clone(),
-            status: self.status,
-            status_text: self.status_text.clone(),
-            active: self.active,
-            incomplete: self.incomplete,
-            started_at_ms: self.started_at_ms,
-            ttfb_ms: self.ttfb_ms,
-            ended_at_ms: self.ended_at_ms,
-            req_bytes: self.req_bytes,
-            resp_bytes: self.resp_bytes,
-            content_type: self.content_type.clone(),
-            content_encoding: self.content_encoding.clone(),
-            route: self.route,
-            source: self.source,
-            process: self.process.clone(),
+            meta: self.meta.clone(),
             sse_event_count: self.sse_events.len(),
             ws_frame_count: self.ws_frames.len(),
             rewrite_count: self
                 .rewrite
                 .as_ref()
                 .map_or(0, HttpRewriteSummary::total_changes),
-            error: self.error.clone(),
         }
     }
 
@@ -710,18 +691,17 @@ pub enum TrafficEvent {
 mod tests {
     use super::*;
 
-    #[test]
-    fn to_curl_single_quotes_method_url_headers_and_body_against_shell_injection() {
-        let ex = HttpExchangeSnapshot {
-            id: 1,
-            conn_id: 1,
+    fn sample_meta(id: u64, method: &str, host: &str, port: u16, path: &str) -> HttpExchangeMeta {
+        HttpExchangeMeta {
+            id,
+            conn_id: id,
             stream_id: None,
             kind: HttpKind::Http,
-            method: "`review_probe`$(id)'x".to_string(),
+            method: method.to_string(),
             scheme: "https".to_string(),
-            host: "example.com".to_string(),
-            port: 443,
-            path: "/test?a='1'".to_string(),
+            host: host.to_string(),
+            port,
+            path: path.to_string(),
             protocol: "HTTP/1.1".to_string(),
             status: Some(200),
             status_text: "OK".to_string(),
@@ -732,14 +712,25 @@ mod tests {
             ended_at_ms: Some(10),
             req_bytes: 0,
             resp_bytes: 0,
-            resp_wire_bytes: 0,
             content_type: None,
             content_encoding: None,
             route: TrafficRoute::Proxy,
             source: TrafficSource::SystemProxy,
             process: None,
-            request_headers: vec![("X-Test".into(), "$(uname)'".into())],
-            request_body: b"a'b".to_vec(),
+            error: None,
+        }
+    }
+
+    fn sample_snapshot(
+        meta: HttpExchangeMeta,
+        request_headers: Vec<(String, String)>,
+        request_body: Vec<u8>,
+    ) -> HttpExchangeSnapshot {
+        HttpExchangeSnapshot {
+            meta,
+            resp_wire_bytes: 0,
+            request_headers,
+            request_body,
             request_body_truncated: false,
             response_headers: Vec::new(),
             headers_truncated: false,
@@ -751,8 +742,22 @@ mod tests {
             ws_frames: Vec::new(),
             ws_truncated: false,
             rewrite: None,
-            error: None,
-        };
+        }
+    }
+
+    #[test]
+    fn to_curl_single_quotes_method_url_headers_and_body_against_shell_injection() {
+        let ex = sample_snapshot(
+            sample_meta(
+                1,
+                "`review_probe`$(id)'x",
+                "example.com",
+                443,
+                "/test?a='1'",
+            ),
+            vec![("X-Test".into(), "$(uname)'".into())],
+            b"a'b".to_vec(),
+        );
         let curl = ex.to_curl();
         assert!(
             curl.starts_with(
@@ -764,47 +769,11 @@ mod tests {
 
     #[test]
     fn to_curl_preserves_overridden_host_header_and_omits_default_host() {
-        let mut ex = HttpExchangeSnapshot {
-            id: 2,
-            conn_id: 2,
-            stream_id: None,
-            kind: HttpKind::Http,
-            method: "GET".to_string(),
-            scheme: "https".to_string(),
-            host: "10.0.0.5".to_string(),
-            port: 443,
-            path: "/v1".to_string(),
-            protocol: "HTTP/1.1".to_string(),
-            status: Some(200),
-            status_text: "OK".to_string(),
-            active: false,
-            incomplete: false,
-            started_at_ms: 0,
-            ttfb_ms: None,
-            ended_at_ms: Some(5),
-            req_bytes: 0,
-            resp_bytes: 0,
-            resp_wire_bytes: 0,
-            content_type: None,
-            content_encoding: None,
-            route: TrafficRoute::Proxy,
-            source: TrafficSource::SystemProxy,
-            process: None,
-            request_headers: vec![("Host".into(), "virtual.internal.example".into())],
-            request_body: Vec::new(),
-            request_body_truncated: false,
-            response_headers: Vec::new(),
-            headers_truncated: false,
-            response_body: Vec::new(),
-            response_body_truncated: false,
-            response_decompressed: false,
-            sse_events: Vec::new(),
-            sse_truncated: false,
-            ws_frames: Vec::new(),
-            ws_truncated: false,
-            rewrite: None,
-            error: None,
-        };
+        let mut ex = sample_snapshot(
+            sample_meta(2, "GET", "10.0.0.5", 443, "/v1"),
+            vec![("Host".into(), "virtual.internal.example".into())],
+            Vec::new(),
+        );
         let overridden = ex.to_curl();
         assert!(
             overridden.contains("-H 'Host: virtual.internal.example'"),
@@ -821,35 +790,15 @@ mod tests {
 
     #[test]
     fn has_network_error_distinguishes_transport_failures_from_http_4xx_5xx() {
+        let mut meta = sample_meta(1, "GET", "example.com", 443, "/");
+        meta.ttfb_ms = Some(10);
+        meta.ended_at_ms = Some(20);
+        meta.resp_bytes = 12;
         let base = HttpExchangeSummary {
-            id: 1,
-            conn_id: 1,
-            stream_id: None,
-            kind: HttpKind::Http,
-            method: "GET".into(),
-            scheme: "https".into(),
-            host: "example.com".into(),
-            port: 443,
-            path: "/".into(),
-            protocol: "HTTP/1.1".into(),
-            status: Some(200),
-            status_text: "OK".into(),
-            active: false,
-            incomplete: false,
-            started_at_ms: 0,
-            ttfb_ms: Some(10),
-            ended_at_ms: Some(20),
-            req_bytes: 0,
-            resp_bytes: 12,
-            content_type: None,
-            content_encoding: None,
-            route: TrafficRoute::Proxy,
-            source: TrafficSource::SystemProxy,
-            process: None,
+            meta,
             sse_event_count: 0,
             ws_frame_count: 0,
             rewrite_count: 0,
-            error: None,
         };
         assert!(!base.has_network_error());
         assert!(!base.has_error());
@@ -881,48 +830,38 @@ mod tests {
     }
 
     #[test]
+    fn http_exchange_serde_flatten_preserves_flat_json_wire_format() {
+        let snap = sample_snapshot(
+            sample_meta(7, "POST", "api.example.com", 443, "/v1/chat"),
+            vec![("content-type".into(), "application/json".into())],
+            b"{}".to_vec(),
+        );
+        let snap_val = serde_json::to_value(&snap).unwrap();
+        assert_eq!(snap_val["id"], 7);
+        assert_eq!(snap_val["host"], "api.example.com");
+        assert_eq!(snap_val["method"], "POST");
+        assert!(snap_val.get("meta").is_none());
+        let roundtrip_snap: HttpExchangeSnapshot = serde_json::from_value(snap_val).unwrap();
+        assert_eq!(roundtrip_snap, snap);
+
+        let summary = snap.to_summary();
+        let sum_val = serde_json::to_value(&summary).unwrap();
+        assert_eq!(sum_val["id"], 7);
+        assert_eq!(sum_val["host"], "api.example.com");
+        assert_eq!(sum_val["sse_event_count"], 0);
+        assert!(sum_val.get("meta").is_none());
+        let roundtrip_sum: HttpExchangeSummary = serde_json::from_value(sum_val).unwrap();
+        assert_eq!(roundtrip_sum, summary);
+    }
+
+    #[test]
     fn to_curl_brackets_ipv6_and_handles_binary_nul_and_truncated_bodies_safely() {
-        let mut ex = HttpExchangeSnapshot {
-            id: 10,
-            conn_id: 1,
-            stream_id: None,
-            kind: HttpKind::Http,
-            method: "POST".to_string(),
-            scheme: "https".to_string(),
-            host: "2001:db8::1".to_string(),
-            port: 8443,
-            path: "/upload".to_string(),
-            protocol: "HTTP/1.1".to_string(),
-            status: Some(200),
-            status_text: "OK".to_string(),
-            active: false,
-            incomplete: false,
-            started_at_ms: 0,
-            ttfb_ms: None,
-            ended_at_ms: Some(10),
-            req_bytes: 0,
-            resp_bytes: 0,
-            resp_wire_bytes: 0,
-            content_type: None,
-            content_encoding: None,
-            route: TrafficRoute::Proxy,
-            source: TrafficSource::SystemProxy,
-            process: None,
-            request_headers: vec![("Host".into(), "[2001:db8::1]:8443".into())],
-            request_body: b"abc\x00\xffdef".to_vec(),
-            request_body_truncated: false,
-            response_headers: Vec::new(),
-            headers_truncated: false,
-            response_body: Vec::new(),
-            response_body_truncated: false,
-            response_decompressed: false,
-            sse_events: Vec::new(),
-            sse_truncated: false,
-            ws_frames: Vec::new(),
-            ws_truncated: false,
-            rewrite: None,
-            error: None,
-        };
+        let mut ex = sample_snapshot(
+            sample_meta(10, "POST", "2001:db8::1", 8443, "/upload"),
+            vec![("Host".into(), "[2001:db8::1]:8443".into())],
+            b"abc\x00\xffdef".to_vec(),
+        );
+        ex.conn_id = 1;
 
         assert_eq!(ex.origin(), "https://[2001:db8::1]:8443");
         assert_eq!(ex.full_url(), "https://[2001:db8::1]:8443/upload");

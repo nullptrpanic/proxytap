@@ -2,7 +2,8 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
 use proxytap_core::{CoreError, EndpointConfig, EngineStartSpec, EngineStatus, ProxyEngine};
-use proxytap_daemon::{DaemonStatus, SysProxyError};
+use proxytap_daemon::{DaemonErrorCode, DaemonStatus, SysProxyError};
+use proxytap_transparent::{TransparentBridgeError, TransparentBridgeErrorCode};
 use proxytap_tray::config::{
     AppLanguage, CipherMethod, Config, ConfigStore, ProxyMode, ServerConfig,
 };
@@ -164,8 +165,9 @@ impl SysProxyBackend for FakeSysProxy {
             let mut rem = self.fail_clear_remaining.lock().unwrap();
             if *rem > 0 {
                 *rem -= 1;
-                return Err(SysProxyError::SystemConfiguration(
-                    "transient clear failure".to_string(),
+                return Err(SysProxyError::sys_config_with_detail(
+                    DaemonErrorCode::ClearSystemProxyFailed,
+                    "transient clear failure",
                 ));
             }
         }
@@ -640,7 +642,6 @@ fn legacy_v1_config_without_transparent_field_loads_cleanly() {
     }"#;
     let cfg: Config = serde_json::from_str(legacy_json).expect("legacy v1 config must parse");
     assert!(!cfg.transparent.enabled);
-    assert!(!cfg.transparent.mitm_enabled);
     assert!(cfg.transparent.proxies.is_empty());
     assert!(cfg.transparent.rules.is_empty());
 }
@@ -1738,8 +1739,9 @@ fn sc_partial_apply_error_does_not_mark_helper_unapproved_and_still_clears_on_di
 
     let engine = Arc::new(FakeEngine::default());
     let sys = Arc::new(FakeSysProxy::with_status(DaemonStatus::Enabled));
-    *sys.fail_apply_error.lock().unwrap() = Some(SysProxyError::SystemConfiguration(
-        "部分网络服务更新代理配置失败（成功 1，失败 1）".to_string(),
+    *sys.fail_apply_error.lock().unwrap() = Some(SysProxyError::sys_config_with_detail(
+        DaemonErrorCode::PartialServiceUpdateFailed,
+        "ok=1 failed=1",
     ));
     let ctrl = TrayAppController::new(store, engine.clone(), sys.clone(), None).unwrap();
     ctrl.set_enabled(true).unwrap();
@@ -1772,7 +1774,9 @@ fn transparent_stop_failure_surfaces_error_instead_of_reporting_stopped() {
             Ok(TransparentStatus::Running)
         }
         fn stop(&self) -> Result<(), TransparentError> {
-            Err(TransparentError::Bridge("ne stop timeout".to_string()))
+            Err(TransparentError::Bridge(TransparentBridgeError::new(
+                TransparentBridgeErrorCode::StopTimeout,
+            )))
         }
         fn sync_config(
             &self,
@@ -2051,7 +2055,6 @@ fn save_all_preferences_preserves_live_mitm_enabled_and_config_save_failure_keep
     )
     .unwrap();
     assert!(!ctrl.config().mitm.enabled);
-    assert!(!ctrl.config().transparent.mitm_enabled);
 
     // 2. Replace config.json with a directory so `store.save()` fails -> runtime `FileLogHandle`
     //    MUST stay on `old_log_dir` instead of switching to `new_log_dir`.
@@ -2080,9 +2083,8 @@ fn xpc_transport_timeout_keeps_sysproxy_clear_obligation_on_disable() {
 
     let engine = Arc::new(FakeEngine::default());
     let sys = Arc::new(FakeSysProxy::with_status(DaemonStatus::Enabled));
-    *sys.fail_apply_error.lock().unwrap() = Some(SysProxyError::XpcTransport(
-        "后台系统代理服务响应超时".to_string(),
-    ));
+    *sys.fail_apply_error.lock().unwrap() =
+        Some(SysProxyError::xpc_transport(DaemonErrorCode::HelperTimeout));
 
     let ctrl = TrayAppController::new(store, engine.clone(), sys.clone(), None).unwrap();
     ctrl.set_enabled(true).unwrap();
@@ -2295,9 +2297,9 @@ fn shutdown_still_stops_transparent_proxy_after_prior_stop_failed_with_error() {
             let mut n = self.stop_calls.lock().unwrap();
             *n += 1;
             if *n == 1 {
-                Err(TransparentError::Bridge(
-                    "transient NE stop timeout".to_string(),
-                ))
+                Err(TransparentError::Bridge(TransparentBridgeError::new(
+                    TransparentBridgeErrorCode::StopTimeout,
+                )))
             } else {
                 Ok(())
             }
@@ -2493,7 +2495,10 @@ fn cold_boot_transparent_start_failure_recovers_via_watchdog_and_menu_refresh() 
                 *rem -= 1;
                 *self.status.lock().unwrap() = TransparentStatus::Stopped;
                 return Err(TransparentError::Bridge(
-                    "nesessionmanager not ready on cold boot".to_string(),
+                    TransparentBridgeError::with_detail(
+                        TransparentBridgeErrorCode::StartTunnelFailed,
+                        "nesessionmanager not ready on cold boot",
+                    ),
                 ));
             }
             *self.status.lock().unwrap() = TransparentStatus::Running;
@@ -2689,9 +2694,9 @@ fn transparent_recovery_waits_for_local_engine_and_rolls_back_missing_server() {
         }
         fn stop(&self) -> Result<(), TransparentError> {
             if *self.stop_fail.lock().unwrap() {
-                return Err(TransparentError::Bridge(
-                    "停止透明代理隧道超时，扩展仍在断开中".to_string(),
-                ));
+                return Err(TransparentError::Bridge(TransparentBridgeError::new(
+                    TransparentBridgeErrorCode::StopTimeout,
+                )));
             }
             *self.status.lock().unwrap() = TransparentStatus::Stopped;
             Ok(())
@@ -2745,7 +2750,14 @@ fn transparent_recovery_waits_for_local_engine_and_rolls_back_missing_server() {
     // #15: If `stop()` times out / fails, status must surface Error instead of claiming Stopped.
     *tp.stop_fail.lock().unwrap() = true;
     let stop_err = ctrl.set_transparent_enabled(false).unwrap_err();
-    assert!(stop_err.to_string().contains("超时"));
+    assert!(
+        matches!(
+            stop_err,
+            proxytap_tray::ControllerError::Transparent(TransparentError::Bridge(ref e))
+                if e.code == TransparentBridgeErrorCode::StopTimeout
+        ),
+        "unexpected stop_err: {stop_err}"
+    );
     assert!(matches!(
         ctrl.tray_snapshot().transparent_status,
         TransparentStatus::Error(_)
@@ -2831,7 +2843,10 @@ fn transparent_sync_rejection_surfaces_error_and_identical_resave_retries() {
             if *rem > 0 {
                 *rem -= 1;
                 return Err(TransparentError::Bridge(
-                    "透明代理扩展拒绝了配置更新：set_tunnel_settings_failed".to_string(),
+                    TransparentBridgeError::with_detail(
+                        TransparentBridgeErrorCode::SyncRejected,
+                        "set_tunnel_settings_failed",
+                    ),
                 ));
             }
             *self.last_applied_rules.lock().unwrap() =
@@ -3206,7 +3221,6 @@ fn regenerate_mitm_ca_disables_mitm_and_revokes_trust_before_replacing_ca() {
     let store = ConfigStore::new(dir.path().to_path_buf());
     let mut cfg = sample_config(false, ProxyMode::Pac);
     cfg.mitm.enabled = true;
-    cfg.transparent.mitm_enabled = true;
     store.save(&cfg).unwrap();
 
     let engine = Arc::new(FakeEngine::default());
@@ -3218,10 +3232,302 @@ fn regenerate_mitm_ca_disables_mitm_and_revokes_trust_before_replacing_ca() {
 
     assert!(was_enabled);
     assert!(!ctrl.config().mitm.enabled);
-    assert!(!ctrl.config().transparent.mitm_enabled);
     assert!(!store.load().unwrap().mitm.enabled);
     assert_ne!(
         regen_ca.metadata.sha256_fingerprint,
         initial_ca.metadata.sha256_fingerprint
+    );
+}
+
+#[test]
+fn refresh_helper_status_retries_dirty_transparent_config_when_running() {
+    use proxytap_transparent::{
+        TransparentAction, TransparentError, TransparentProxyBackend, TransparentRule,
+        TransparentRuntimeSnapshot, TransparentStatus,
+    };
+
+    struct RejectOnceTransparent {
+        status: Mutex<TransparentStatus>,
+        reject_remaining: Mutex<usize>,
+        sync_calls: Mutex<usize>,
+        applied_rules: Mutex<Vec<String>>,
+    }
+
+    impl TransparentProxyBackend for RejectOnceTransparent {
+        fn status(&self) -> TransparentStatus {
+            self.status.lock().unwrap().clone()
+        }
+        fn install_extension(&self) -> Result<TransparentStatus, TransparentError> {
+            Ok(TransparentStatus::Stopped)
+        }
+        fn start(
+            &self,
+            snapshot: &TransparentRuntimeSnapshot,
+        ) -> Result<TransparentStatus, TransparentError> {
+            *self.status.lock().unwrap() = TransparentStatus::Running;
+            *self.applied_rules.lock().unwrap() =
+                snapshot.rules.iter().map(|r| r.name.clone()).collect();
+            Ok(TransparentStatus::Running)
+        }
+        fn sync_config(
+            &self,
+            snapshot: &TransparentRuntimeSnapshot,
+        ) -> Result<(), TransparentError> {
+            *self.sync_calls.lock().unwrap() += 1;
+            let mut rem = self.reject_remaining.lock().unwrap();
+            if *rem > 0 {
+                *rem -= 1;
+                return Err(TransparentError::Bridge(
+                    TransparentBridgeError::with_detail(
+                        TransparentBridgeErrorCode::SyncRejected,
+                        "transient_rejection",
+                    ),
+                ));
+            }
+            *self.applied_rules.lock().unwrap() =
+                snapshot.rules.iter().map(|r| r.name.clone()).collect();
+            Ok(())
+        }
+        fn stop(&self) -> Result<(), TransparentError> {
+            *self.status.lock().unwrap() = TransparentStatus::Stopped;
+            Ok(())
+        }
+        fn open_extension_settings(&self) {}
+    }
+
+    let dir = tempdir().unwrap();
+    let store = ConfigStore::new(dir.path().to_path_buf());
+    let mut cfg = sample_config(true, ProxyMode::Pac);
+    cfg.system_proxy_enabled = false;
+    cfg.transparent.enabled = true;
+    store.save(&cfg).unwrap();
+
+    let tp = Arc::new(RejectOnceTransparent {
+        status: Mutex::new(TransparentStatus::Stopped),
+        reject_remaining: Mutex::new(1),
+        sync_calls: Mutex::new(0),
+        applied_rules: Mutex::new(Vec::new()),
+    });
+    let ctrl = TrayAppController::with_transparent(
+        store,
+        Arc::new(FakeEngine::default()),
+        Arc::new(FakeSysProxy::with_status(DaemonStatus::Enabled)),
+        tp.clone(),
+        None,
+    )
+    .unwrap();
+    ctrl.reconcile_on_launch().unwrap();
+
+    let rule = TransparentRule {
+        id: "r1".to_string(),
+        name: "BlockDirty".to_string(),
+        enabled: true,
+        apps: Vec::new(),
+        hosts: vec!["dirty.example".to_string()],
+        ports: Vec::new(),
+        action: TransparentAction::Block,
+        proxy_id: None,
+    };
+    let cur = ctrl.config();
+    let err = ctrl
+        .save_transparent_config(
+            cur.transparent.default_action,
+            cur.transparent.default_proxy_id,
+            cur.transparent.proxies,
+            vec![rule],
+        )
+        .expect_err("first sync should fail and leave dirty flag set");
+    assert!(matches!(
+        err,
+        proxytap_tray::controller::ControllerError::TransparentSyncFailed(_)
+    ));
+    assert!(ctrl.has_unsynced_transparent_config());
+    assert_eq!(*tp.sync_calls.lock().unwrap(), 1);
+
+    // Menu refresh uses the unified reconciliation path and retries the dirty snapshot.
+    ctrl.refresh_helper_status();
+    assert!(!ctrl.has_unsynced_transparent_config());
+    assert_eq!(*tp.sync_calls.lock().unwrap(), 2);
+    assert_eq!(
+        *tp.applied_rules.lock().unwrap(),
+        vec!["BlockDirty".to_string()]
+    );
+}
+
+#[test]
+fn set_transparent_enabled_resync_preserves_dirty_flag_on_concurrent_edit() {
+    use proxytap_transparent::{
+        TransparentAction, TransparentError, TransparentProxyBackend, TransparentRule,
+        TransparentRuntimeSnapshot, TransparentStatus,
+    };
+    use std::sync::mpsc;
+
+    struct BarrierTransparent {
+        status: Mutex<TransparentStatus>,
+        start_entered: Mutex<Option<mpsc::Sender<()>>>,
+        start_release: Mutex<Option<mpsc::Receiver<()>>>,
+        sync_entered: Mutex<Option<mpsc::Sender<()>>>,
+        sync_release: Mutex<Option<mpsc::Receiver<()>>>,
+        synced_rule_names: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl TransparentProxyBackend for BarrierTransparent {
+        fn status(&self) -> TransparentStatus {
+            self.status.lock().unwrap().clone()
+        }
+        fn install_extension(&self) -> Result<TransparentStatus, TransparentError> {
+            Ok(TransparentStatus::Stopped)
+        }
+        fn start(
+            &self,
+            _snapshot: &TransparentRuntimeSnapshot,
+        ) -> Result<TransparentStatus, TransparentError> {
+            if let Some(tx) = self.start_entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.start_release.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            *self.status.lock().unwrap() = TransparentStatus::Running;
+            Ok(TransparentStatus::Running)
+        }
+        fn sync_config(
+            &self,
+            snapshot: &TransparentRuntimeSnapshot,
+        ) -> Result<(), TransparentError> {
+            self.synced_rule_names
+                .lock()
+                .unwrap()
+                .push(snapshot.rules.iter().map(|r| r.name.clone()).collect());
+            if let Some(tx) = self.sync_entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.sync_release.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            Ok(())
+        }
+        fn stop(&self) -> Result<(), TransparentError> {
+            *self.status.lock().unwrap() = TransparentStatus::Stopped;
+            Ok(())
+        }
+        fn open_extension_settings(&self) {}
+    }
+
+    let dir = tempdir().unwrap();
+    let store = ConfigStore::new(dir.path().to_path_buf());
+    let mut cfg = sample_config(true, ProxyMode::Pac);
+    cfg.system_proxy_enabled = false;
+    cfg.transparent.enabled = false;
+    store.save(&cfg).unwrap();
+
+    let (start_enter_tx, start_enter_rx) = mpsc::channel();
+    let (start_rel_tx, start_rel_rx) = mpsc::channel();
+    let (sync_enter_tx, sync_enter_rx) = mpsc::channel();
+    let (sync_rel_tx, sync_rel_rx) = mpsc::channel();
+    let tp = Arc::new(BarrierTransparent {
+        status: Mutex::new(TransparentStatus::Stopped),
+        start_entered: Mutex::new(Some(start_enter_tx)),
+        start_release: Mutex::new(Some(start_rel_rx)),
+        sync_entered: Mutex::new(Some(sync_enter_tx)),
+        sync_release: Mutex::new(Some(sync_rel_rx)),
+        synced_rule_names: Mutex::new(Vec::new()),
+    });
+    let ctrl = Arc::new(
+        TrayAppController::with_transparent(
+            store,
+            Arc::new(FakeEngine::default()),
+            Arc::new(FakeSysProxy::with_status(DaemonStatus::Enabled)),
+            tp.clone(),
+            None,
+        )
+        .unwrap(),
+    );
+    ctrl.reconcile_on_launch().unwrap();
+
+    // Thread 1 starts enabling transparent proxy and blocks inside `transparent.start()`.
+    let c1 = Arc::clone(&ctrl);
+    let t_enable = std::thread::spawn(move || c1.set_transparent_enabled(true));
+    start_enter_rx.recv().unwrap();
+
+    // Edit #1 lands while `start()` is in flight, forcing `set_transparent_enabled(true)` to run
+    // its post-commit `latest_resync` IPC.
+    let rule_v1 = TransparentRule {
+        id: "r1".to_string(),
+        name: "RuleV1".to_string(),
+        enabled: true,
+        apps: Vec::new(),
+        hosts: vec!["v1.example".to_string()],
+        ports: Vec::new(),
+        action: TransparentAction::Block,
+        proxy_id: None,
+    };
+    let cur = ctrl.config();
+    ctrl.save_transparent_config(
+        cur.transparent.default_action,
+        cur.transparent.default_proxy_id.clone(),
+        cur.transparent.proxies.clone(),
+        vec![rule_v1],
+    )
+    .unwrap();
+
+    // Release `start()` -> thread 1 commits and enters post-commit `sync_config(RuleV1)`.
+    start_rel_tx.send(()).unwrap();
+    sync_enter_rx.recv().unwrap();
+
+    // Edit #2 commits under `op_lock` while thread 1 holds `transparent_lock` inside `sync_config(RuleV1)`.
+    // Thread 2 persists RuleV2, advances `transparent_epoch`, sets `transparent_sync_dirty = true`,
+    // then blocks waiting for `transparent_lock`.
+    let rule_v2 = TransparentRule {
+        id: "r2".to_string(),
+        name: "RuleV2".to_string(),
+        enabled: true,
+        apps: Vec::new(),
+        hosts: vec!["v2.example".to_string()],
+        ports: Vec::new(),
+        action: TransparentAction::Block,
+        proxy_id: None,
+    };
+    let c2 = Arc::clone(&ctrl);
+    let t_edit2 = std::thread::spawn(move || {
+        let cur2 = c2.config();
+        c2.save_transparent_config(
+            cur2.transparent.default_action,
+            cur2.transparent.default_proxy_id,
+            cur2.transparent.proxies,
+            vec![rule_v2],
+        )
+    });
+
+    // Wait until Edit #2 has committed to memory before releasing Thread 1's stale resync.
+    for _ in 0..200 {
+        if ctrl
+            .config()
+            .transparent
+            .rules
+            .iter()
+            .any(|r| r.name == "RuleV2")
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(ctrl.has_unsynced_transparent_config());
+
+    // Release Thread 1's resync (which carried RuleV1). It must NOT clear dirty for RuleV2,
+    // and Thread 2's follow-up sync must then deliver RuleV2.
+    sync_rel_tx.send(()).unwrap();
+    assert_eq!(
+        t_enable.join().unwrap().unwrap(),
+        TransparentStatus::Running
+    );
+    t_edit2.join().unwrap().unwrap();
+
+    assert!(!ctrl.has_unsynced_transparent_config());
+    let synced = tp.synced_rule_names.lock().unwrap().clone();
+    assert_eq!(
+        synced.last().cloned(),
+        Some(vec!["RuleV2".to_string()]),
+        "final synced snapshot must be RuleV2, got {synced:?}"
     );
 }
