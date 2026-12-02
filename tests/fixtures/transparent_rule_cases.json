@@ -91,12 +91,22 @@
       "expect": "direct"
     },
     {
-      "name": "builtin self signing id always direct",
+      "name": "builtin verified self component always direct",
       "mode": "global",
       "app": "com.nullptrpanic.proxytap",
+      "verified_self": true,
       "hostname": "google.com",
       "remote_ip": "142.250.1.1",
       "expect": "direct"
+    },
+    {
+      "name": "unverified self signing id spoof must not bypass",
+      "mode": "global",
+      "app": "com.nullptrpanic.proxytap",
+      "verified_self": false,
+      "hostname": "google.com",
+      "remote_ip": "142.250.1.1",
+      "expect": "local_proxy"
     },
     {
       "name": "wildcard subdomain matches",

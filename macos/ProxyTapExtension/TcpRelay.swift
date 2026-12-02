@@ -260,12 +260,10 @@ final class RelaySession {
                 guard let data = data, !data.isEmpty else {
                     self.flowEOF = true
                     if !self.routeResolved {
-                        if self.peekBuffer.isEmpty {
-                            // Client closed cleanly without sending any payload; no need to dial out.
-                            self.teardown(error: nil)
-                        } else {
-                            self.finalizePeekAndRoute(extractedHost: nil)
-                        }
+                        // Even if the client half-closes before sending bytes (e.g. a server-speaks-first
+                        // banner protocol where the client immediately shuts down its write side), proceed
+                        // with routing so the server's response still reaches the client.
+                        self.finalizePeekAndRoute(extractedHost: nil)
                     } else if self.tunnelReady {
                         self.sendFinalEOFToRemote()
                     }
@@ -286,7 +284,10 @@ final class RelaySession {
             case .notDetected:
                 finalizePeekAndRoute(extractedHost: nil)
             case .needMoreData:
-                if peekBuffer.count >= ProtocolSniffer.maxPeekBytes {
+                let peekLimit = (peekBuffer.first == 0x16)
+                    ? ProtocolSniffer.maxTlsPeekBytes
+                    : ProtocolSniffer.maxPeekBytes
+                if peekBuffer.count >= peekLimit {
                     finalizePeekAndRoute(extractedHost: nil)
                 } else {
                     issueFlowRead()
@@ -325,6 +326,7 @@ final class RelaySession {
         let fullInput = FlowInput(
             pid: baseInput.pid,
             signingIdentifier: baseInput.signingIdentifier,
+            verifiedSelfComponent: baseInput.verifiedSelfComponent,
             appIdentities: baseInput.appIdentities,
             hostname: resolvedHost,
             remoteIP: baseInput.remoteIP,

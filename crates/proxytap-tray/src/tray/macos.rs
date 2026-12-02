@@ -43,6 +43,7 @@ struct DelegateIvars {
     icon_enabled: Retained<NSImage>,
     icon_disabled: Retained<NSImage>,
     actions: RefCell<Vec<TrayEvent>>,
+    last_snapshot: RefCell<Option<TraySnapshot>>,
 }
 
 define_class!(
@@ -94,6 +95,7 @@ impl TrayMenuDelegate {
             icon_enabled: paper_plane_icon(true),
             icon_disabled: paper_plane_icon(false),
             actions: RefCell::new(Vec::new()),
+            last_snapshot: RefCell::new(None),
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -110,6 +112,13 @@ impl TrayMenuDelegate {
     }
 
     fn rebuild_ui(&self, menu: &NSMenu, snapshot: &TraySnapshot) {
+        if self.ivars().last_snapshot.borrow().as_ref() == Some(snapshot)
+            && menu.numberOfItems() > 0
+        {
+            return;
+        }
+        *self.ivars().last_snapshot.borrow_mut() = Some(snapshot.clone());
+
         let mtm = self.ivars().mtm;
         let lang = snapshot.language;
         if let Some(button) = self.ivars().status_item.button(mtm) {

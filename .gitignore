@@ -3,7 +3,6 @@
 !.cargo/
 !.cargo/config.toml
 !.gitignore
-Cargo.lock
 /AGENTS.md
 /agents.md
 /docs/superpowers/plans/

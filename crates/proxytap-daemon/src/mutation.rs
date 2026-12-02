@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 use crate::{DaemonMode, DaemonRequest, GLOBAL_EXCEPTIONS, SysProxyError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,7 +131,7 @@ pub fn build_patch(req: &DaemonRequest) -> Result<ProxyPatch, SysProxyError> {
     Ok(patch)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AppliedProxyOwnership {
     Pac { pac_url: String },
     Global { http_host: String, http_port: u16 },
@@ -177,7 +179,7 @@ pub fn merge_exceptions_list(existing: Option<&[String]>, required: &[String]) -
     merged
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ServiceExceptionsRecord {
     /// Whether `ExceptionsList` existed on this service before ProxyTap first inserted bypasses.
     existed_before: bool,
@@ -187,7 +189,7 @@ struct ServiceExceptionsRecord {
 
 /// Deferred state transition for `ExceptionsBackup`, applied ONLY after `SCPreferences` commits
 /// and applies successfully so failed writes never lose recovery information.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExceptionsBackupCommit {
     Record {
         service_key: String,
@@ -202,12 +204,15 @@ pub enum ExceptionsBackupCommit {
 /// Tracks the exact `ExceptionsList` entries that ProxyTap itself added per network service so
 /// `Global` mode merges loopback/LAN bypasses without erasing user rules, and `Pac`/`Clear`/crash
 /// recovery removes ONLY ProxyTap's added entries while preserving external edits made in between.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExceptionsBackup {
     records: BTreeMap<String, ServiceExceptionsRecord>,
 }
 
 impl ExceptionsBackup {
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
     /// Prepares an adapted patch for `service_key` WITHOUT mutating `self`. Call
     /// [`Self::commit`] only after `SCPreferencesCommitChanges` and `SCPreferencesApplyChanges`
     /// both succeed.

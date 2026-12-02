@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use crate::SELF_SIGNING_IDENTIFIERS;
 use crate::model::{
     ResolvedProxyEndpoint, TransparentAction, TransparentRule, TransparentRuntimeSnapshot,
 };
@@ -9,6 +8,9 @@ use crate::model::{
 #[derive(Debug, Clone, Default)]
 pub struct FlowContext {
     pub pid: Option<u32>,
+    /// True ONLY when the peer was cryptographically verified as an authentic ProxyTap component
+    /// (exact bundle ID + Apple Developer Team ID). Never inferred from `app_identities`.
+    pub verified_self_component: bool,
     /// All process attribution identities (signing ID, executable basename, full path,
     /// enclosing `.app` bundle name/ID, and ancestor process identities).
     pub app_identities: Vec<String>,
@@ -185,19 +187,10 @@ fn is_bypass_ip(ip: IpAddr) -> bool {
 }
 
 fn is_self_process(flow: &FlowContext, host_pid: u32) -> bool {
-    if host_pid > 0 && flow.pid == Some(host_pid) {
+    if flow.verified_self_component {
         return true;
     }
-    flow.app_identities.iter().any(|ident| {
-        let lower = ident.trim().to_ascii_lowercase();
-        SELF_SIGNING_IDENTIFIERS.iter().any(|prefix| {
-            lower == *prefix
-                || lower.starts_with(&format!("{prefix}."))
-                || lower == "proxytap-app"
-                || lower == "proxytap-daemon"
-                || lower == "proxytap.app"
-        })
-    })
+    host_pid > 0 && flow.pid == Some(host_pid)
 }
 
 /// Evaluates a TCP flow using the exact same priority order enforced by the Swift extension:
@@ -624,6 +617,7 @@ mod tests {
             evaluate_flow(
                 &snap,
                 &FlowContext {
+                    verified_self_component: true,
                     app_identities: vec!["com.nullptrpanic.proxytap".to_string()],
                     hostname: Some("google.com".to_string()),
                     remote_ip: Some("142.250.1.1".to_string()),
@@ -633,6 +627,26 @@ mod tests {
             ),
             MatchDecision::Direct
         );
+
+        // Unverified / spoofed process names or signing-ID prefixes must NOT bypass user rules!
+        assert!(matches!(
+            evaluate_flow(
+                &snap,
+                &FlowContext {
+                    verified_self_component: false,
+                    app_identities: vec![
+                        "proxytap-app".to_string(),
+                        "com.nullptrpanic.proxytap".to_string(),
+                        "com.nullptrpanic.proxytap.evil".to_string(),
+                    ],
+                    hostname: Some("google.com".to_string()),
+                    remote_ip: Some("142.250.1.1".to_string()),
+                    remote_port: 443,
+                    ..Default::default()
+                }
+            ),
+            MatchDecision::Proxy(_)
+        ));
 
         for ip in ["127.0.0.1", "127.0.0.5", "::1", "192.168.1.20", "10.0.0.8"] {
             assert_eq!(
@@ -862,6 +876,8 @@ mod tests {
             name: String,
             mode: TransparentMode,
             app: String,
+            #[serde(default)]
+            verified_self: bool,
             hostname: Option<String>,
             remote_ip: Option<String>,
             expect: String,
@@ -899,6 +915,7 @@ mod tests {
                 &snap,
                 &FlowContext {
                     pid: Some(123),
+                    verified_self_component: case.verified_self,
                     app_identities: vec![case.app.clone()],
                     hostname: case.hostname.clone(),
                     remote_ip: case.remote_ip.clone(),

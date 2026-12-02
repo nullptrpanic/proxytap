@@ -279,7 +279,9 @@ impl WindowShell {
         }
         match (&self.content, target) {
             (WindowContent::Servers(view), _) => {
-                view.update(cx, |v, cx| v.reload_from_controller(window, cx));
+                view.update(cx, |v, cx| {
+                    v.sync_from_controller_preserving_drafts(window, cx)
+                });
             }
             (WindowContent::Preferences(view), WindowTarget::Preferences(tab)) => {
                 view.update(cx, |v, cx| {
@@ -300,13 +302,13 @@ impl WindowShell {
                 view.update(cx, |v, cx| {
                     v.sync_language(lang, cx);
                     v.select_tab(tab, cx);
-                    v.reload(window, cx);
+                    v.reload_preserving_drafts(window, cx);
                 });
             }
             (WindowContent::Pac(view), _) => {
                 view.update(cx, |v, cx| {
                     v.sync_language(lang, cx);
-                    v.reload(window, cx);
+                    v.reload_preserving_drafts(window, cx);
                 });
             }
             (WindowContent::Logs(view), _) => {
@@ -327,6 +329,19 @@ impl WindowShell {
             (WindowContent::About, _) => {}
         }
         cx.notify();
+    }
+
+    /// Refreshes an already-open PAC window in place (e.g. after background GFWList update)
+    /// without switching the active tab or discarding unsaved User Rules edits.
+    pub fn refresh_pac_in_place(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let WindowContent::Pac(view) = &self.content {
+            let lang = self.controller.config().language;
+            view.update(cx, |v, cx| {
+                v.sync_language(lang, cx);
+                v.reload_preserving_drafts(window, cx);
+            });
+            cx.notify();
+        }
     }
 
     pub fn sync_language(&mut self, window: &mut Window, cx: &mut Context<Self>) {

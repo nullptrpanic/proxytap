@@ -14,7 +14,7 @@ use super::theme::{active_tab_bg, hover_tab_bg};
 use super::window_shell::close_window_deferred;
 use super::{NoticeCallback, SharedController};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ServerDraft {
     id: String,
     remark: String,
@@ -127,6 +127,8 @@ pub struct ServersView {
     controller: SharedController,
     on_saved: NoticeCallback,
     drafts: Vec<ServerDraft>,
+    baseline_drafts: Vec<ServerDraft>,
+    baseline_selected_id: Option<String>,
     selected_idx: Option<usize>,
     host_input: Entity<InputState>,
     port_input: Entity<InputState>,
@@ -193,6 +195,8 @@ impl ServersView {
             controller,
             on_saved,
             drafts: Vec::new(),
+            baseline_drafts: Vec::new(),
+            baseline_selected_id: None,
             selected_idx: None,
             host_input,
             port_input,
@@ -219,9 +223,69 @@ impl ServersView {
             .as_deref()
             .and_then(|id| self.drafts.iter().position(|s| s.id == id))
             .or_else(|| (!self.drafts.is_empty()).then_some(0));
+        self.baseline_drafts = self.drafts.clone();
+        self.baseline_selected_id = self
+            .selected_idx
+            .and_then(|i| self.drafts.get(i))
+            .map(|s| s.id.clone());
         self.saving = false;
         self.load_selected_into_inputs(window, cx);
         cx.notify();
+    }
+
+    fn current_drafts_with_live_inputs(&self, cx: &App) -> Vec<ServerDraft> {
+        let mut snap = self.drafts.clone();
+        if let Some(idx) = self.selected_idx
+            && let Some(draft) = snap.get_mut(idx)
+        {
+            draft.host = self.host_input.read(cx).value().trim().to_string();
+            draft.port_text = self.port_input.read(cx).value().trim().to_string();
+            draft.method = self.selected_cipher;
+            draft.password = self.password_input.read(cx).value().to_string();
+            draft.remark = self.remark_input.read(cx).value().trim().to_string();
+        }
+        snap
+    }
+
+    pub fn has_unsaved_changes(&self, cx: &App) -> bool {
+        let cur_selected_id = self
+            .selected_idx
+            .and_then(|i| self.drafts.get(i))
+            .map(|s| s.id.clone());
+        cur_selected_id != self.baseline_selected_id
+            || self.current_drafts_with_live_inputs(cx) != self.baseline_drafts
+    }
+
+    /// Refreshes server state when refocusing the window without discarding unsaved user edits.
+    /// If the user has unsaved edits, preserves them while appending any brand-new servers added
+    /// externally (e.g. via tray clipboard import).
+    pub fn sync_from_controller_preserving_drafts(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.has_unsaved_changes(cx) {
+            self.reload_from_controller(window, cx);
+            return;
+        }
+        self.flush_inputs_into_selected(cx);
+        let cfg = self.controller.config();
+        let mut added_any = false;
+        for srv in cfg.servers {
+            let in_drafts = self.drafts.iter().any(|d| d.id == srv.id);
+            let in_baseline = self.baseline_drafts.iter().any(|d| d.id == srv.id);
+            if !in_drafts && !in_baseline {
+                self.drafts.push(ServerDraft::from_config(srv));
+                added_any = true;
+            }
+        }
+        if added_any {
+            if self.selected_idx.is_none() && !self.drafts.is_empty() {
+                self.selected_idx = Some(0);
+                self.load_selected_into_inputs(window, cx);
+            }
+            cx.notify();
+        }
     }
 
     fn flush_inputs_into_selected(&mut self, cx: &App) {
@@ -364,6 +428,11 @@ impl ServersView {
                     this.saving = false;
                     match res {
                         Ok(()) => {
+                            this.baseline_drafts = this.drafts.clone();
+                            this.baseline_selected_id = this
+                                .selected_idx
+                                .and_then(|i| this.drafts.get(i))
+                                .map(|s| s.id.clone());
                             (this.on_saved)(None, false, cx);
                             close_window_deferred(window, cx);
                         }

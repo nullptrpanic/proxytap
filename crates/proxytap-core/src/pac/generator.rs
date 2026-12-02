@@ -11,6 +11,27 @@ pub fn effective_connect_host(listen_addr: &str) -> &str {
     }
 }
 
+/// Formats the host component for a PAC `PROXY <host>:<port>; DIRECT` directive.
+///
+/// On macOS CFNetwork (`CFNetworkCopyProxiesForAutoConfigurationScript`), both bare
+/// `PROXY ::1:1087` and bracketed `PROXY [::1]:1087` fail to parse into a valid host/port,
+/// whereas `PROXY localhost:1087` resolves cleanly to loopback (including `::1` and `127.0.0.1`).
+/// Non-loopback IPv6 literals are wrapped in brackets (`[addr]`) per RFC 3986.
+pub fn effective_pac_proxy_host(listen_addr: &str) -> String {
+    let raw = effective_connect_host(listen_addr);
+    let stripped = raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw);
+    if stripped == "::1" {
+        "localhost".to_string()
+    } else if stripped.contains(':') {
+        format!("[{stripped}]")
+    } else {
+        stripped.to_string()
+    }
+}
+
 pub fn generate_pac(rules: &CompiledRules, http_host: &str, http_port: u16) -> String {
     generate_pac_with_mitm(rules, None, http_host, http_port)
 }
@@ -24,8 +45,8 @@ pub fn generate_pac_with_mitm(
     http_host: &str,
     http_port: u16,
 ) -> String {
-    let connect_host = effective_connect_host(http_host);
-    let proxy_directive = format!("PROXY {connect_host}:{http_port}; DIRECT");
+    let pac_proxy_host = effective_pac_proxy_host(http_host);
+    let proxy_directive = format!("PROXY {pac_proxy_host}:{http_port}; DIRECT");
     let active_mitm = mitm.filter(|m| m.enabled || m.has_enabled_header_rewrites());
 
     let mut out = String::with_capacity(rules.rule_count() * 24 + 1536);
@@ -251,10 +272,23 @@ function mitmShouldIntercept(url, h) {
     out.push_str(
         r#"var hasOwn = Object.prototype.hasOwnProperty;
 
+function isIPv4Literal(host) {
+  if (!host) return false;
+  var parts = host.split(".");
+  if (parts.length !== 4) return false;
+  for (var i = 0; i < 4; i++) {
+    if (!/^\d{1,3}$/.test(parts[i])) return false;
+    var v = parseInt(parts[i], 10);
+    if (v < 0 || v > 255) return false;
+  }
+  return true;
+}
+
 function isLoopbackOrLocal(host) {
   if (!host) return true;
   if (host === "localhost" || host.slice(-10) === ".localhost" || host.slice(-6) === ".local") return true;
-  if (host === "::1" || host.indexOf("127.") === 0 || host.indexOf("169.254.") === 0) return true;
+  if (host === "::1") return true;
+  if (isIPv4Literal(host) && (host.indexOf("127.") === 0 || host.indexOf("169.254.") === 0)) return true;
   return false;
 }
 
@@ -262,7 +296,7 @@ function isSelfProxyEndpoint(url, host) {
   if (!isLoopbackOrLocal(host)) return false;
   if (!url) return false;
   if (url.indexOf("/proxy.pac") !== -1) return true;
-  var m = url.match(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\/]+:(\d+)/);
+  var m = url.match(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/(?:\[[^\]]+\]|[^\/:]+):(\d+)/);
   if (m && parseInt(m[1], 10) === SELF_HTTP_PORT) return true;
   return false;
 }
@@ -270,7 +304,7 @@ function isSelfProxyEndpoint(url, host) {
 function isPlainOrLocal(host) {
   if (!host || host.indexOf(".") === -1) return true;
   if (isLoopbackOrLocal(host)) return true;
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.indexOf(":") !== -1) return true;
+  if (isIPv4Literal(host) || host.indexOf(":") !== -1) return true;
   return false;
 }
 

@@ -150,10 +150,14 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
             return false
         }
 
-        // Layer 2 anti-loop: unconditionally bypass ProxyTap itself before doing any work.
+        // Layer 2 anti-loop: unconditionally bypass verified ProxyTap components before doing work.
         let signingId = flow.metaData.sourceAppSigningIdentifier
         let auditTokenData = flow.metaData.sourceAppAuditToken
         let (pid, identities) = identityResolver.resolveIdentities(
+            signingIdentifier: signingId,
+            auditTokenData: auditTokenData
+        )
+        let verifiedSelf = identityResolver.isVerifiedSelfComponent(
             signingIdentifier: signingId,
             auditTokenData: auditTokenData
         )
@@ -165,6 +169,7 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
         let input = FlowInput(
             pid: pid,
             signingIdentifier: signingId,
+            verifiedSelfComponent: verifiedSelf,
             appIdentities: identities,
             hostname: tcpFlow.remoteHostname,
             remoteIP: remoteIP,

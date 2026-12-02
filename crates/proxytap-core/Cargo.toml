@@ -14,8 +14,8 @@ proxytap-mitm = { workspace = true }
 proxytap-traffic = { workspace = true }
 reqwest = { workspace = true }
 rustls = { workspace = true }
-rustls-native-certs = { workspace = true }
 rustls-pki-types = { workspace = true }
+rustls-platform-verifier = { workspace = true }
 serde = { workspace = true }
 shadowsocks = { workspace = true }
 shadowsocks-service = { workspace = true }
@@ -23,7 +23,6 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 tokio-util = { workspace = true }
-webpki-roots = { workspace = true }
 
 [build-dependencies]
 cc = { workspace = true }

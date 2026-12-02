@@ -141,3 +141,75 @@ fn shell_export_command_rewrites_wildcard_listen_addr() {
         "export http_proxy=http://127.0.0.1:1087 https_proxy=http://127.0.0.1:1087 all_proxy=http://127.0.0.1:1087"
     );
 }
+
+#[test]
+fn read_user_rules_surfaces_io_errors_and_corrupt_gfwlist_falls_back_to_bundled() {
+    use proxytap_core::pac::{BUNDLED_GFWLIST_B64, decode_gfwlist};
+
+    let dir = tempdir().unwrap();
+    let store = ConfigStore::new(dir.path().to_path_buf());
+
+    // Missing user-rule.txt returns Ok("")
+    assert_eq!(store.read_user_rules().unwrap(), "");
+
+    // Non-UTF-8 or directory (EISDIR) error must be returned as Err rather than silently empty.
+    fs::write(store.user_rules_path(), [0xff, 0xfe, 0xfd]).unwrap();
+    assert!(
+        store.read_user_rules().is_err(),
+        "invalid UTF-8 in user-rule.txt must return Err"
+    );
+    fs::remove_file(store.user_rules_path()).unwrap();
+    fs::create_dir(store.user_rules_path()).unwrap();
+    assert!(
+        store.read_user_rules().is_err(),
+        "EISDIR on user-rule.txt must return Err"
+    );
+
+    // Corrupt Base64 in gfwlist.txt must fall back to bundled GFWList instead of decoding to empty.
+    fs::write(store.gfwlist_path(), "!!!corrupt-not-base64!!!").unwrap();
+    let b64 = store.read_gfwlist_b64();
+    assert_eq!(b64, BUNDLED_GFWLIST_B64);
+    assert!(decode_gfwlist(&b64).unwrap().contains("[AutoProxy"));
+}
+
+#[test]
+fn corrupt_config_backups_are_unique_within_same_second_and_fail_closed_on_rename_error() {
+    let dir = tempdir().unwrap();
+    let store = ConfigStore::new(dir.path().to_path_buf());
+
+    // Two corrupt loads back-to-back within the same millisecond/second must preserve BOTH backups.
+    fs::write(store.config_path(), "{corrupt-1").unwrap();
+    assert_eq!(store.load().unwrap(), Config::default());
+    fs::write(store.config_path(), "{corrupt-2").unwrap();
+    assert_eq!(store.load().unwrap(), Config::default());
+
+    let mut contents: Vec<String> = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("config.json.bak-")
+        })
+        .map(|e| fs::read_to_string(e.path()).unwrap())
+        .collect();
+    contents.sort();
+    assert_eq!(contents, vec!["{corrupt-1", "{corrupt-2"]);
+
+    // Read-only parent directory prevents fs::rename -> load() MUST fail closed (Err),
+    // never silently returning defaults that could later overwrite the corrupt file.
+    fs::write(store.config_path(), "{corrupt-readonly").unwrap();
+    let orig_mode = fs::metadata(dir.path()).unwrap().permissions().mode();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+    let res = store.load();
+    // Restore permissions before asserting so tempdir cleanup always succeeds.
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(orig_mode)).unwrap();
+    assert!(
+        res.is_err(),
+        "load() must fail closed when backing up corrupt config.json fails"
+    );
+    assert_eq!(
+        fs::read_to_string(store.config_path()).unwrap(),
+        "{corrupt-readonly"
+    );
+}

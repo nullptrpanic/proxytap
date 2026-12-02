@@ -299,6 +299,7 @@ pub fn evaluate_pac_http_rewrite_host(config: &MitmConfig, host: &str) -> bool {
         config,
         &MitmFlowContext {
             pid: None,
+            verified_self_component: false,
             app_identities: Vec::new(),
             hostname,
             remote_ip,

@@ -26,7 +26,8 @@ enum {
     PT_EXT_STATE_UNKNOWN = 0,
     PT_EXT_STATE_NOT_INSTALLED = 1,
     PT_EXT_STATE_NEEDS_APPROVAL = 2,
-    PT_EXT_STATE_ENABLED = 3,
+    PT_EXT_STATE_ENABLED_STALE = 3,
+    PT_EXT_STATE_ENABLED_MATCHING = 4,
 };
 
 static dispatch_queue_t pt_bridge_queue(void) {
@@ -39,6 +40,52 @@ static dispatch_queue_t pt_bridge_queue(void) {
 }
 
 static _Atomic BOOL gNeedsApproval = NO;
+static _Atomic BOOL gExtensionActivatedThisRun = NO;
+
+static BOOL pt_wait_for_disconnect(NEVPNConnection *conn, double timeoutSeconds) {
+    if (!conn || conn.status == NEVPNStatusDisconnected || conn.status == NEVPNStatusInvalid) {
+        return YES;
+    }
+    dispatch_semaphore_t stopSem = dispatch_semaphore_create(0);
+    id observer = [[NSNotificationCenter defaultCenter]
+        addObserverForName:NEVPNStatusDidChangeNotification
+                    object:conn
+                     queue:nil
+                usingBlock:^(NSNotification * _Nonnull note) {
+        (void)note;
+        if (conn.status == NEVPNStatusDisconnected || conn.status == NEVPNStatusInvalid) {
+            dispatch_semaphore_signal(stopSem);
+        }
+    }];
+    if (conn.status != NEVPNStatusDisconnected && conn.status != NEVPNStatusInvalid) {
+        (void)dispatch_semaphore_wait(stopSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeoutSeconds * NSEC_PER_SEC)));
+    }
+    [[NSNotificationCenter defaultCenter] removeObserver:observer];
+    return (conn.status == NEVPNStatusDisconnected || conn.status == NEVPNStatusInvalid);
+}
+
+static void pt_bundled_extension_versions(NSString **outBundleVersion, NSString **outShortVersion) {
+    NSString *appPath = [[NSBundle mainBundle] bundlePath];
+    if (appPath.length == 0) {
+        return;
+    }
+    NSString *plistPath = [appPath stringByAppendingPathComponent:
+        @"Contents/Library/SystemExtensions/com.nullptrpanic.proxytap.extension.systemextension/Contents/Info.plist"];
+    NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+    if (![dict isKindOfClass:[NSDictionary class]]) {
+        return;
+    }
+    if (outBundleVersion && [dict[@"CFBundleVersion"] isKindOfClass:[NSString class]]) {
+        *outBundleVersion = dict[@"CFBundleVersion"];
+    }
+    if (outShortVersion && [dict[@"CFBundleShortVersionString"] isKindOfClass:[NSString class]]) {
+        *outShortVersion = dict[@"CFBundleShortVersionString"];
+    }
+}
+
+static BOOL pt_ext_state_is_enabled(int32_t state) {
+    return (state == PT_EXT_STATE_ENABLED_MATCHING || state == PT_EXT_STATE_ENABLED_STALE);
+}
 
 static NSString *pt_format_error(NSError * _Nullable error, NSString *fallback) {
     if (!error) {
@@ -260,7 +307,12 @@ didFinishWithResult:(OSSystemExtensionRequestResult)result {
 - (void)request:(OSSystemExtensionRequest *)request
 foundProperties:(NSArray<OSSystemExtensionProperties *> *)properties API_AVAILABLE(macos(12.0)) {
     (void)request;
+    NSString *expectedVer = nil;
+    NSString *expectedShort = nil;
+    pt_bundled_extension_versions(&expectedVer, &expectedShort);
+
     BOOL anyEnabled = NO;
+    BOOL anyEnabledMatchingVersion = NO;
     BOOL anyDisabledOrAwaiting = NO;
     for (OSSystemExtensionProperties *prop in properties) {
         if (prop.isUninstalling) {
@@ -268,18 +320,30 @@ foundProperties:(NSArray<OSSystemExtensionProperties *> *)properties API_AVAILAB
         }
         if (prop.isEnabled) {
             anyEnabled = YES;
+            BOOL verMatch = (expectedVer.length > 0 &&
+                             [prop.bundleVersion isEqualToString:expectedVer] &&
+                             (expectedShort.length == 0 ||
+                              [prop.bundleShortVersion isEqualToString:expectedShort]));
+            if (verMatch) {
+                anyEnabledMatchingVersion = YES;
+            }
         } else {
             // Covers BOTH `isAwaitingUserApproval == YES` and macOS 15 `[activated disabled]`
             // (when the user toggled ProxyTap off in System Settings -> Network Extensions).
             anyDisabledOrAwaiting = YES;
         }
     }
-    if (anyEnabled) {
+    if (anyEnabledMatchingVersion) {
         atomic_store(&gNeedsApproval, NO);
-        [self finishWithState:PT_EXT_STATE_ENABLED];
+        [self finishWithState:PT_EXT_STATE_ENABLED_MATCHING];
     } else if (anyDisabledOrAwaiting) {
+        // If an upgraded extension is awaiting approval while an older one is still enabled,
+        // surface NeedsApproval instead of silently running the stale extension.
         atomic_store(&gNeedsApproval, YES);
         [self finishWithState:PT_EXT_STATE_NEEDS_APPROVAL];
+    } else if (anyEnabled) {
+        atomic_store(&gNeedsApproval, NO);
+        [self finishWithState:PT_EXT_STATE_ENABLED_STALE];
     } else {
         [self finishWithState:PT_EXT_STATE_NOT_INSTALLED];
     }
@@ -325,19 +389,25 @@ int32_t proxytap_transparent_status(char **out_error) {
             return PT_STATUS_NOT_IN_APPLICATIONS;
         }
 
+        NSError *err = nil;
+        NETransparentProxyManager *mgr = pt_load_manager_sync(3.0, &err);
+        if (!err && mgr && mgr.connection.status == NEVPNStatusConnected) {
+            atomic_store(&gNeedsApproval, NO);
+            return PT_STATUS_RUNNING;
+        }
+
         int32_t extState = pt_query_extension_state_sync(2.0);
         if (extState == PT_EXT_STATE_NEEDS_APPROVAL) {
+            atomic_store(&gExtensionActivatedThisRun, NO);
             return PT_STATUS_NEEDS_APPROVAL;
         }
 
-        NSError *err = nil;
-        NETransparentProxyManager *mgr = pt_load_manager_sync(3.0, &err);
         if (err) {
             pt_set_error(out_error, pt_format_error(err, @"加载透明代理配置超时"));
             return PT_STATUS_ERROR;
         }
         if (!mgr) {
-            if (extState == PT_EXT_STATE_ENABLED) {
+            if (pt_ext_state_is_enabled(extState)) {
                 return PT_STATUS_STOPPED;
             }
             return atomic_load(&gNeedsApproval) ? PT_STATUS_NEEDS_APPROVAL : PT_STATUS_NOT_INSTALLED;
@@ -353,7 +423,7 @@ int32_t proxytap_transparent_status(char **out_error) {
             case NEVPNStatusDisconnecting:
             case NEVPNStatusInvalid:
             default:
-                if (extState == PT_EXT_STATE_ENABLED) {
+                if (pt_ext_state_is_enabled(extState)) {
                     return PT_STATUS_STOPPED;
                 }
                 return atomic_load(&gNeedsApproval) ? PT_STATUS_NEEDS_APPROVAL : PT_STATUS_STOPPED;
@@ -361,7 +431,10 @@ int32_t proxytap_transparent_status(char **out_error) {
     }
 }
 
-int32_t proxytap_transparent_install(char **out_error) {
+static int32_t pt_transparent_install_inner(char **out_error, BOOL *outTransientTimeout) {
+    if (outTransientTimeout) {
+        *outTransientTimeout = NO;
+    }
     @autoreleasepool {
         if (!pt_is_in_applications()) {
             return PT_STATUS_NOT_IN_APPLICATIONS;
@@ -387,6 +460,9 @@ int32_t proxytap_transparent_install(char **out_error) {
         int32_t code = PT_STATUS_ERROR;
         NSString *errMsg = nil;
         if (waited != 0) {
+            if (outTransientTimeout) {
+                *outTransientTimeout = YES;
+            }
             errMsg = @"激活系统扩展超时，请检查系统设置中的网络扩展权限";
             // Safety cap cleanup only if no callback ever arrived after timeout.
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_SEC)),
@@ -408,8 +484,16 @@ int32_t proxytap_transparent_install(char **out_error) {
             int32_t postState = pt_query_extension_state_sync(2.0);
             if (postState == PT_EXT_STATE_NEEDS_APPROVAL) {
                 atomic_store(&gNeedsApproval, YES);
+                atomic_store(&gExtensionActivatedThisRun, NO);
                 return PT_STATUS_NEEDS_APPROVAL;
             }
+            atomic_store(
+                &gExtensionActivatedThisRun,
+                (postState == PT_EXT_STATE_ENABLED_MATCHING || postState == PT_EXT_STATE_UNKNOWN)
+                    ? YES
+                    : NO);
+        } else if (code == PT_STATUS_NEEDS_APPROVAL) {
+            atomic_store(&gExtensionActivatedThisRun, NO);
         }
 
         if (code == PT_STATUS_ERROR && errMsg) {
@@ -417,6 +501,10 @@ int32_t proxytap_transparent_install(char **out_error) {
         }
         return code;
     }
+}
+
+int32_t proxytap_transparent_install(char **out_error) {
+    return pt_transparent_install_inner(out_error, NULL);
 }
 
 static BOOL pt_send_message_sync(NETunnelProviderSession *session,
@@ -490,6 +578,28 @@ static BOOL pt_send_message_sync(NETunnelProviderSession *session,
     return YES;
 }
 
+static BOOL pt_is_config_rejection_error(NSError * _Nullable err) {
+    return (err != nil &&
+            [err.domain isEqualToString:@"com.nullptrpanic.proxytap.transparent"] &&
+            err.code == -1006);
+}
+
+static void pt_best_effort_persist_config(NETransparentProxyManager *mgr, NSString *configStr) {
+    if (![mgr.protocolConfiguration isKindOfClass:[NETunnelProviderProtocol class]]) {
+        return;
+    }
+    NETunnelProviderProtocol *proto =
+        (NETunnelProviderProtocol *)[mgr.protocolConfiguration copy];
+    proto.providerConfiguration = @{ kConfigJsonKey: configStr };
+    mgr.protocolConfiguration = proto;
+    dispatch_semaphore_t saveSem = dispatch_semaphore_create(0);
+    [mgr saveToPreferencesWithCompletionHandler:^(NSError * _Nullable error) {
+        (void)error;
+        dispatch_semaphore_signal(saveSem);
+    }];
+    (void)dispatch_semaphore_wait(saveSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2000 * NSEC_PER_MSEC)));
+}
+
 int32_t proxytap_transparent_start(const char *config_json, char **out_error) {
     @autoreleasepool {
         if (!config_json) {
@@ -502,9 +612,43 @@ int32_t proxytap_transparent_start(const char *config_json, char **out_error) {
             return PT_STATUS_ERROR;
         }
 
-        int32_t installCode = proxytap_transparent_install(out_error);
-        if (installCode != PT_STATUS_OK) {
-            return installCode;
+        if (!pt_is_in_applications()) {
+            return PT_STATUS_NOT_IN_APPLICATIONS;
+        }
+
+        BOOL skipInstall = NO;
+        if (atomic_load(&gExtensionActivatedThisRun)) {
+            int32_t extState = pt_query_extension_state_sync(2.0);
+            if (extState == PT_EXT_STATE_ENABLED_MATCHING) {
+                skipInstall = YES;
+            } else if (extState == PT_EXT_STATE_NEEDS_APPROVAL) {
+                atomic_store(&gExtensionActivatedThisRun, NO);
+                return PT_STATUS_NEEDS_APPROVAL;
+            }
+        }
+        if (!skipInstall) {
+            char *installErr = NULL;
+            BOOL installTransient = NO;
+            int32_t installCode = pt_transparent_install_inner(&installErr, &installTransient);
+            if (installCode != PT_STATUS_OK) {
+                // On cold macOS boot, `sysextd` activation can transiently time out even
+                // though the exact bundled extension version is already installed and enabled.
+                // Never mask non-timeout activation failures or stale extension versions.
+                if (installCode == PT_STATUS_ERROR &&
+                    installTransient &&
+                    pt_query_extension_state_sync(2.0) == PT_EXT_STATE_ENABLED_MATCHING) {
+                    free(installErr);
+                } else {
+                    if (installErr) {
+                        if (out_error) {
+                            *out_error = installErr;
+                        } else {
+                            free(installErr);
+                        }
+                    }
+                    return installCode;
+                }
+            }
         }
 
         NSError *loadErr = nil;
@@ -513,6 +657,30 @@ int32_t proxytap_transparent_start(const char *config_json, char **out_error) {
             pt_set_error(out_error, pt_format_error(loadErr, @"加载透明代理配置超时"));
             return PT_STATUS_ERROR;
         }
+
+        // If an existing enabled manager already has a live connected tunnel, try hot-syncing
+        // BEFORE mutating `providerConfiguration` so an explicit config rejection (`-1006`)
+        // neither corrupts persisted preferences nor tears down a healthy session.
+        if (mgr != nil && mgr.enabled && mgr.connection.status == NEVPNStatusConnected) {
+            NETunnelProviderSession *liveSession = (NETunnelProviderSession *)mgr.connection;
+            NSError *msgErr = nil;
+            if (pt_send_message_sync(liveSession, configStr, 3.0, &msgErr)) {
+                pt_best_effort_persist_config(mgr, configStr);
+                return PT_STATUS_RUNNING;
+            }
+            if (pt_is_config_rejection_error(msgErr)) {
+                pt_set_error(out_error, pt_format_error(msgErr, @"透明代理扩展拒绝了配置更新"));
+                return PT_STATUS_ERROR;
+            }
+            // Transport failure or timeout (e.g. unresponsive stale session after sleep/reboot):
+            // stop cleanly and confirm disconnect before saving preferences and starting fresh.
+            [liveSession stopVPNTunnel];
+            if (!pt_wait_for_disconnect(liveSession, 2.5)) {
+                pt_set_error(out_error, @"停止异常透明代理隧道超时，请稍后重试");
+                return PT_STATUS_ERROR;
+            }
+        }
+
         BOOL isNewManager = (mgr == nil);
         if (isNewManager) {
             mgr = [[NETransparentProxyManager alloc] init];
@@ -587,11 +755,23 @@ int32_t proxytap_transparent_start(const char *config_json, char **out_error) {
         NETunnelProviderSession *session = (NETunnelProviderSession *)mgr.connection;
         if (session.status == NEVPNStatusConnected) {
             NSError *msgErr = nil;
-            if (!pt_send_message_sync(session, configStr, 3.0, &msgErr)) {
-                pt_set_error(out_error, pt_format_error(msgErr, @"同步透明代理配置失败"));
+            if (pt_send_message_sync(session, configStr, 3.0, &msgErr)) {
+                return PT_STATUS_RUNNING;
+            }
+            if (pt_is_config_rejection_error(msgErr)) {
+                pt_set_error(out_error, pt_format_error(msgErr, @"透明代理扩展拒绝了配置更新"));
                 return PT_STATUS_ERROR;
             }
-            return PT_STATUS_RUNNING;
+            [session stopVPNTunnel];
+            if (!pt_wait_for_disconnect(session, 2.5)) {
+                pt_set_error(out_error, @"停止异常透明代理隧道超时，请稍后重试");
+                return PT_STATUS_ERROR;
+            }
+        } else if (session.status == NEVPNStatusDisconnecting) {
+            if (!pt_wait_for_disconnect(session, 2.5)) {
+                pt_set_error(out_error, @"等待透明代理隧道断开超时，请稍后重试");
+                return PT_STATUS_ERROR;
+            }
         }
 
         dispatch_semaphore_t connSem = dispatch_semaphore_create(0);
@@ -599,7 +779,6 @@ int32_t proxytap_transparent_start(const char *config_json, char **out_error) {
         __block NEVPNStatus observedStatus = session.status;
         __block BOOL sawConnecting = (session.status == NEVPNStatusConnecting ||
                                       session.status == NEVPNStatusReasserting);
-        __block BOOL startIssued = NO;
         id observer = [[NSNotificationCenter defaultCenter]
             addObserverForName:NEVPNStatusDidChangeNotification
                         object:session
@@ -614,8 +793,11 @@ int32_t proxytap_transparent_start(const char *config_json, char **out_error) {
                     sawConnecting = YES;
                 } else if (st == NEVPNStatusConnected) {
                     shouldSignal = YES;
-                } else if ((sawConnecting || startIssued) &&
+                } else if (sawConnecting &&
                            (st == NEVPNStatusDisconnected || st == NEVPNStatusInvalid)) {
+                    // Only abort early if the tunnel actually entered Connecting/Reasserting and
+                    // dropped back to Disconnected — never abort on a stale pre-start Disconnected
+                    // notification delivered right after `loadFromPreferencesWithCompletionHandler:`.
                     shouldSignal = YES;
                 }
             }
@@ -624,9 +806,6 @@ int32_t proxytap_transparent_start(const char *config_json, char **out_error) {
             }
         }];
 
-        @synchronized (stateLock) {
-            startIssued = YES;
-        }
         NSError *startErr = nil;
         BOOL started = [session startVPNTunnelWithOptions:@{ kConfigJsonKey: configStr }
                                            andReturnError:&startErr];
@@ -637,7 +816,7 @@ int32_t proxytap_transparent_start(const char *config_json, char **out_error) {
         }
 
         if (session.status != NEVPNStatusConnected) {
-            (void)dispatch_semaphore_wait(connSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8000 * NSEC_PER_MSEC)));
+            (void)dispatch_semaphore_wait(connSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12000 * NSEC_PER_MSEC)));
         }
         [[NSNotificationCenter defaultCenter] removeObserver:observer];
 
@@ -685,11 +864,13 @@ int32_t proxytap_transparent_sync(const char *config_json, char **out_error) {
             return PT_STATUS_ERROR;
         }
         if (!mgr) {
-            return PT_STATUS_OK;
+            pt_set_error(out_error, @"透明代理扩展尚未配置，规则未同步到扩展");
+            return PT_STATUS_ERROR;
         }
         NETunnelProviderSession *session = (NETunnelProviderSession *)mgr.connection;
         if (session.status != NEVPNStatusConnected && session.status != NEVPNStatusConnecting) {
-            return PT_STATUS_OK;
+            pt_set_error(out_error, @"透明代理扩展当前未连接，规则尚未应用到扩展");
+            return PT_STATUS_ERROR;
         }
         NSError *msgErr = nil;
         if (!pt_send_message_sync(session, configStr, 3.0, &msgErr)) {
@@ -698,18 +879,7 @@ int32_t proxytap_transparent_sync(const char *config_json, char **out_error) {
         }
         // Best-effort persist the latest snapshot into `providerConfiguration` so a macOS
         // system-initiated extension restart never boots with stale rules or MITM settings.
-        if ([mgr.protocolConfiguration isKindOfClass:[NETunnelProviderProtocol class]]) {
-            NETunnelProviderProtocol *proto =
-                (NETunnelProviderProtocol *)[mgr.protocolConfiguration copy];
-            proto.providerConfiguration = @{ kConfigJsonKey: configStr };
-            mgr.protocolConfiguration = proto;
-            dispatch_semaphore_t saveSem = dispatch_semaphore_create(0);
-            [mgr saveToPreferencesWithCompletionHandler:^(NSError * _Nullable error) {
-                (void)error;
-                dispatch_semaphore_signal(saveSem);
-            }];
-            (void)dispatch_semaphore_wait(saveSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2000 * NSEC_PER_MSEC)));
-        }
+        pt_best_effort_persist_config(mgr, configStr);
         return PT_STATUS_OK;
     }
 }
@@ -729,25 +899,11 @@ int32_t proxytap_transparent_stop(char **out_error) {
         if (conn.status == NEVPNStatusDisconnected || conn.status == NEVPNStatusInvalid) {
             return PT_STATUS_OK;
         }
-
-        dispatch_semaphore_t stopSem = dispatch_semaphore_create(0);
-        id observer = [[NSNotificationCenter defaultCenter]
-            addObserverForName:NEVPNStatusDidChangeNotification
-                        object:conn
-                         queue:nil
-                    usingBlock:^(NSNotification * _Nonnull note) {
-            (void)note;
-            if (conn.status == NEVPNStatusDisconnected || conn.status == NEVPNStatusInvalid) {
-                dispatch_semaphore_signal(stopSem);
-            }
-        }];
-
         [conn stopVPNTunnel];
-
-        if (conn.status != NEVPNStatusDisconnected && conn.status != NEVPNStatusInvalid) {
-            (void)dispatch_semaphore_wait(stopSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1200 * NSEC_PER_MSEC)));
+        if (!pt_wait_for_disconnect(conn, 1.8)) {
+            pt_set_error(out_error, @"停止透明代理隧道超时，扩展仍在断开中");
+            return PT_STATUS_ERROR;
         }
-        [[NSNotificationCenter defaultCenter] removeObserver:observer];
         return PT_STATUS_OK;
     }
 }

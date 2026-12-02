@@ -159,6 +159,80 @@ fn main() {
             })
             .detach();
 
+            // Lightweight transparent proxy health & cold-boot recovery watchdog: only active while
+            // both the proxy master switch and transparent proxy are enabled. Recovers from cold
+            // macOS reboot races (when `nesessionmanager`/`sysextd` finish warming up after login),
+            // converges `Starting -> Running` status, and self-heals after sleep/wake drops.
+            let tp_watch_ctrl = Arc::clone(&app_controller);
+            let tp_watch_tray = Rc::clone(&tray);
+            cx.spawn(async move |cx| {
+                let mut consecutive_failures: u32 = 0;
+                loop {
+                    let (enabled, tp_enabled, engine_ready, tp_status) =
+                        tp_watch_ctrl.transparent_watchdog_state();
+                    let delay_secs = if !enabled || !tp_enabled {
+                        consecutive_failures = 0;
+                        5
+                    } else if !engine_ready {
+                        // Local HTTP/PAC engine is still starting up (or rolling back);
+                        // wait briefly before checking again without counting a failure.
+                        consecutive_failures = 0;
+                        2
+                    } else {
+                        match tp_status {
+                            TransparentStatus::Running => {
+                                consecutive_failures = 0;
+                                15
+                            }
+                            TransparentStatus::Starting => 2,
+                            TransparentStatus::NeedsApproval
+                            | TransparentStatus::NotInApplications => 15,
+                            TransparentStatus::Stopped
+                            | TransparentStatus::NotInstalled
+                            | TransparentStatus::Error(_) => match consecutive_failures {
+                                0 => 3,
+                                1 => 6,
+                                2 => 12,
+                                3 => 24,
+                                _ => 60,
+                            },
+                        }
+                    };
+                    cx.background_executor()
+                        .timer(Duration::from_secs(delay_secs))
+                        .await;
+
+                    let (cur_enabled, cur_tp_enabled, cur_ready, _) =
+                        tp_watch_ctrl.transparent_watchdog_state();
+                    if !cur_enabled || !cur_tp_enabled || !cur_ready {
+                        consecutive_failures = 0;
+                        continue;
+                    }
+                    let task_ctrl = Arc::clone(&tp_watch_ctrl);
+                    let changed = cx
+                        .background_executor()
+                        .spawn(async move { task_ctrl.ensure_transparent_running_if_needed() })
+                        .await;
+                    let (after_enabled, after_tp_enabled, _, after_status) =
+                        tp_watch_ctrl.transparent_watchdog_state();
+                    if matches!(
+                        after_status,
+                        TransparentStatus::Running | TransparentStatus::Starting
+                    ) {
+                        consecutive_failures = 0;
+                    } else if after_enabled && after_tp_enabled {
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                    }
+                    if changed {
+                        let after = tp_watch_ctrl.tray_snapshot();
+                        cx.update(|_cx| {
+                            tp_watch_tray.borrow_mut().update(&after);
+                        });
+                    }
+                }
+            })
+            .detach();
+
             // Run shutdown with a strict deadline so quitting can never hang the app.
             let quit_ctrl = Arc::clone(&app_controller);
             cx.on_app_quit(move |_cx| {
@@ -496,11 +570,7 @@ fn handle_tray_event(
                             {
                                 let _ = handle.update(cx, |_, window, cx| {
                                     entity.update(cx, |view, cx| {
-                                        view.focus_target(
-                                            WindowTarget::Pac(PacTab::Overview),
-                                            window,
-                                            cx,
-                                        );
+                                        view.refresh_pac_in_place(window, cx);
                                     });
                                 });
                             }

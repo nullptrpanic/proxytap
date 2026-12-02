@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import Network
 import NetworkExtension
+import Security
 
 enum ProxyMode: String, Codable, Equatable {
     case pac
@@ -263,6 +264,9 @@ struct ResolvedProxy: Equatable {
 struct FlowInput {
     let pid: pid_t?
     let signingIdentifier: String?
+    /// True ONLY when macOS `SecCodeCheckValidity` verified both exact ProxyTap bundle ID AND
+    /// our Apple Developer Team ID (`3U9S9CK5PJ`) against the kernel audit token.
+    let verifiedSelfComponent: Bool
     let appIdentities: [String]
     let hostname: String?
     let remoteIP: String?
@@ -271,6 +275,7 @@ struct FlowInput {
     init(
         pid: pid_t?,
         signingIdentifier: String? = nil,
+        verifiedSelfComponent: Bool = false,
         appIdentities: [String],
         hostname: String?,
         remoteIP: String?,
@@ -278,6 +283,7 @@ struct FlowInput {
     ) {
         self.pid = pid
         self.signingIdentifier = signingIdentifier
+        self.verifiedSelfComponent = verifiedSelfComponent
         self.appIdentities = appIdentities
         self.hostname = hostname
         self.remoteIP = remoteIP
@@ -520,19 +526,11 @@ final class RuleEngine {
 
     private let lock = NSLock()
     private var snapshot: RuntimeSnapshot = .empty
-    private var pacProxySet: Set<String> = []
-    private var pacDirectSet: Set<String> = []
 
     func update(snapshot newSnapshot: RuntimeSnapshot) {
         lock.lock()
         defer { lock.unlock() }
         snapshot = newSnapshot
-        if let proxyDomains = newSnapshot.pacProxyDomains {
-            pacProxySet = Set(proxyDomains.map { IPAddressUtil.normalize($0) })
-        }
-        if let directDomains = newSnapshot.pacDirectDomains {
-            pacDirectSet = Set(directDomains.map { IPAddressUtil.normalize($0) })
-        }
     }
 
     func currentSnapshot() -> RuntimeSnapshot {
@@ -545,8 +543,6 @@ final class RuleEngine {
     func evaluatePrePeek(_ flow: FlowInput) -> PrePeekDecision {
         lock.lock()
         let snap = snapshot
-        let proxySet = pacProxySet
-        let directSet = pacDirectSet
         lock.unlock()
 
         if isBuiltinBypass(flow: flow, hostPid: snap.hostPid) {
@@ -566,6 +562,7 @@ final class RuleEngine {
                 let resolvedFlow = FlowInput(
                     pid: flow.pid,
                     signingIdentifier: flow.signingIdentifier,
+                    verifiedSelfComponent: flow.verifiedSelfComponent,
                     appIdentities: flow.appIdentities,
                     hostname: norm,
                     remoteIP: flow.remoteIP,
@@ -573,8 +570,6 @@ final class RuleEngine {
                 )
                 let decision = evaluateUnlocked(
                     snap: snap,
-                    proxySet: proxySet,
-                    directSet: directSet,
                     flow: resolvedFlow
                 )
                 switch decision {
@@ -755,17 +750,13 @@ final class RuleEngine {
     func evaluateFull(_ flow: FlowInput) -> RuleDecision {
         lock.lock()
         let snap = snapshot
-        let proxySet = pacProxySet
-        let directSet = pacDirectSet
         lock.unlock()
 
-        return evaluateUnlocked(snap: snap, proxySet: proxySet, directSet: directSet, flow: flow)
+        return evaluateUnlocked(snap: snap, flow: flow)
     }
 
     private func evaluateUnlocked(
         snap: RuntimeSnapshot,
-        proxySet: Set<String>,
-        directSet: Set<String>,
         flow: FlowInput
     ) -> RuleDecision {
         // 1. Built-in immutable anti-loop bypass.
@@ -832,21 +823,14 @@ final class RuleEngine {
         !proxy.host.isEmpty && proxy.port > 0
     }
 
-    /// Anti-loop self-process check: trusts ONLY the live host PID or kernel-provided
-    /// `NEFlowMetaData.sourceAppSigningIdentifier`, never forgeable executable or ancestor names.
+    /// Anti-loop self-process check: trusts ONLY the live host PID or a cryptographically
+    /// verified ProxyTap component (`SecCodeCheckValidity` matching exact bundle ID + Team ID),
+    /// never unverified signing identifiers, prefix matches, or forgeable process names.
     private func isSelfProcess(flow: FlowInput, hostPid: UInt32) -> Bool {
         if hostPid > 0, let pid = flow.pid, pid == pid_t(hostPid) {
             return true
         }
-        if let rawSig = flow.signingIdentifier {
-            let lower = rawSig.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            for prefix in Self.selfSigningIdentifiers {
-                if lower == prefix || lower.hasPrefix(prefix + ".") {
-                    return true
-                }
-            }
-        }
-        return false
+        return flow.verifiedSelfComponent
     }
 
     private func isBuiltinBypass(flow: FlowInput, hostPid: UInt32) -> Bool {
@@ -1034,14 +1018,77 @@ final class RuleEngine {
 /// executable basename/path (`proc_pidpath`), enclosing `.app` bundle name/CFBundleIdentifier,
 /// and ancestor `ppid` chain (up to depth 8, cached ~5s) with zero private SPIs.
 final class ProcessIdentityResolver {
+    private static let selfTeamId = "3U9S9CK5PJ"
+    private static let selfExactIdentifiers: Set<String> = Set(RuleEngine.selfSigningIdentifiers)
+    private static let selfRequirement: SecRequirement? = {
+        let clauses = RuleEngine.selfSigningIdentifiers
+            .map { "identifier \"\($0)\"" }
+            .joined(separator: " or ")
+        let expr = "(\(clauses)) and anchor apple generic and certificate leaf[subject.OU] = \"\(selfTeamId)\""
+        var req: SecRequirement?
+        let status = SecRequirementCreateWithString(expr as CFString, SecCSFlags(), &req)
+        return status == errSecSuccess ? req : nil
+    }()
+
     private struct CacheEntry {
         let identities: [String]
+        let expiresAt: CFAbsoluteTime
+    }
+
+    private struct SelfVerifyEntry {
+        let verified: Bool
         let expiresAt: CFAbsoluteTime
     }
 
     private let lock = NSLock()
     private var pidCache: [pid_t: CacheEntry] = [:]
     private var bundleIdCache: [String: String] = [:]
+    private var selfVerifyCache: [Data: SelfVerifyEntry] = [:]
+
+    /// Cryptographically verifies whether the flow's kernel audit token belongs to an authentic
+    /// ProxyTap component signed by our Apple Developer Team ID (`3U9S9CK5PJ`) with an exact
+    /// component identifier. Fast-rejects non-ProxyTap signing IDs without touching Security.framework.
+    func isVerifiedSelfComponent(signingIdentifier: String?, auditTokenData: Data?) -> Bool {
+        guard let rawSig = signingIdentifier else {
+            return false
+        }
+        let lower = rawSig.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard Self.selfExactIdentifiers.contains(lower) else {
+            return false
+        }
+        guard let tokenData = auditTokenData,
+              tokenData.count == MemoryLayout<audit_token_t>.size,
+              let requirement = Self.selfRequirement else {
+            return false
+        }
+
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        if let cached = selfVerifyCache[tokenData], cached.expiresAt > now {
+            let ok = cached.verified
+            lock.unlock()
+            return ok
+        }
+        if selfVerifyCache.count > 64 {
+            selfVerifyCache = selfVerifyCache.filter { $0.value.expiresAt > now }
+        }
+        lock.unlock()
+
+        var guestCode: SecCode?
+        let attrs = [kSecGuestAttributeAudit as String: tokenData] as CFDictionary
+        let copyStatus = SecCodeCopyGuestWithAttributes(nil, attrs, SecCSFlags(), &guestCode)
+        let verified: Bool
+        if copyStatus == errSecSuccess, let code = guestCode {
+            verified = SecCodeCheckValidity(code, SecCSFlags(), requirement) == errSecSuccess
+        } else {
+            verified = false
+        }
+
+        lock.lock()
+        selfVerifyCache[tokenData] = SelfVerifyEntry(verified: verified, expiresAt: now + 30.0)
+        lock.unlock()
+        return verified
+    }
 
     func extractPid(from auditTokenData: Data?) -> pid_t? {
         guard let data = auditTokenData, data.count == MemoryLayout<audit_token_t>.size else {

@@ -373,6 +373,8 @@ pub struct TrafficView {
     has_pending_live_updates: bool,
 
     snapshot: TrafficSnapshot,
+    cached_tcp_groups: Arc<Vec<TcpGroupSnapshot>>,
+    cached_http_exchanges: Arc<Vec<HttpExchangeSummary>>,
     last_version: u64,
     last_search: String,
     last_editor_text: String,
@@ -402,7 +404,7 @@ pub struct TrafficView {
     tcp_tab: TcpInspectorTab,
 
     selected_http_id: Option<u64>,
-    selected_http_detail: Option<HttpExchangeSnapshot>,
+    selected_http_detail: Option<Arc<HttpExchangeSnapshot>>,
     http_tab: HttpInspectorTab,
     req_sub_tab: BodySubTab,
     resp_sub_tab: BodySubTab,
@@ -636,6 +638,8 @@ impl TrafficView {
             editor_has_folds: false,
             has_pending_live_updates: false,
             snapshot: TrafficSnapshot::default(),
+            cached_tcp_groups: Arc::new(Vec::new()),
+            cached_http_exchanges: Arc::new(Vec::new()),
             last_version: 0,
             last_search: String::new(),
             last_editor_text: String::new(),
@@ -994,8 +998,8 @@ impl TrafficView {
             }
         }
         self.rebuild_tables(window, cx);
-        let exs = self.filtered_http_exchanges("");
-        if let Some(first) = exs.first().cloned() {
+        let first = self.cached_http_exchanges.first().cloned();
+        if let Some(first) = first {
             let first_id = first.id;
             self.select_http_exchange(&first, window, cx);
             self.http_dom_table.update(cx, |t, cx| {
@@ -1128,7 +1132,7 @@ impl TrafficView {
     ) {
         self.clear_kv_selection(window, cx);
         self.selected_http_id = Some(ex.id);
-        let detail = self.hub.http_exchange(ex.id);
+        let detail = self.hub.http_exchange(ex.id).map(Arc::new);
         let sse_len = detail.as_ref().map(|d| d.sse_events.len()).unwrap_or(0);
         let ws_len = detail.as_ref().map(|d| d.ws_frames.len()).unwrap_or(0);
         self.last_sse_count = sse_len;
@@ -1393,6 +1397,8 @@ impl TrafficView {
             self.selected_http_id = Some(first.id);
         }
         self.refresh_selected_http_detail(&http_exchanges);
+        self.cached_tcp_groups = Arc::new(tcp_groups);
+        self.cached_http_exchanges = Arc::new(http_exchanges);
     }
 
     fn refresh_selected_http_detail(&mut self, summaries: &[HttpExchangeSummary]) {
@@ -1400,7 +1406,9 @@ impl TrafficView {
             .selected_http_id
             .filter(|id| summaries.iter().any(|s| s.id == *id))
             .or_else(|| summaries.first().map(|s| s.id));
-        self.selected_http_detail = target_id.and_then(|id| self.hub.http_exchange(id));
+        self.selected_http_detail = target_id
+            .and_then(|id| self.hub.http_exchange(id))
+            .map(Arc::new);
     }
 
     fn resolved_tcp_selection(
@@ -1440,7 +1448,7 @@ impl TrafficView {
     fn resolved_http_selection(
         &self,
         exchanges: &[HttpExchangeSummary],
-    ) -> Option<&HttpExchangeSnapshot> {
+    ) -> Option<Arc<HttpExchangeSnapshot>> {
         let target_id = self
             .selected_http_id
             .filter(|id| exchanges.iter().any(|e| e.id == *id))
@@ -1448,18 +1456,17 @@ impl TrafficView {
         self.selected_http_detail
             .as_ref()
             .filter(|d| d.id == target_id)
+            .cloned()
     }
 
     /// Computes `(highlighter_language, text)` currently displayed inside the shared
     /// selectable read-only `Editor` for code/body/raw panes (TCP Raw JSON, Request/Response
     /// Body & Raw HTTP, SSE, and WS). Structured KV panels (Overview & TLS, Headers, Query)
     /// render natively as selectable two-column table cards via `render_kv_panel`.
-    fn compute_editor_payload(&self, cx: &App) -> Option<(&'static str, String)> {
-        let query = self.search_input.read(cx).value().to_string();
+    fn compute_editor_payload(&self, _cx: &App) -> Option<(&'static str, String)> {
         match self.area {
             TrafficArea::Tcp => {
-                let groups = self.filtered_tcp_groups(&query);
-                let (grp, conn) = self.resolved_tcp_selection(&groups)?;
+                let (grp, conn) = self.resolved_tcp_selection(&self.cached_tcp_groups)?;
                 match self.tcp_tab {
                     TcpInspectorTab::Overview | TcpInspectorTab::Connections => None,
                     TcpInspectorTab::RawJson => {
@@ -1472,8 +1479,7 @@ impl TrafficView {
                 }
             }
             TrafficArea::Http => {
-                let exchanges = self.filtered_http_exchanges(&query);
-                let ex = self.resolved_http_selection(&exchanges)?;
+                let ex = self.resolved_http_selection(&self.cached_http_exchanges)?;
                 match self.http_tab {
                     HttpInspectorTab::Overview => None,
                     HttpInspectorTab::Request => match self.req_sub_tab {
@@ -1493,11 +1499,11 @@ impl TrafficView {
                                 ),
                             ))
                         }
-                        BodySubTab::Raw => Some(("headers", build_raw_http_request(ex))),
+                        BodySubTab::Raw => Some(("headers", build_raw_http_request(&ex))),
                     },
                     HttpInspectorTab::Response => match self.resp_sub_tab {
                         BodySubTab::Headers => None,
-                        BodySubTab::Raw => Some(("headers", build_raw_http_response(ex))),
+                        BodySubTab::Raw => Some(("headers", build_raw_http_response(&ex))),
                         _ => {
                             if ex.kind != HttpKind::Http {
                                 None
@@ -1519,8 +1525,8 @@ impl TrafficView {
                         }
                     },
                     HttpInspectorTab::Sse => match self.sse_mode {
-                        SseViewMode::Assembled => Some(("plain", assemble_sse_text(ex))),
-                        SseViewMode::Raw => Some(("headers", format_raw_sse(ex))),
+                        SseViewMode::Assembled => Some(("plain", assemble_sse_text(&ex))),
+                        SseViewMode::Raw => Some(("headers", format_raw_sse(&ex))),
                         SseViewMode::Events => {
                             let sel = self
                                 .selected_sse_seq
@@ -2840,7 +2846,7 @@ impl TrafficView {
         let lang = self.lang;
         let is_dark = theme.is_dark();
 
-        let Some(ex) = self.resolved_http_selection(exchanges).cloned() else {
+        let Some(ex) = self.resolved_http_selection(exchanges) else {
             return div()
                 .size_full()
                 .flex()
@@ -2858,12 +2864,7 @@ impl TrafficView {
 
         let full_url = ex.full_url();
         let copy_url = full_url.clone();
-        let copy_curl = ex.to_curl();
-        let copy_all_raw = format!(
-            "{}\n\n====================\n\n{}",
-            build_raw_http_request(&ex),
-            build_raw_http_response(&ex)
-        );
+        let copy_ex_id = ex.id;
         let now_ms = now_unix_ms();
 
         // Overview is ALWAYS the first tab.
@@ -3164,16 +3165,42 @@ impl TrafficView {
                                             theme,
                                         )
                                         .on_click(
-                                            cx.listener(move |_this, _, _window, cx| {
-                                                write_clipboard(&copy_curl);
-                                                show_hud_toast(
-                                                    tr(
-                                                        lang,
-                                                        "已复制 cURL 命令",
-                                                        "Copied cURL command",
-                                                    ),
-                                                    cx,
-                                                );
+                                            cx.listener(move |this, _, _window, cx| {
+                                                let detail = this
+                                                    .selected_http_detail
+                                                    .as_ref()
+                                                    .filter(|d| d.id == copy_ex_id)
+                                                    .cloned()
+                                                    .or_else(|| {
+                                                        this.controller
+                                                            .traffic_hub()
+                                                            .http_exchange(copy_ex_id)
+                                                            .map(Arc::new)
+                                                    });
+                                                if let Some(detail) = detail {
+                                                    let curl = detail.to_curl_detailed();
+                                                    write_clipboard(&curl.command);
+                                                    let toast = if curl.body_omitted_binary {
+                                                        tr(
+                                                            lang,
+                                                            "已复制 cURL（二进制/过大请求体已省略）",
+                                                            "Copied cURL (binary/oversized body omitted)",
+                                                        )
+                                                    } else if curl.body_truncated {
+                                                        tr(
+                                                            lang,
+                                                            "已复制 cURL（注意：请求体已截断）",
+                                                            "Copied cURL (warning: request body truncated)",
+                                                        )
+                                                    } else {
+                                                        tr(
+                                                            lang,
+                                                            "已复制 cURL 命令",
+                                                            "Copied cURL command",
+                                                        )
+                                                    };
+                                                    show_hud_toast(toast, cx);
+                                                }
                                             }),
                                         ),
                                     ),
@@ -3289,16 +3316,34 @@ impl TrafficView {
                             .text_size(px(11.))
                             .text_color(theme.muted_foreground)
                             .hover(|s| s.text_color(theme.primary))
-                            .on_click(cx.listener(move |_this, _, _window, cx| {
-                                write_clipboard(&copy_all_raw);
-                                show_hud_toast(
-                                    tr(
-                                        lang,
-                                        "已复制请求 + 响应完整报文",
-                                        "Copied full HTTP message",
-                                    ),
-                                    cx,
-                                );
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                let detail = this
+                                    .selected_http_detail
+                                    .as_ref()
+                                    .filter(|d| d.id == copy_ex_id)
+                                    .cloned()
+                                    .or_else(|| {
+                                        this.controller
+                                            .traffic_hub()
+                                            .http_exchange(copy_ex_id)
+                                            .map(Arc::new)
+                                    });
+                                if let Some(detail) = detail {
+                                    let copy_all_raw = format!(
+                                        "{}\n\n====================\n\n{}",
+                                        build_raw_http_request(&detail),
+                                        build_raw_http_response(&detail)
+                                    );
+                                    write_clipboard(&copy_all_raw);
+                                    show_hud_toast(
+                                        tr(
+                                            lang,
+                                            "已复制请求 + 响应完整报文",
+                                            "Copied full HTTP message",
+                                        ),
+                                        cx,
+                                    );
+                                }
                             }))
                             .child(tr(lang, "复制完整报文", "Copy Full")),
                     ),
@@ -4538,9 +4583,8 @@ impl Render for TrafficView {
         let green = success_color(is_dark);
         let amber = warning_color(is_dark);
 
-        let query = self.search_input.read(cx).value().to_string();
-        let tcp_groups = self.filtered_tcp_groups(&query);
-        let http_exchanges = self.filtered_http_exchanges(&query);
+        let tcp_groups = Arc::clone(&self.cached_tcp_groups);
+        let http_exchanges = Arc::clone(&self.cached_http_exchanges);
 
         let left_table: AnyElement = match self.area {
             TrafficArea::Tcp => DataTable::new(&self.tcp_table)

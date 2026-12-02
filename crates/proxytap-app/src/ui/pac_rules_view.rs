@@ -9,7 +9,9 @@ use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, T
 use gpui_kit::component::{ActiveTheme, Disableable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use proxytap_core::pac::{CompiledRulesDetailed, PacRuleAction, PacRuleEntry, PacRuleSource};
+use proxytap_core::pac::{
+    CompiledRulesDetailed, PacRuleAction, PacRuleEntry, PacRuleSource, parse_autoproxy_rule_line,
+};
 use proxytap_tray::AppLanguage;
 
 use crate::platform::{show_hud_toast, write_clipboard};
@@ -92,19 +94,8 @@ pub fn upsert_user_rule(existing: &str, domain: &str, target_action: PacRuleActi
     let mut out_lines: Vec<String> = Vec::new();
     let mut replaced = false;
     for line in existing.lines() {
-        let trimmed = line.trim();
-        let body = trimmed.strip_prefix("@@").unwrap_or(trimmed).trim();
-        let stripped = body
-            .strip_prefix("||")
-            .or_else(|| body.strip_prefix('|'))
-            .unwrap_or(body)
-            .trim_start_matches('.')
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-        if !trimmed.is_empty()
-            && !trimmed.starts_with('!')
-            && !trimmed.starts_with('[')
-            && stripped == normalized
+        if let Some((_, existing_domain)) = parse_autoproxy_rule_line(line)
+            && existing_domain == normalized
         {
             if !replaced {
                 out_lines.push(replacement.clone());
@@ -472,6 +463,7 @@ pub struct PacRulesView {
     filter: RuleFilter,
     search_input: Entity<InputState>,
     editor: Entity<TextareaState>,
+    loaded_user_rules: String,
     table_state: Entity<TableState<PacTableDelegate>>,
     detailed: CompiledRulesDetailed,
     shown_count: usize,
@@ -552,6 +544,7 @@ impl PacRulesView {
             filter: RuleFilter::All,
             search_input,
             editor,
+            loaded_user_rules: String::new(),
             table_state,
             detailed: CompiledRulesDetailed::default(),
             shown_count: 0,
@@ -580,25 +573,56 @@ impl PacRulesView {
         cx.notify();
     }
 
+    pub fn has_unsaved_user_rules(&self, cx: &App) -> bool {
+        self.editor.read(cx).value() != self.loaded_user_rules
+    }
+
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload_inner(false, window, cx);
+    }
+
+    /// Refreshes compiled PAC overview and script while preserving unsaved text in the
+    /// User Rules editor if the user has uncommitted edits.
+    pub fn reload_preserving_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload_inner(true, window, cx);
+    }
+
+    fn reload_inner(
+        &mut self,
+        preserve_unsaved_editor: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.loading = true;
         cx.notify();
 
+        let lang = self.controller.config().language;
         let ctrl = Arc::clone(&self.controller);
         // Storing the task cancels any superseded in-flight compilation automatically.
         self._reload_task = Some(cx.spawn_in(window, async move |weak, cx| {
-            let (user_text, detailed, pac_js, pac_url, script_lines) = cx
+            let (user_res, detailed, pac_js, pac_url, script_lines) = cx
                 .background_executor()
                 .spawn(async move {
-                    let user_text = ctrl.get_user_rules();
+                    let user_res = ctrl.get_user_rules();
                     let (detailed, pac_js, pac_url) = ctrl.pac_overview();
                     let script_lines: Vec<String> = pac_js.lines().map(ToOwned::to_owned).collect();
-                    (user_text, detailed, pac_js, pac_url, script_lines)
+                    (user_res, detailed, pac_js, pac_url, script_lines)
                 })
                 .await;
             let _ = weak.update_in(cx, |this, window, cx| {
-                this.editor
-                    .update(cx, |s, cx| s.set_value(user_text, window, cx));
+                match user_res {
+                    Ok(user_text) => {
+                        let keep_draft = preserve_unsaved_editor && this.has_unsaved_user_rules(cx);
+                        if !keep_draft {
+                            this.loaded_user_rules = user_text.clone();
+                            this.editor
+                                .update(cx, |s, cx| s.set_value(user_text, window, cx));
+                        }
+                    }
+                    Err(err) => {
+                        (this.on_saved)(Some(format_controller_error(lang, &err)), true, cx);
+                    }
+                }
                 this.detailed = detailed;
                 this.pac_script = pac_js;
                 this.script_lines = Arc::new(script_lines);
@@ -668,6 +692,7 @@ impl PacRulesView {
                 this.saving = false;
                 match res {
                     Ok((detailed, pac_js, pac_url, script_lines)) => {
+                        this.loaded_user_rules = updated_text.clone();
                         this.editor
                             .update(cx, |s, cx| s.set_value(updated_text, window, cx));
                         this.detailed = detailed;
@@ -699,6 +724,7 @@ impl PacRulesView {
 
         let ctrl = Arc::clone(&self.controller);
         let on_saved = self.on_saved.clone();
+        let saved_text = text.clone();
         cx.spawn_in(window, async move |weak, cx| {
             let res = cx
                 .background_executor()
@@ -709,6 +735,7 @@ impl PacRulesView {
                     this.saving = false;
                     match res {
                         Ok(_) => {
+                            this.loaded_user_rules = saved_text;
                             (this.on_saved)(None, false, cx);
                             show_hud_toast(tr(lang, "已更新 PAC 规则", "Updated PAC rules"), cx);
                             close_window_deferred(window, cx);
@@ -1229,6 +1256,22 @@ mod tests {
         assert_eq!(
             appended,
             "! custom rules\n@@||github.com\n@@||internal.corp\n||openai.com\n"
+        );
+    }
+
+    #[test]
+    fn upsert_user_rule_replaces_scheme_path_port_and_separator_autoproxy_variants() {
+        let initial = "\
+! mixed autoproxy forms
+@@||https://example.com/foo/bar
+||example.com^
+|http://example.com:8443/v1?x=1
+||keep.example.net
+";
+        let updated = upsert_user_rule(initial, "example.com", PacRuleAction::Proxy);
+        assert_eq!(
+            updated,
+            "! mixed autoproxy forms\n||example.com\n||keep.example.net\n"
         );
     }
 }

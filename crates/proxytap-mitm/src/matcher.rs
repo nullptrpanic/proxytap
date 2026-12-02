@@ -2,15 +2,12 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::model::{MitmConfig, MitmRule, MitmRuleAction};
 
-const SELF_SIGNING_IDENTIFIERS: &[&str] = &[
-    "com.nullptrpanic.proxytap",
-    "com.nullptrpanic.proxytap.extension",
-    "com.nullptrpanic.proxytap.daemon",
-];
-
 #[derive(Debug, Clone, Default)]
 pub struct MitmFlowContext {
     pub pid: Option<u32>,
+    /// True ONLY when the caller cryptographically verified the peer as an authentic ProxyTap
+    /// component (exact bundle ID + Apple Developer Team ID). Never inferred from `app_identities`.
+    pub verified_self_component: bool,
     pub app_identities: Vec<String>,
     pub hostname: Option<String>,
     pub remote_ip: Option<String>,
@@ -103,6 +100,7 @@ pub fn evaluate_mitm_for_pac_host(config: &MitmConfig, host: &str) -> bool {
         config,
         &MitmFlowContext {
             pid: None,
+            verified_self_component: false,
             app_identities: Vec::new(),
             hostname,
             remote_ip,
@@ -128,19 +126,10 @@ pub(crate) fn rule_matches(rule: &MitmRule, flow: &MitmFlowContext) -> bool {
 }
 
 pub(crate) fn is_self_process(flow: &MitmFlowContext, host_pid: u32) -> bool {
-    if host_pid > 0 && flow.pid == Some(host_pid) {
+    if flow.verified_self_component {
         return true;
     }
-    flow.app_identities.iter().any(|ident| {
-        let lower = ident.trim().to_ascii_lowercase();
-        SELF_SIGNING_IDENTIFIERS.iter().any(|prefix| {
-            lower == *prefix
-                || lower.starts_with(&format!("{prefix}."))
-                || lower == "proxytap-app"
-                || lower == "proxytap-daemon"
-                || lower == "proxytap.app"
-        })
-    })
+    host_pid > 0 && flow.pid == Some(host_pid)
 }
 
 fn matches_apps(patterns: &[String], identities: &[String]) -> bool {
@@ -360,6 +349,40 @@ mod tests {
         );
         assert!(!self_flow.decrypt);
         assert_eq!(self_flow.origin, MitmMatchOrigin::SelfProcess);
+
+        // Verified self component is bypassed, while spoofed names / unverified bundle IDs in
+        // `app_identities` must NEVER bypass user MITM rules!
+        let verified_self = evaluate_mitm(
+            &default_cfg,
+            &MitmFlowContext {
+                verified_self_component: true,
+                hostname: Some("www.google.com".to_string()),
+                enforce_app_filter: true,
+                ..Default::default()
+            },
+            0,
+        );
+        assert!(!verified_self.decrypt);
+        assert_eq!(verified_self.origin, MitmMatchOrigin::SelfProcess);
+
+        let spoofed = evaluate_mitm(
+            &default_cfg,
+            &MitmFlowContext {
+                app_identities: vec![
+                    "proxytap-app".to_string(),
+                    "com.nullptrpanic.proxytap".to_string(),
+                    "com.nullptrpanic.proxytap.evil".to_string(),
+                ],
+                hostname: Some("www.google.com".to_string()),
+                enforce_app_filter: true,
+                ..Default::default()
+            },
+            0,
+        );
+        assert!(
+            spoofed.decrypt,
+            "spoofed plain names or unverified bundle IDs must NOT bypass MITM rules"
+        );
 
         // Custom ordered rules with app filter and IP range.
         let cfg = MitmConfig {

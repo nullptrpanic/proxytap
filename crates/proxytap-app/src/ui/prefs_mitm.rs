@@ -564,6 +564,7 @@ impl PrefsView {
 
         let flow = MitmFlowContext {
             pid: None,
+            verified_self_component: false,
             app_identities,
             hostname,
             remote_ip,
@@ -3084,25 +3085,17 @@ impl PrefsView {
         self.mitm_ca_busy = true;
         cx.notify();
 
-        let ca = self.controller.mitm_ca();
         let ctrl = std::sync::Arc::clone(&self.controller);
-        let was_enabled = self.mitm_enabled || ctrl.config().mitm.enabled;
         let lang = self.language;
         cx.spawn_in(window, async move |weak, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move {
-                    let info = ca.regenerate_ca()?;
-                    if was_enabled {
-                        let _ = ctrl.set_mitm_enabled(false);
-                    }
-                    Ok(info)
-                })
+                .spawn(async move { ctrl.regenerate_mitm_ca() })
                 .await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 this.mitm_ca_busy = false;
                 match res {
-                    Ok(info) => {
+                    Ok((info, was_enabled)) => {
                         this.mitm_ca_info = Some(info);
                         if was_enabled {
                             this.mitm_enabled = false;
@@ -3125,8 +3118,7 @@ impl PrefsView {
                             cx,
                         );
                     }
-                    Err(err) => {
-                        let ctrl_err = proxytap_tray::ControllerError::MitmCa(err);
+                    Err(ctrl_err) => {
                         (this.on_saved)(Some(format_controller_error(lang, &ctrl_err)), true, cx);
                     }
                 }

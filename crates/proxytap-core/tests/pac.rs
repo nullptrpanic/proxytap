@@ -539,3 +539,57 @@ async fn fetch_gfwlist_rejects_oversized_response() {
     assert!(err.to_string().contains("体积"), "unexpected err: {err}");
     task.abort();
 }
+
+#[test]
+fn generate_pac_handles_ipv6_loopback_and_domains_starting_with_127_or_169_254() {
+    let compiled = compile_rules("||127.com\n||169.254.example.org\n||google.com\n", "");
+    let pac_v6 = generate_pac(&compiled, "::1", 1087);
+    assert!(
+        pac_v6.contains("PROXY localhost:1087; DIRECT"),
+        "IPv6 loopback listen_addr must emit CFNetwork-compatible localhost directive: {pac_v6}"
+    );
+    assert!(
+        !pac_v6.contains("PROXY ::1:1087"),
+        "PAC must not emit unbracketed IPv6 literal"
+    );
+
+    let pac_ula = generate_pac(&compiled, "fd00::1", 1087);
+    assert!(
+        pac_ula.contains("PROXY [fd00::1]:1087; DIRECT"),
+        "non-loopback IPv6 listen_addr must be bracketed: {pac_ula}"
+    );
+
+    let script = format!(
+        "{pac_v6}\n\
+         JSON.stringify([\n\
+           FindProxyForURL('https://127.com/', '127.com'),\n\
+           FindProxyForURL('https://169.254.example.org/', '169.254.example.org'),\n\
+           FindProxyForURL('http://127.0.0.1:8080/', '127.0.0.1'),\n\
+           FindProxyForURL('http://169.254.169.254/latest/meta-data/', '169.254.169.254'),\n\
+           FindProxyForURL('http://[::1]:1087/', '[::1]'),\n\
+           FindProxyForURL('https://google.com/', 'google.com')\n\
+         ]);\n"
+    );
+    let output = Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", &script])
+        .output()
+        .expect("osascript runs on macOS");
+    assert!(
+        output.status.success(),
+        "osascript failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let res: Vec<String> =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).unwrap();
+    assert_eq!(
+        res,
+        vec![
+            "PROXY localhost:1087; DIRECT", // 127.com is a domain, NOT an IPv4 loopback!
+            "PROXY localhost:1087; DIRECT", // 169.254.example.org is a domain, NOT link-local IPv4!
+            "DIRECT",                       // actual 127.0.0.1 stays DIRECT
+            "DIRECT",                       // actual 169.254.169.254 stays DIRECT
+            "DIRECT",                       // self loopback endpoint stays DIRECT
+            "PROXY localhost:1087; DIRECT", // google.com uses localhost:1087
+        ]
+    );
+}

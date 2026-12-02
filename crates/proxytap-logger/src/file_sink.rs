@@ -2,11 +2,13 @@ use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use log::LevelFilter;
 
 pub const LOG_FILE_NAME: &str = "proxytap.log";
+static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub fn default_log_dir() -> PathBuf {
     if let Ok(home) = env::var("HOME")
@@ -110,8 +112,10 @@ pub struct FileLogHandle {
 }
 
 impl FileLogHandle {
-    /// Pre-validates (and creates if needed) a candidate log directory without mutating the
-    /// live writer handle, so callers can persist `config.json` before switching runtime logging.
+    /// Pre-validates (and creates if needed) a candidate log directory AND confirms that
+    /// `proxytap.log` inside it can actually be opened for writing/appending without mutating the
+    /// live writer handle, so callers fail before committing `config.json` on read-only paths or
+    /// path collisions.
     pub fn validate_dir(dir: &Path) -> io::Result<()> {
         fs::create_dir_all(dir)?;
         let meta = fs::metadata(dir)?;
@@ -120,6 +124,16 @@ impl FileLogHandle {
                 io::ErrorKind::NotADirectory,
                 "log path is not a directory",
             ));
+        }
+        let log_path = dir.join(LOG_FILE_NAME);
+        if log_path.exists() {
+            let _ = open_log_file(&log_path)?;
+        } else {
+            let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let probe = dir.join(format!(".proxytap-log-probe.{}.{seq}", std::process::id()));
+            let res = OpenOptions::new().create_new(true).write(true).open(&probe);
+            let _ = fs::remove_file(&probe);
+            res?;
         }
         Ok(())
     }
@@ -132,12 +146,13 @@ impl FileLogHandle {
         if guard.dir != dir {
             Self::validate_dir(&dir)?;
             let path = dir.join(LOG_FILE_NAME);
-            let current_size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let file = open_log_file(&path)?;
+            let current_size = file.metadata().map(|m| m.len()).unwrap_or(0);
             guard.dir = dir;
-            guard.file = None;
+            guard.file = Some(file);
             guard.current_size = current_size;
         }
-        // Only commit the new size limit AFTER directory validation/creation succeeds.
+        // Only commit the new size limit AFTER directory validation and file open succeed.
         guard.max_size_bytes = max_size_bytes;
         Ok(())
     }
@@ -274,6 +289,29 @@ mod tests {
         let handle = writer.handle();
         let err = handle.set_config(blocker_file.join("nested"), 128);
         assert!(err.is_err());
+        assert_eq!(handle.current_dir(), good_dir);
+        assert_eq!(handle.inner.lock().unwrap().max_size_bytes, 4096);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validate_dir_and_set_config_reject_unwritable_or_directory_log_file() {
+        let base = std::env::temp_dir().join(format!(
+            "proxytap-logger-validate-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let good_dir = base.join("good");
+        let bad_dir = base.join("bad-log-collision");
+        fs::create_dir_all(&good_dir).unwrap();
+        // Create a subdirectory named `proxytap.log` so opening `proxytap.log` as a file fails!
+        fs::create_dir_all(bad_dir.join(LOG_FILE_NAME)).unwrap();
+
+        assert!(FileLogHandle::validate_dir(&bad_dir).is_err());
+        let writer = SingleFileWriter::new(good_dir.clone(), 4096).unwrap();
+        let handle = writer.handle();
+        assert!(handle.set_config(bad_dir, 512).is_err());
         assert_eq!(handle.current_dir(), good_dir);
         assert_eq!(handle.inner.lock().unwrap().max_size_bytes, 4096);
 

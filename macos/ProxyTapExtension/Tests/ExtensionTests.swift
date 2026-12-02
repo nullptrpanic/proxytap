@@ -73,6 +73,69 @@ func runSnifferTests() {
     let partial = hello.prefix(24)
     assertEqual(ProtocolSniffer.sniffHostname(from: Data(partial)), .needMoreData, "Partial TLS ClientHello")
 
+    // 2b. Multi-record TLS ClientHello (e.g. fragmented across 3 Handshake records + >8 KiB padded record)
+    let helloBytes = Array(hello)
+    let handshakePayload = Array(helloBytes.dropFirst(5))
+    func wrapTlsRecord(_ chunk: [UInt8]) -> [UInt8] {
+        return [0x16, 0x03, 0x01, UInt8((chunk.count >> 8) & 0xFF), UInt8(chunk.count & 0xFF)] + chunk
+    }
+    let rec1 = wrapTlsRecord(Array(handshakePayload[0..<18]))
+    let rec2 = wrapTlsRecord(Array(handshakePayload[18..<45]))
+    let rec3 = wrapTlsRecord(Array(handshakePayload[45...]))
+    assertEqual(
+        ProtocolSniffer.sniffHostname(from: Data(rec1)),
+        .needMoreData,
+        "First TLS fragment alone requests more data"
+    )
+    assertEqual(
+        ProtocolSniffer.sniffHostname(from: Data(rec1 + rec2)),
+        .needMoreData,
+        "First two TLS fragments still request more data"
+    )
+    assertEqual(
+        ProtocolSniffer.sniffHostname(from: Data(rec1 + rec2 + rec3)),
+        .hostname("api.github.com"),
+        "Reassembled multi-record TLS ClientHello extracts SNI"
+    )
+
+    // 2c. Large padded TLS ClientHello (>8192 bytes, split across 2 TLS records with SNI near the end)
+    var largeExts: [UInt8] = []
+    let padLen = 9000
+    largeExts.append(contentsOf: [0x00, 0x15, UInt8((padLen >> 8) & 0xFF), UInt8(padLen & 0xFF)])
+    largeExts.append(contentsOf: [UInt8](repeating: 0x00, count: padLen))
+    let pqHost = Array("pq.example.org".utf8)
+    let pqListLen = 1 + 2 + pqHost.count
+    let pqExtLen = 2 + pqListLen
+    largeExts.append(contentsOf: [
+        0x00, 0x00,
+        UInt8((pqExtLen >> 8) & 0xFF), UInt8(pqExtLen & 0xFF),
+        UInt8((pqListLen >> 8) & 0xFF), UInt8(pqListLen & 0xFF),
+        0x00,
+        UInt8((pqHost.count >> 8) & 0xFF), UInt8(pqHost.count & 0xFF),
+    ])
+    largeExts.append(contentsOf: pqHost)
+    var largeBody: [UInt8] = [0x03, 0x03]
+    largeBody.append(contentsOf: [UInt8](repeating: 0xBB, count: 32))
+    largeBody.append(0x00)
+    largeBody.append(contentsOf: [0x00, 0x02, 0x13, 0x01])
+    largeBody.append(contentsOf: [0x01, 0x00])
+    largeBody.append(UInt8((largeExts.count >> 8) & 0xFF))
+    largeExts.count <= 0xFFFF ? largeBody.append(UInt8(largeExts.count & 0xFF)) : ()
+    largeBody.append(contentsOf: largeExts)
+    let largeHandshake: [UInt8] = [
+        0x01,
+        UInt8((largeBody.count >> 16) & 0xFF),
+        UInt8((largeBody.count >> 8) & 0xFF),
+        UInt8(largeBody.count & 0xFF),
+    ] + largeBody
+    let splitAt = 5000
+    let largeRecs = wrapTlsRecord(Array(largeHandshake[0..<splitAt])) + wrapTlsRecord(Array(largeHandshake[splitAt...]))
+    assertEqual(
+        ProtocolSniffer.sniffHostname(from: Data(largeRecs)),
+        .hostname("pq.example.org"),
+        "Multi-record >8KiB ClientHello extracts SNI past old 8KiB cap"
+    )
+
     // 3. TLS SNI containing an IPv4 literal is rejected
     let ipHello = buildClientHello(sni: "1.1.1.1")
     assertEqual(ProtocolSniffer.sniffHostname(from: ipHello), .notDetected, "IPv4 SNI rejected")
@@ -157,15 +220,26 @@ func runRuleEngineTests() {
         .direct,
         "Self PID bypass"
     )
-    // Built-in self signing ID bypass (must come from kernel-verified signingIdentifier!)
+    // Built-in self component bypass requires cryptographic Team-ID + exact ID verification!
     assertEqual(
-        engine.evaluateFull(FlowInput(pid: 123, signingIdentifier: "com.nullptrpanic.proxytap", appIdentities: ["com.nullptrpanic.proxytap"], hostname: "google.com", remoteIP: "142.250.1.1", remotePort: 443)),
+        engine.evaluateFull(FlowInput(pid: 123, signingIdentifier: "com.nullptrpanic.proxytap", verifiedSelfComponent: true, appIdentities: ["com.nullptrpanic.proxytap"], hostname: "google.com", remoteIP: "142.250.1.1", remotePort: 443)),
         .direct,
-        "Self signing ID bypass"
+        "Verified self component bypass"
     )
-    // Untrusted/spoofed executable name `proxytap-app` or spoofed appIdentities without kernel signingIdentifier MUST NOT bypass!
+    // Unverified signingIdentifier (e.g. different Team ID or ad-hoc signed binary claiming same ID or prefix) MUST NOT bypass!
     assertEqual(
-        engine.evaluateFull(FlowInput(pid: 123, signingIdentifier: "com.evil.spoof", appIdentities: ["proxytap-app", "com.nullptrpanic.proxytap"], hostname: "google.com", remoteIP: "142.250.1.1", remotePort: 443)),
+        engine.evaluateFull(FlowInput(pid: 123, signingIdentifier: "com.nullptrpanic.proxytap", verifiedSelfComponent: false, appIdentities: ["com.nullptrpanic.proxytap"], hostname: "google.com", remoteIP: "142.250.1.1", remotePort: 443)),
+        .proxy(ResolvedProxy(host: "127.0.0.1", port: 2087, username: nil, password: nil, isLocalBuiltin: true)),
+        "Unverified Team-ID signingIdentifier must NOT bypass anti-loop self-check"
+    )
+    assertEqual(
+        engine.evaluateFull(FlowInput(pid: 123, signingIdentifier: "com.nullptrpanic.proxytap.evil", verifiedSelfComponent: false, appIdentities: ["com.nullptrpanic.proxytap.evil"], hostname: "google.com", remoteIP: "142.250.1.1", remotePort: 443)),
+        .proxy(ResolvedProxy(host: "127.0.0.1", port: 2087, username: nil, password: nil, isLocalBuiltin: true)),
+        "Prefix-spoofed signingIdentifier must NOT bypass anti-loop self-check"
+    )
+    // Untrusted/spoofed executable name `proxytap-app` or spoofed appIdentities MUST NOT bypass!
+    assertEqual(
+        engine.evaluateFull(FlowInput(pid: 123, signingIdentifier: "com.evil.spoof", verifiedSelfComponent: false, appIdentities: ["proxytap-app", "com.nullptrpanic.proxytap"], hostname: "google.com", remoteIP: "142.250.1.1", remotePort: 443)),
         .proxy(ResolvedProxy(host: "127.0.0.1", port: 2087, username: nil, password: nil, isLocalBuiltin: true)),
         "Spoofed appIdentities must NOT bypass anti-loop self-check"
     )
@@ -391,11 +465,13 @@ struct SharedTransparentFixture: Decodable {
         let name: String
         let mode: ProxyMode
         let app: String
+        let verifiedSelf: Bool?
         let hostname: String?
         let remoteIP: String?
         let expect: String
         enum CodingKeys: String, CodingKey {
             case name, mode, app, hostname, expect
+            case verifiedSelf = "verified_self"
             case remoteIP = "remote_ip"
         }
     }
@@ -432,6 +508,7 @@ func runSharedTransparentRuleParityTests() {
         let decision = engine.evaluateFull(FlowInput(
             pid: 123,
             signingIdentifier: c.app,
+            verifiedSelfComponent: c.verifiedSelf ?? false,
             appIdentities: [c.app],
             hostname: c.hostname,
             remoteIP: c.remoteIP,

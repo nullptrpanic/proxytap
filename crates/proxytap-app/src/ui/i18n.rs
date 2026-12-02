@@ -302,6 +302,12 @@ pub fn format_controller_error(lang: AppLanguage, err: &ControllerError) -> Stri
                 )
             }
         },
+        ControllerError::TransparentSyncFailed(msg) => {
+            format!(
+                "Settings were saved to disk, but syncing to the transparent proxy extension failed (previous rules remain active). Save again to retry: {}",
+                format_transparent_detail(lang, msg)
+            )
+        }
         ControllerError::MitmCa(ca_err) => match ca_err {
             CaError::Io(e) => format!("Failed to read or write Root CA file: {e}"),
             CaError::Rcgen(e) => format!("Failed to generate or sign certificate: {e}"),

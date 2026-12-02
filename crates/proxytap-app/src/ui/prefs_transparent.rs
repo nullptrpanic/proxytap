@@ -718,6 +718,7 @@ impl PrefsView {
             &snapshot,
             &FlowContext {
                 pid: None,
+                verified_self_component: false,
                 app_identities: app_identities.clone(),
                 hostname: hostname.clone(),
                 remote_ip: remote_ip.clone(),
@@ -725,10 +726,12 @@ impl PrefsView {
             },
         );
         let mitm_decrypt = !matches!(route_res.origin, RuleMatchOrigin::BuiltinLoopback)
+            && !matches!(route_res.decision, MatchDecision::Block)
             && evaluate_mitm(
                 &mitm_cfg,
                 &MitmFlowContext {
                     pid: None,
+                    verified_self_component: false,
                     app_identities,
                     hostname,
                     remote_ip,

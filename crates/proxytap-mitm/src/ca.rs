@@ -24,14 +24,6 @@ pub const CA_VALIDITY_DAYS: i64 = 3650; // 10 years
 pub const LEAF_VALIDITY_HOURS: i64 = 24; // 1 day
 const MAX_LEAF_CACHE_ENTRIES: usize = 512;
 
-/// Multi-part public suffixes that must NEVER be wildcarded directly (e.g. `*.com.cn`).
-const MULTI_PART_PUBLIC_SUFFIXES: &[&str] = &[
-    "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn", "co.uk", "org.uk", "ac.uk",
-    "gov.uk", "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp", "com.hk", "org.hk", "edu.hk", "com.tw",
-    "org.tw", "edu.tw", "com.au", "net.au", "org.au", "com.sg", "com.br", "co.kr", "co.in",
-    "com.my", "co.nz", "co.id",
-];
-
 #[derive(Debug, Error)]
 pub enum CaError {
     #[error("读写 CA 证书文件失败：{0}")]
@@ -109,12 +101,12 @@ pub struct CertCacheStats {
     pub misses: u64,
 }
 
-/// Computes the exact single-level wildcard certificate plan (RFC 6125 + PSL guard):
-/// - `www.baidu.com` -> `*.baidu.com` + `baidu.com` (reused by `a.baidu.com`, `news.baidu.com`)
-/// - `baidu.com` -> `*.baidu.com` + `baidu.com`
-/// - `a.b.baidu.com` -> `*.b.baidu.com` + `b.baidu.com` (RFC 6125 single-label wildcard)
-/// - `api.site.com.cn` -> `*.site.com.cn` + `site.com.cn` (never `*.com.cn`)
-/// - `1.2.3.4` -> IP SAN `1.2.3.4` (no wildcard).
+/// Computes an exact-host leaf certificate plan (never issuing sibling wildcards so browsers
+/// cannot coalesce HTTP/2 connections for a second hostname onto a TLS session verified only
+/// for the first upstream host):
+/// - `www.baidu.com` -> DNS SAN `www.baidu.com`
+/// - `a.github.io` -> DNS SAN `a.github.io` (isolated from `b.github.io`)
+/// - `1.2.3.4` -> IP SAN `1.2.3.4`.
 pub fn compute_wildcard_cert_plan(raw_host: &str) -> WildcardCertPlan {
     let trimmed = raw_host
         .trim()
@@ -132,50 +124,15 @@ pub fn compute_wildcard_cert_plan(raw_host: &str) -> WildcardCertPlan {
         };
     }
 
-    let labels: Vec<&str> = trimmed.split('.').filter(|s| !s.is_empty()).collect();
-    if labels.len() <= 1 {
-        let name = if trimmed.is_empty() {
-            "localhost".to_string()
-        } else {
-            trimmed
-        };
-        return WildcardCertPlan {
-            cache_key: format!("dns:{name}"),
-            common_name: name.clone(),
-            dns_sans: vec![name],
-            ip_sans: Vec::new(),
-        };
-    }
-
-    let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
-    let suffix_len = if MULTI_PART_PUBLIC_SUFFIXES.contains(&last_two.as_str()) {
-        2
+    let name = if trimmed.is_empty() {
+        "localhost".to_string()
     } else {
-        1
-    };
-
-    // If `host` is itself a public suffix (edge case), issue exact cert.
-    if labels.len() <= suffix_len {
-        return WildcardCertPlan {
-            cache_key: format!("dns:{trimmed}"),
-            common_name: trimmed.clone(),
-            dns_sans: vec![trimmed],
-            ip_sans: Vec::new(),
-        };
-    }
-
-    // Apex domain (e.g. `baidu.com` or `site.com.cn`) -> wildcard covers apex + all 1st-level subdomains.
-    // Subdomain (e.g. `www.baidu.com` or `a.b.baidu.com`) -> wildcard covers parent + all sibling subdomains.
-    let parent = if labels.len() == suffix_len + 1 {
         trimmed
-    } else {
-        labels[1..].join(".")
     };
-    let wildcard = format!("*.{parent}");
     WildcardCertPlan {
-        cache_key: format!("wc:{wildcard}"),
-        common_name: wildcard.clone(),
-        dns_sans: vec![wildcard, parent],
+        cache_key: format!("dns:{name}"),
+        common_name: name.clone(),
+        dns_sans: vec![name],
         ip_sans: Vec::new(),
     }
 }
@@ -222,6 +179,13 @@ impl MitmCaManager {
 
     pub fn bundle_path(&self) -> PathBuf {
         self.dir.join("mitm-ca-bundle.json")
+    }
+
+    /// Combined PEM trust store containing macOS system roots (when available at
+    /// `/etc/ssl/cert.pem`) plus ProxyTap's Local Root CA, suitable for OpenSSL/curl/Python
+    /// (`SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE`) so non-MITM HTTPS destinations stay trusted.
+    pub fn ca_bundle_pem_path(&self) -> PathBuf {
+        self.dir.join("mitm-ca-bundle.pem")
     }
 
     /// Loads existing 10-year Root CA from disk, or generates and persists a new one ONLY when no
@@ -283,7 +247,7 @@ impl MitmCaManager {
                         rebuild_ca_metadata_from_der(ca_cert_der.as_ref(), actual_fp)
                     });
                 let bundle = PersistedCaBundle {
-                    cert_pem,
+                    cert_pem: cert_pem.clone(),
                     key_pem,
                     metadata: metadata.clone(),
                 };
@@ -293,6 +257,7 @@ impl MitmCaManager {
                 if let Ok(meta_bytes) = serde_json::to_vec_pretty(&metadata) {
                     let _ = write_atomic(&meta_path, &meta_bytes, 0o644);
                 }
+                let _ = self.refresh_combined_ca_bundle(&cert_pem);
                 metadata
             } else {
                 return Err(CaError::Keychain(
@@ -339,6 +304,22 @@ impl MitmCaManager {
             write_atomic(&meta_path, &meta_bytes, 0o644)?;
         }
 
+        let _ = self.refresh_combined_ca_bundle(&bundle.cert_pem);
+
+        Ok(())
+    }
+
+    fn refresh_combined_ca_bundle(&self, ca_cert_pem: &str) -> Result<(), CaError> {
+        let system_pem = fs::read_to_string("/etc/ssl/cert.pem").ok();
+        let combined = build_combined_ca_bundle_pem(system_pem.as_deref(), ca_cert_pem);
+        let bundle_pem_path = self.ca_bundle_pem_path();
+        let matches = fs::read(&bundle_pem_path)
+            .map(|existing| existing == combined.as_bytes())
+            .unwrap_or(false);
+        if !matches {
+            fs::create_dir_all(&self.dir)?;
+            write_atomic(&bundle_pem_path, combined.as_bytes(), 0o644)?;
+        }
         Ok(())
     }
 
@@ -396,6 +377,8 @@ impl MitmCaManager {
             }
             return Err(err);
         }
+
+        let _ = self.refresh_combined_ca_bundle(&cert_pem);
 
         self.ca_generation.fetch_add(1, Ordering::AcqRel);
         self.clear_leaf_cache();
@@ -572,9 +555,13 @@ impl MitmCaManager {
     }
 
     pub fn terminal_trust_env_command(&self) -> String {
-        let p = self.cert_path().display().to_string();
+        if let Ok(cert_pem) = fs::read_to_string(self.cert_path()) {
+            let _ = self.refresh_combined_ca_bundle(&cert_pem);
+        }
+        let ca_only = self.cert_path().display().to_string();
+        let bundle = self.ca_bundle_pem_path().display().to_string();
         format!(
-            "export SSL_CERT_FILE=\"{p}\" NODE_USE_SYSTEM_CA=1 NODE_EXTRA_CA_CERTS=\"{p}\" REQUESTS_CA_BUNDLE=\"{p}\""
+            "export SSL_CERT_FILE=\"{bundle}\" NODE_USE_SYSTEM_CA=1 NODE_EXTRA_CA_CERTS=\"{ca_only}\" REQUESTS_CA_BUNDLE=\"{bundle}\""
         )
     }
 
@@ -928,6 +915,25 @@ mod macos_trust {
     }
 }
 
+fn build_combined_ca_bundle_pem(system_roots_pem: Option<&str>, ca_cert_pem: &str) -> String {
+    let mut out = String::new();
+    if let Some(sys) = system_roots_pem
+        && !sys.trim().is_empty()
+    {
+        out.push_str(sys);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+    out.push_str("# ProxyTap Local Root CA\n");
+    out.push_str(ca_cert_pem);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
 fn build_ca_params() -> CertificateParams {
     let mut params = CertificateParams::default();
     let mut dn = DistinguishedName::new();
@@ -958,133 +964,37 @@ fn format_ymd(dt: OffsetDateTime) -> String {
     )
 }
 
-struct DerTlv<'a> {
-    tag: u8,
-    raw: &'a [u8],
-    value: &'a [u8],
-    rest: &'a [u8],
-}
-
-/// Parses one ASN.1 DER TLV element from `input`.
-fn read_der_tlv(input: &[u8]) -> Option<DerTlv<'_>> {
-    let &tag = input.first()?;
-    let &len_byte = input.get(1)?;
-    let (len, header_len) = if len_byte & 0x80 == 0 {
-        (len_byte as usize, 2usize)
-    } else {
-        let num_bytes = (len_byte & 0x7f) as usize;
-        if num_bytes == 0 || num_bytes > 4 {
-            return None;
-        }
-        let len_slice = input.get(2..2 + num_bytes)?;
-        let mut len = 0usize;
-        for &b in len_slice {
-            len = (len << 8) | (b as usize);
-        }
-        (len, 2 + num_bytes)
-    };
-    let end = header_len.checked_add(len)?;
-    if end > input.len() {
-        return None;
-    }
-    Some(DerTlv {
-        tag,
-        raw: &input[..end],
-        value: &input[header_len..end],
-        rest: &input[end..],
-    })
-}
-
-/// Extracts the DER-encoded `SubjectPublicKeyInfo` field from an X.509 certificate.
-fn extract_x509_spki(cert_der: &[u8]) -> Option<&[u8]> {
-    let cert = read_der_tlv(cert_der)?;
-    if cert.tag != 0x30 {
-        return None;
-    }
-    let tbs = read_der_tlv(cert.value)?;
-    if tbs.tag != 0x30 {
-        return None;
-    }
-    let mut cursor = tbs.value;
-    // Optional `[0] EXPLICIT version` tag.
-    if cursor.first() == Some(&0xA0) {
-        cursor = read_der_tlv(cursor)?.rest;
-    }
-    // Skip serialNumber, signature, issuer, validity, subject.
-    for _ in 0..5 {
-        cursor = read_der_tlv(cursor)?.rest;
-    }
-    let spki = read_der_tlv(cursor)?;
-    (spki.tag == 0x30).then_some(spki.raw)
-}
-
+/// Verifies that an X.509 certificate's `SubjectPublicKeyInfo` matches `ca_key` using
+/// `x509-parser` (avoiding fragile hand-rolled ASN.1 offset walking).
 fn verify_ca_cert_matches_key(cert_der: &[u8], ca_key: &KeyPair) -> bool {
     let expected_spki = ca_key.subject_public_key_info();
-    extract_x509_spki(cert_der) == Some(expected_spki.as_slice())
-}
-
-fn parse_x509_time_ymd(tlv: &DerTlv<'_>) -> Option<String> {
-    let text = std::str::from_utf8(tlv.value).ok()?;
-    match tlv.tag {
-        // UTCTime: YYMMDDHHMMSSZ
-        0x17 if text.len() >= 6 => {
-            let yy: u16 = text.get(0..2)?.parse().ok()?;
-            let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
-            let mm = text.get(2..4)?;
-            let dd = text.get(4..6)?;
-            Some(format!("{year:04}-{mm}-{dd}"))
-        }
-        // GeneralizedTime: YYYYMMDDHHMMSSZ
-        0x18 if text.len() >= 8 => {
-            let yyyy = text.get(0..4)?;
-            let mm = text.get(4..6)?;
-            let dd = text.get(6..8)?;
-            Some(format!("{yyyy}-{mm}-{dd}"))
-        }
-        _ => None,
-    }
+    x509_parser::parse_x509_certificate(cert_der)
+        .is_ok_and(|(_, cert)| cert.public_key().raw == expected_spki.as_slice())
 }
 
 fn extract_x509_validity_dates(cert_der: &[u8]) -> Option<(String, String)> {
-    let cert = read_der_tlv(cert_der)?;
-    if cert.tag != 0x30 {
-        return None;
-    }
-    let tbs = read_der_tlv(cert.value)?;
-    if tbs.tag != 0x30 {
-        return None;
-    }
-    let mut cursor = tbs.value;
-    if cursor.first() == Some(&0xA0) {
-        cursor = read_der_tlv(cursor)?.rest;
-    }
-    // Skip serialNumber, signature, issuer.
-    for _ in 0..3 {
-        cursor = read_der_tlv(cursor)?.rest;
-    }
-    let validity = read_der_tlv(cursor)?;
-    if validity.tag != 0x30 {
-        return None;
-    }
-    let not_before = read_der_tlv(validity.value)?;
-    let not_after = read_der_tlv(not_before.rest)?;
-    Some((
-        parse_x509_time_ymd(&not_before)?,
-        parse_x509_time_ymd(&not_after)?,
-    ))
+    let (_, cert) = x509_parser::parse_x509_certificate(cert_der).ok()?;
+    let validity = cert.validity();
+    let not_before = format_ymd(validity.not_before.to_datetime());
+    let not_after = format_ymd(validity.not_after.to_datetime());
+    Some((not_before, not_after))
 }
 
 fn rebuild_ca_metadata_from_der(cert_der: &[u8], sha256_fingerprint: String) -> CaMetadata {
-    let (not_before_date, not_after_date) =
-        extract_x509_validity_dates(cert_der).unwrap_or_else(|| {
-            let now = OffsetDateTime::now_utc();
-            (
-                format_ymd(now),
-                format_ymd(now + Duration::days(CA_VALIDITY_DAYS)),
-            )
-        });
+    let parsed_cn = x509_parser::parse_x509_certificate(cert_der)
+        .ok()
+        .and_then(|(_, cert)| {
+            cert.subject()
+                .iter_common_name()
+                .next()
+                .and_then(|cn| cn.as_str().ok())
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| CA_COMMON_NAME.to_string());
+    let (not_before_date, not_after_date) = extract_x509_validity_dates(cert_der)
+        .unwrap_or_else(|| ("Unknown".to_string(), "Unknown".to_string()));
     CaMetadata {
-        common_name: CA_COMMON_NAME.to_string(),
+        common_name: parsed_cn,
         not_before_date,
         not_after_date,
         sha256_fingerprint,
@@ -1252,27 +1162,24 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn wildcard_cert_plan_respects_rfc6125_and_public_suffixes() {
+    fn leaf_cert_plan_issues_exact_host_and_isolates_sibling_domains() {
         let p1 = compute_wildcard_cert_plan("www.baidu.com");
-        assert_eq!(p1.common_name, "*.baidu.com");
-        assert_eq!(p1.dns_sans, vec!["*.baidu.com", "baidu.com"]);
+        assert_eq!(p1.common_name, "www.baidu.com");
+        assert_eq!(p1.dns_sans, vec!["www.baidu.com"]);
+        assert_eq!(p1.cache_key, "dns:www.baidu.com");
 
         let p2 = compute_wildcard_cert_plan("a.baidu.com");
-        assert_eq!(p2.cache_key, p1.cache_key);
+        assert_ne!(p2.cache_key, p1.cache_key);
+        assert_eq!(p2.dns_sans, vec!["a.baidu.com"]);
 
-        let apex = compute_wildcard_cert_plan("baidu.com");
-        assert_eq!(apex.cache_key, p1.cache_key);
+        let gh1 = compute_wildcard_cert_plan("alice.github.io");
+        let gh2 = compute_wildcard_cert_plan("bob.github.io");
+        assert_ne!(gh1.cache_key, gh2.cache_key);
+        assert_eq!(gh1.dns_sans, vec!["alice.github.io"]);
+        assert_eq!(gh2.dns_sans, vec!["bob.github.io"]);
 
-        let multi = compute_wildcard_cert_plan("a.b.baidu.com");
-        assert_eq!(multi.common_name, "*.b.baidu.com");
-        assert_eq!(multi.dns_sans, vec!["*.b.baidu.com", "b.baidu.com"]);
-
-        let cn = compute_wildcard_cert_plan("api.site.com.cn");
-        assert_eq!(cn.common_name, "*.site.com.cn");
-        assert_eq!(cn.dns_sans, vec!["*.site.com.cn", "site.com.cn"]);
-
-        let cn_apex = compute_wildcard_cert_plan("site.com.cn");
-        assert_eq!(cn_apex.cache_key, cn.cache_key);
+        let normalized = compute_wildcard_cert_plan("WWW.BAIDU.COM.");
+        assert_eq!(normalized.cache_key, p1.cache_key);
 
         let ip = compute_wildcard_cert_plan("1.2.3.4");
         assert_eq!(ip.common_name, "1.2.3.4");
@@ -1281,7 +1188,7 @@ mod tests {
     }
 
     #[test]
-    fn ca_generates_10y_root_and_caches_1d_wildcard_leaf_certs() {
+    fn ca_generates_10y_root_and_caches_1d_exact_host_leaf_certs() {
         let dir = tempdir().unwrap();
         let mgr = MitmCaManager::new(dir.path().to_path_buf());
 
@@ -1292,17 +1199,21 @@ mod tests {
         assert_eq!(ca.metadata.sha256_fingerprint.split(':').count(), 32);
 
         let leaf1 = mgr.issue_leaf_cert("www.baidu.com").expect("issue leaf 1");
-        assert_eq!(leaf1.dns_sans, vec!["*.baidu.com", "baidu.com"]);
+        assert_eq!(leaf1.dns_sans, vec!["www.baidu.com"]);
         assert!(leaf1.cert_pem.contains("BEGIN CERTIFICATE"));
         assert!(leaf1.key_pem.contains("BEGIN PRIVATE KEY"));
 
-        // Sibling subdomain hits cache without re-signing!
+        // Same host hits cache without re-signing; distinct sibling gets its own exact cert.
+        let leaf1_cached = mgr.issue_leaf_cert("WWW.BAIDU.COM").expect("cached leaf");
+        assert_eq!(leaf1.cert_der, leaf1_cached.cert_der);
+
         let leaf2 = mgr.issue_leaf_cert("a.baidu.com").expect("issue leaf 2");
-        assert_eq!(leaf1.cert_der, leaf2.cert_der);
+        assert_eq!(leaf2.dns_sans, vec!["a.baidu.com"]);
+        assert_ne!(leaf1.cert_der, leaf2.cert_der);
 
         let stats = mgr.cache_stats();
-        assert_eq!(stats.cached_count, 1);
-        assert_eq!(stats.misses, 1);
+        assert_eq!(stats.cached_count, 2);
+        assert_eq!(stats.misses, 2);
         assert_eq!(stats.hits, 1);
 
         // Regenerating CA replaces fingerprint and clears leaf cache.
@@ -1639,5 +1550,50 @@ mod tests {
             recovered2.metadata.sha256_fingerprint,
             original.metadata.sha256_fingerprint
         );
+    }
+
+    #[test]
+    fn terminal_trust_env_uses_combined_ca_bundle_for_ssl_and_requests() {
+        let dir = tempdir().unwrap();
+        let mgr = MitmCaManager::new(dir.path().to_path_buf());
+        let ca = mgr.ensure_ca().expect("init CA");
+        let ca_pem = fs::read_to_string(&ca.cert_path).unwrap();
+
+        let cmd = mgr.terminal_trust_env_command();
+        let bundle_path = mgr.ca_bundle_pem_path();
+        assert!(bundle_path.exists(), "combined bundle PEM must be created");
+        let bundle_text = fs::read_to_string(&bundle_path).unwrap();
+        assert!(
+            bundle_text.contains(ca_pem.trim()),
+            "combined bundle must contain ProxyTap Root CA"
+        );
+        if Path::new("/etc/ssl/cert.pem").exists() {
+            assert!(
+                bundle_text.matches("-----BEGIN CERTIFICATE-----").count() > 1,
+                "combined bundle must preserve macOS system roots alongside ProxyTap CA"
+            );
+        }
+
+        let bundle_str = bundle_path.display().to_string();
+        let cert_str = ca.cert_path.display().to_string();
+        assert!(
+            cmd.contains(&format!("SSL_CERT_FILE=\"{bundle_str}\"")),
+            "SSL_CERT_FILE should point to combined bundle: {cmd}"
+        );
+        assert!(
+            cmd.contains(&format!("REQUESTS_CA_BUNDLE=\"{bundle_str}\"")),
+            "REQUESTS_CA_BUNDLE should point to combined bundle: {cmd}"
+        );
+        assert!(
+            cmd.contains(&format!("NODE_EXTRA_CA_CERTS=\"{cert_str}\"")),
+            "NODE_EXTRA_CA_CERTS should stay pointed at ProxyTap CA cert: {cmd}"
+        );
+
+        // Regenerating CA updates the combined bundle with the new CA cert.
+        let ca2 = mgr.regenerate_ca().expect("regen CA");
+        let ca2_pem = fs::read_to_string(&ca2.cert_path).unwrap();
+        let bundle_text2 = fs::read_to_string(&bundle_path).unwrap();
+        assert!(bundle_text2.contains(ca2_pem.trim()));
+        assert!(!bundle_text2.contains(ca_pem.trim()));
     }
 }

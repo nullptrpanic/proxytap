@@ -26,7 +26,7 @@ use proxytap_traffic::{
 use rustls::crypto::ring;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::sign::CertifiedKey;
-use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use rustls::{ClientConfig, ServerConfig};
 use shadowsocks::relay::socks5::Address;
 use shadowsocks_service::local::context::ServiceContext;
 use shadowsocks_service::local::http::HttpConnectionHandler;
@@ -59,6 +59,38 @@ const MAX_CONNECT_HEADER_BYTES: usize = 8 * 1024;
 const MAX_TLS_CLIENT_HELLO_RECORD_BYTES: usize = 18_432;
 const MAX_TLS_CLIENT_HELLO_TOTAL_BYTES: usize = 64 * 1024;
 const SELF_LOOP_DIAL_ERR: &str = "blocked self-loop dial to local ProxyTap listener";
+/// Caps concurrent macOS `proc_listpids` + `proc_pidinfo` scans so connection bursts never
+/// saturate the blocking thread pool or delay CONNECT/TLS handshakes.
+static LOCAL_PROCESS_RESOLVE_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+fn spawn_detached_process_lookup(
+    peer_addr: SocketAddr,
+    local_http_port: u16,
+    conn_id: u64,
+    traffic_reporter: TrafficReporter,
+) {
+    tokio::spawn(async move {
+        let Ok(_permit) = LOCAL_PROCESS_RESOLVE_SEM.acquire().await else {
+            return;
+        };
+        let proc_info = tokio::task::spawn_blocking(move || {
+            resolve_local_tcp_process(peer_addr, local_http_port)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(p) = proc_info {
+            traffic_reporter.emit(TrafficEvent::ConnMetaUpdated {
+                conn_id,
+                dest_ip: None,
+                dns_reference_ip: None,
+                dest_host: None,
+                route: None,
+                process: Some(p),
+            });
+        }
+    });
+}
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -126,8 +158,10 @@ pub struct MitmRuntime {
     config: RwLock<MitmConfig>,
     pac_policy: RwLock<MitmPacRoutePolicy>,
     ca_trusted: AtomicBool,
+    policy_epoch: AtomicU64,
+    policy_tx: tokio::sync::watch::Sender<u64>,
     internal_token: String,
-    upstream_roots: Arc<RootCertStore>,
+    upstream_verifier: Result<Arc<dyn rustls::client::danger::ServerCertVerifier>, String>,
     cert_cache: Mutex<HashMap<String, CachedCertifiedKey>>,
 }
 
@@ -137,14 +171,17 @@ impl MitmRuntime {
         initial_config: MitmConfig,
         internal_token: String,
     ) -> Arc<Self> {
-        let upstream_roots = Arc::new(build_upstream_root_store());
+        let upstream_verifier = build_platform_upstream_verifier(Vec::new());
+        let (policy_tx, _) = tokio::sync::watch::channel(0u64);
         Arc::new(Self {
             ca,
             config: RwLock::new(initial_config),
             pac_policy: RwLock::new(MitmPacRoutePolicy::AlwaysProxy),
             ca_trusted: AtomicBool::new(true),
+            policy_epoch: AtomicU64::new(0),
+            policy_tx,
             internal_token,
-            upstream_roots,
+            upstream_verifier,
             cert_cache: Mutex::new(HashMap::new()),
         })
     }
@@ -155,17 +192,17 @@ impl MitmRuntime {
         internal_token: String,
         extra_roots_der: Vec<Vec<u8>>,
     ) -> Arc<Self> {
-        let mut roots = build_upstream_root_store();
-        for der in extra_roots_der {
-            let _ = roots.add(CertificateDer::from(der));
-        }
+        let upstream_verifier = build_platform_upstream_verifier(extra_roots_der);
+        let (policy_tx, _) = tokio::sync::watch::channel(0u64);
         Arc::new(Self {
             ca,
             config: RwLock::new(initial_config),
             pac_policy: RwLock::new(MitmPacRoutePolicy::AlwaysProxy),
             ca_trusted: AtomicBool::new(true),
+            policy_epoch: AtomicU64::new(0),
+            policy_tx,
             internal_token,
-            upstream_roots: Arc::new(roots),
+            upstream_verifier,
             cert_cache: Mutex::new(HashMap::new()),
         })
     }
@@ -178,8 +215,25 @@ impl MitmRuntime {
         self.ca_trusted.load(Ordering::Acquire)
     }
 
+    pub fn policy_epoch(&self) -> u64 {
+        self.policy_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn subscribe_policy_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.policy_tx.subscribe()
+    }
+
+    fn bump_policy_epoch(&self) {
+        let next = self
+            .policy_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        let _ = self.policy_tx.send(next);
+    }
+
     pub fn set_ca_trusted(&self, trusted: bool) {
         self.ca_trusted.store(trusted, Ordering::Release);
+        self.bump_policy_epoch();
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -190,6 +244,7 @@ impl MitmRuntime {
         if let Ok(mut guard) = self.config.write() {
             *guard = config;
         }
+        self.bump_policy_epoch();
     }
 
     pub fn update_pac_policy(&self, policy: MitmPacRoutePolicy) {
@@ -248,11 +303,15 @@ impl MitmRuntime {
     }
 
     fn build_upstream_client_config(&self, offered_alpns: &[Vec<u8>]) -> io::Result<ClientConfig> {
+        let verifier = self.upstream_verifier.as_ref().map_err(|e| {
+            io::Error::other(format!("upstream TLS platform verifier unavailable: {e}"))
+        })?;
         let provider = Arc::new(ring::default_provider());
         let mut cfg = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| io::Error::other(format!("rustls client versions: {e}")))?
-            .with_root_certificates(Arc::clone(&self.upstream_roots))
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::clone(verifier))
             .with_no_client_auth();
         // Forward client ALPN list (capped for safety) so h2/http1.1 match upstream cleanly.
         let alpns: Vec<Vec<u8>> = offered_alpns
@@ -351,14 +410,22 @@ impl rustls::server::ResolvesServerCert for SingleCertResolver {
     }
 }
 
-fn build_upstream_root_store() -> RootCertStore {
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let native = rustls_native_certs::load_native_certs();
-    for cert in native.certs {
-        let _ = roots.add(cert);
+/// Builds the platform-native upstream TLS certificate verifier (macOS `SecTrust` via
+/// `rustls-platform-verifier`), ensuring OS explicit root distrust, enterprise roots, and
+/// live Keychain trust settings are authoritative rather than overridden by an additive
+/// bundled root store. Fails closed if platform verification cannot be initialized.
+fn build_platform_upstream_verifier(
+    extra_roots_der: Vec<Vec<u8>>,
+) -> Result<Arc<dyn rustls::client::danger::ServerCertVerifier>, String> {
+    let provider = Arc::new(ring::default_provider());
+    let verifier = if extra_roots_der.is_empty() {
+        rustls_platform_verifier::Verifier::new(provider)
+    } else {
+        let roots = extra_roots_der.into_iter().map(CertificateDer::from);
+        rustls_platform_verifier::Verifier::new_with_extra_roots(roots, provider)
     }
-    roots
+    .map_err(|e| e.to_string())?;
+    Ok(Arc::new(verifier))
 }
 
 /// Async stream wrapper that replays already-read prefix bytes before reading from `inner`.
@@ -659,14 +726,10 @@ where
 
         let conn_id = traffic_reporter.next_conn_id();
         let initial_dest_ip = conn_remote_ip.clone();
-        let mut proc_task = None;
         let telemetry_guard = if recording {
             let process = if parsed.from_transparent {
                 process_from_transparent_identities(&parsed.app_identities)
             } else {
-                proc_task = Some(tokio::task::spawn_blocking(move || {
-                    resolve_local_tcp_process(peer_addr, local_http_port)
-                }));
                 None
             };
             let source = if parsed.from_transparent {
@@ -688,6 +751,14 @@ where
                 source,
                 process,
             });
+            if !parsed.from_transparent {
+                spawn_detached_process_lookup(
+                    peer_addr,
+                    local_http_port,
+                    conn_id,
+                    traffic_reporter.clone(),
+                );
+            }
             Some(Arc::new(ConnTelemetryGuard::new(
                 conn_id,
                 traffic_reporter.clone(),
@@ -696,34 +767,26 @@ where
             None
         };
 
-        let upstream_fut = connect_upstream_tcp(
+        // For authenticated transparent-direct flows, dial the original destination IP captured
+        // by the Network Extension rather than re-resolving the hostname (preserving split-DNS,
+        // /etc/hosts, and pinned backends), while keeping `parsed.host` for Host/SNI/telemetry.
+        let dial_host = if parsed.from_transparent && parsed.transparent_direct {
+            parsed.remote_ip.as_deref().unwrap_or(&parsed.host)
+        } else {
+            &parsed.host
+        };
+        let upstream_res = connect_upstream_tcp(
             Arc::clone(&ss_context),
             &ss_balancer,
-            &parsed.host,
+            dial_host,
             parsed.port,
             &dial_mode,
             local_addr,
-        );
-        let (upstream_res, proc_info) = match proc_task.take() {
-            Some(handle) => {
-                let (u, p) = tokio::join!(upstream_fut, handle);
-                (u, p.ok().flatten())
-            }
-            None => (upstream_fut.await, None),
-        };
+        )
+        .await;
         let (upstream, resolved_ip) = match upstream_res {
             Ok(v) => v,
             Err(err) => {
-                if recording && let Some(p) = proc_info {
-                    traffic_reporter.emit(TrafficEvent::ConnMetaUpdated {
-                        conn_id,
-                        dest_ip: None,
-                        dns_reference_ip: None,
-                        dest_host: None,
-                        route: None,
-                        process: Some(p),
-                    });
-                }
                 if let Some(g) = telemetry_guard.as_ref() {
                     g.set_error(err.clone());
                 }
@@ -766,14 +829,14 @@ where
             }
         };
 
-        if recording && (resolved_ip.is_some() || proc_info.is_some()) {
+        if recording && resolved_ip.is_some() {
             traffic_reporter.emit(TrafficEvent::ConnMetaUpdated {
                 conn_id,
                 dest_ip: resolved_ip.clone(),
                 dns_reference_ip: None,
                 dest_host: None,
                 route: None,
-                process: proc_info,
+                process: None,
             });
         }
         if recording
@@ -828,14 +891,10 @@ where
         let mitm = mitm_runtime.expect("should_decrypt implies mitm_runtime is Some");
         let conn_id = traffic_reporter.next_conn_id();
         let initial_dest_ip = conn_remote_ip.clone();
-        let mut proc_task = None;
         let telemetry_guard = if recording {
             let process = if parsed.from_transparent {
                 process_from_transparent_identities(&parsed.app_identities)
             } else {
-                proc_task = Some(tokio::task::spawn_blocking(move || {
-                    resolve_local_tcp_process(peer_addr, local_http_port)
-                }));
                 None
             };
             let source = if parsed.from_transparent {
@@ -857,6 +916,14 @@ where
                 source,
                 process,
             });
+            if !parsed.from_transparent {
+                spawn_detached_process_lookup(
+                    peer_addr,
+                    local_http_port,
+                    conn_id,
+                    traffic_reporter.clone(),
+                );
+            }
             Some(Arc::new(ConnTelemetryGuard::new(
                 conn_id,
                 traffic_reporter.clone(),
@@ -868,34 +935,26 @@ where
         // Connect upstream TCP BEFORE probing protocol bytes so server-speaks-first protocols
         // (SMTP 220, SSH, MySQL, IMAP) never deadlock waiting for client bytes, and unreachable
         // upstreams cleanly return 502 Bad Gateway.
-        let upstream_fut = connect_upstream_tcp(
+        // For authenticated transparent-direct flows, dial the original destination IP captured
+        // by the Network Extension rather than re-resolving the hostname (preserving split-DNS,
+        // /etc/hosts, and pinned backends), while keeping `parsed.host` for Host/SNI/telemetry.
+        let dial_host = if parsed.from_transparent && parsed.transparent_direct {
+            parsed.remote_ip.as_deref().unwrap_or(&parsed.host)
+        } else {
+            &parsed.host
+        };
+        let upstream_res = connect_upstream_tcp(
             Arc::clone(&ss_context),
             &ss_balancer,
-            &parsed.host,
+            dial_host,
             parsed.port,
             &dial_mode,
             local_addr,
-        );
-        let (upstream_res, proc_info) = match proc_task.take() {
-            Some(handle) => {
-                let (u, p) = tokio::join!(upstream_fut, handle);
-                (u, p.ok().flatten())
-            }
-            None => (upstream_fut.await, None),
-        };
+        )
+        .await;
         let (mut upstream_tcp, resolved_ip) = match upstream_res {
             Ok(v) => v,
             Err(err) => {
-                if recording && let Some(p) = proc_info {
-                    traffic_reporter.emit(TrafficEvent::ConnMetaUpdated {
-                        conn_id,
-                        dest_ip: None,
-                        dns_reference_ip: None,
-                        dest_host: None,
-                        route: None,
-                        process: Some(p),
-                    });
-                }
                 if let Some(g) = telemetry_guard.as_ref() {
                     g.set_error(err.clone());
                 }
@@ -938,14 +997,14 @@ where
             }
         };
 
-        if recording && (resolved_ip.is_some() || proc_info.is_some()) {
+        if recording && resolved_ip.is_some() {
             traffic_reporter.emit(TrafficEvent::ConnMetaUpdated {
                 conn_id,
                 dest_ip: resolved_ip.clone(),
                 dns_reference_ip: None,
                 dest_host: None,
                 route: None,
-                process: proc_info,
+                process: None,
             });
         }
         if recording
@@ -1137,6 +1196,7 @@ where
         if let Some(sni) = sniffed_sni.as_deref() {
             let sni_flow = MitmFlowContext {
                 pid: None,
+                verified_self_component: false,
                 app_identities: parsed.app_identities.clone(),
                 hostname: Some(sni.to_string()),
                 remote_ip: effective_remote_ip.clone(),
@@ -1306,15 +1366,90 @@ where
             .with_entry("route", route_str);
         debug!(entry = entry, "MITM TLS session established");
 
-        // Peek initial decrypted bytes (racing client vs upstream) so:
-        // - HTTP/2 preface (`PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`) uses `serve_http2_mitm_with_rewrites`
-        // - HTTP/1.x requests use `serve_http1_tunnel_with_rewrites`
-        // - Non-HTTP TLS protocols (custom binary / server-speaks-first) fall back immediately to raw relay.
-        // Only pass telemetry & wrap `MeteredTapStream` when `recording == true` (matching `ConnOpened`).
+        // Dispatch directly to HTTP/2 or HTTP/1.1 when ALPN already negotiated the protocol so
+        // pre-warmed idle browser pools or long request lines never time out of peeking and lose
+        // Header Rewrites / telemetry. Only peek when ALPN was not negotiated.
         let tel = recording.then(|| (conn_id, traffic_reporter.clone()));
-        let allow_http2 = negotiated_alpn.as_deref() == Some(b"h2");
-        let relay_res: Result<(), String> =
-            match peek_for_http(&mut client_tls, &mut upstream_tls, allow_http2).await {
+        let relay_res: Result<(), String> = match negotiated_alpn.as_deref() {
+            Some(b"h2") => {
+                if recording {
+                    let metered = MeteredTapStream::bytes_only(
+                        client_tls,
+                        conn_id,
+                        traffic_reporter.clone(),
+                        false,
+                    );
+                    serve_http2_mitm_with_rewrites(
+                        metered,
+                        upstream_tls,
+                        effective_host.clone(),
+                        parsed.port,
+                        effective_remote_ip,
+                        parsed.app_identities.clone(),
+                        parsed.from_transparent,
+                        Arc::clone(&mitm),
+                        tel,
+                        conn_cancel,
+                    )
+                    .await
+                } else {
+                    serve_http2_mitm_with_rewrites(
+                        client_tls,
+                        upstream_tls,
+                        effective_host.clone(),
+                        parsed.port,
+                        effective_remote_ip,
+                        parsed.app_identities.clone(),
+                        parsed.from_transparent,
+                        Arc::clone(&mitm),
+                        None,
+                        conn_cancel,
+                    )
+                    .await
+                }
+            }
+            Some(b"http/1.1") => {
+                if recording {
+                    let metered = MeteredTapStream::bytes_only(
+                        client_tls,
+                        conn_id,
+                        traffic_reporter.clone(),
+                        false,
+                    );
+                    serve_http1_tunnel_with_rewrites(
+                        metered,
+                        upstream_tls,
+                        "https",
+                        effective_host.clone(),
+                        parsed.port,
+                        effective_remote_ip,
+                        parsed.app_identities.clone(),
+                        parsed.from_transparent,
+                        Arc::clone(&mitm),
+                        tel,
+                        telemetry_guard.clone(),
+                        conn_cancel,
+                    )
+                    .await
+                } else {
+                    serve_http1_tunnel_with_rewrites(
+                        client_tls,
+                        upstream_tls,
+                        "https",
+                        effective_host.clone(),
+                        parsed.port,
+                        effective_remote_ip,
+                        parsed.app_identities.clone(),
+                        parsed.from_transparent,
+                        Arc::clone(&mitm),
+                        None,
+                        None,
+                        conn_cancel,
+                    )
+                    .await
+                }
+            }
+            _ => match peek_for_http(&mut client_tls, &mut upstream_tls, false).await {
                 Err(err) => Err(err),
                 Ok(PlainHttpPeekOutcome::ClosedEmpty) => Ok(()),
                 Ok(PlainHttpPeekOutcome::PlainHttp2 {
@@ -1424,7 +1559,8 @@ where
                         Err(err) => Err(err.to_string()),
                     }
                 }
-            };
+            },
+        };
 
         match relay_res {
             Ok(()) => Ok(()),
@@ -1576,14 +1712,24 @@ async fn read_tls_client_hello_record<S: AsyncRead + Unpin>(
     let mut expected_hs_total: Option<usize> = None;
 
     loop {
-        let remaining = deadline
-            .checked_duration_since(tokio::time::Instant::now())
-            .ok_or_else(|| "client TLS ClientHello timed out".to_string())?;
         let mut header = [0u8; 5];
-        tokio::time::timeout(remaining, stream.read_exact(&mut header))
-            .await
-            .map_err(|_| "client TLS ClientHello header timed out".to_string())?
-            .map_err(|e| format!("read client TLS record header failed: {e}"))?;
+        let mut hdr_read = 0usize;
+        while hdr_read < 5 {
+            let remaining = deadline
+                .checked_duration_since(tokio::time::Instant::now())
+                .ok_or_else(|| "client TLS ClientHello timed out".to_string())?;
+            let n = tokio::time::timeout(remaining, stream.read(&mut header[hdr_read..]))
+                .await
+                .map_err(|_| "client TLS ClientHello header timed out".to_string())?
+                .map_err(|e| format!("read client TLS record header failed: {e}"))?;
+            if n == 0 {
+                // Client half-closed or closed early; preserve already-read prefix bytes verbatim
+                // so caller can still relay short non-TLS payloads + half-close losslessly.
+                out.extend_from_slice(&header[..hdr_read]);
+                return Ok(out);
+            }
+            hdr_read += n;
+        }
 
         out.extend_from_slice(&header);
         let record_len = u16::from_be_bytes([header[3], header[4]]) as usize;
@@ -1597,15 +1743,26 @@ async fn read_tls_client_hello_record<S: AsyncRead + Unpin>(
             return Ok(out);
         }
 
-        let remaining = deadline
-            .checked_duration_since(tokio::time::Instant::now())
-            .ok_or_else(|| "client TLS ClientHello body timed out".to_string())?;
         let body_start = out.len();
         out.resize(body_start + record_len, 0);
-        tokio::time::timeout(remaining, stream.read_exact(&mut out[body_start..]))
+        let mut body_read = 0usize;
+        while body_read < record_len {
+            let remaining = deadline
+                .checked_duration_since(tokio::time::Instant::now())
+                .ok_or_else(|| "client TLS ClientHello body timed out".to_string())?;
+            let n = tokio::time::timeout(
+                remaining,
+                stream.read(&mut out[body_start + body_read..body_start + record_len]),
+            )
             .await
             .map_err(|_| "client TLS ClientHello body timed out".to_string())?
             .map_err(|e| format!("read client TLS ClientHello failed: {e}"))?;
+            if n == 0 {
+                out.truncate(body_start + body_read);
+                return Ok(out);
+            }
+            body_read += n;
+        }
 
         let payload = &out[body_start..];
         if hs_hdr_len < 4 {
@@ -1943,6 +2100,7 @@ fn build_flow_context(parsed: &ParsedConnect) -> MitmFlowContext {
     };
     MitmFlowContext {
         pid: None,
+        verified_self_component: false,
         app_identities: parsed.app_identities.clone(),
         hostname,
         remote_ip,
@@ -2116,6 +2274,9 @@ fn spawn_plain_client_proc_lookup(
         return;
     }
     tokio::spawn(async move {
+        let Ok(_permit) = LOCAL_PROCESS_RESOLVE_SEM.acquire().await else {
+            return;
+        };
         let proc_info = tokio::task::spawn_blocking(move || {
             resolve_local_tcp_process(peer_addr, local_http_port)
         })
@@ -2248,14 +2409,14 @@ where
 
 fn extract_hyper_http_target(req: &Request<Incoming>) -> Option<(String, u16, String)> {
     let uri = req.uri();
+    if let Some(scheme) = uri.scheme_str()
+        && !scheme.eq_ignore_ascii_case("http")
+    {
+        return None;
+    }
     if let Some(auth) = uri.authority() {
-        let default_port = if uri.scheme_str() == Some("https") {
-            443
-        } else {
-            80
-        };
         let host = auth.host().to_string();
-        let port = auth.port_u16().unwrap_or(default_port);
+        let port = auth.port_u16().unwrap_or(80);
         // Strip any `userinfo@` component so upstream `Host:` strictly contains `host[:port]`
         // (RFC 9110 §7.2) and never leaks credentials into Host headers.
         let formatted_host = if host.contains(':') && !host.starts_with('[') {
@@ -2317,6 +2478,14 @@ async fn forward_single_plain_http_request(
 ) -> ProxyResponse {
     if req.method() == hyper::Method::CONNECT {
         return empty_status_response(StatusCode::METHOD_NOT_ALLOWED);
+    }
+    // Fail closed before dialing: non-CONNECT proxy entry only forwards plaintext `http://`.
+    // Rejecting `https://` (or any other explicit scheme) prevents leaking HTTPS headers/bodies
+    // over a cleartext TCP socket.
+    if let Some(scheme) = req.uri().scheme_str()
+        && !scheme.eq_ignore_ascii_case("http")
+    {
+        return empty_status_response(StatusCode::NOT_IMPLEMENTED);
     }
     let Some((host, port, authority_str)) = extract_hyper_http_target(&req) else {
         return empty_status_response(StatusCode::BAD_REQUEST);
@@ -2643,6 +2812,7 @@ async fn forward_single_plain_http_request(
                 reporter.clone(),
                 recorded_started,
                 Arc::clone(&body_gap),
+                None,
             )
         }),
         None => req.map(|body| body.boxed()),
@@ -2721,6 +2891,7 @@ async fn forward_single_plain_http_request(
                     conn_guard,
                     kind == HttpKind::WebSocket,
                     conn_cancel,
+                    None,
                 ));
                 return resp.map(|body| body.boxed());
             }
@@ -2740,6 +2911,7 @@ async fn forward_single_plain_http_request(
                         compressed,
                         recorded_started,
                         body_gap,
+                        None,
                     );
                     GuardedBody {
                         inner,
@@ -3069,6 +3241,7 @@ mod tests {
     use hyper::body::Bytes;
     use proxytap_mitm::{MitmRule, MitmRuleAction};
     use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256, SanType};
+    use rustls::RootCertStore;
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
 
@@ -3118,7 +3291,7 @@ mod tests {
                 PrivateKeyDer::try_from(origin_key_der).unwrap(),
             )
             .unwrap();
-        origin_tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        origin_tls_cfg.alpn_protocols = vec![b"custom-proto".to_vec(), b"http/1.1".to_vec()];
         let origin_acceptor = TlsAcceptor::from(Arc::new(origin_tls_cfg));
 
         let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3194,13 +3367,17 @@ mod tests {
             .unwrap()
             .with_root_certificates(client_roots)
             .with_no_client_auth();
-        client_tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        client_tls_cfg.alpn_protocols = vec![b"custom-proto".to_vec(), b"http/1.1".to_vec()];
         let connector = TlsConnector::from(Arc::new(client_tls_cfg));
         let server_name = ServerName::try_from("127.0.0.1".to_string()).unwrap();
         let mut client_tls = connector.connect(server_name, proxy_conn).await.unwrap();
 
-        // Verify negotiated ALPN was preserved end-to-end (`h2`) AND leaf cert was signed by ProxyTap Root CA.
-        assert_eq!(client_tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+        // Verify negotiated non-HTTP ALPN was preserved end-to-end AND raw bytes flow through
+        // under a leaf cert signed by ProxyTap Root CA.
+        assert_eq!(
+            client_tls.get_ref().1.alpn_protocol(),
+            Some(&b"custom-proto"[..])
+        );
         assert!(
             client_tls
                 .get_ref()
@@ -3214,6 +3391,156 @@ mod tests {
         let mut reply = Vec::new();
         client_tls.read_to_end(&mut reply).await.unwrap();
         assert_eq!(reply, b"PONG-MITM");
+
+        origin_task.await.unwrap();
+        proxy.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn live_tls_mitm_alpn_http1_keeps_rewrites_after_delayed_first_byte() {
+        use proxytap_mitm::{HeaderRewriteAction, HeaderRewriteOp, HeaderRewriteTarget};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mitm_ca = Arc::new(MitmCaManager::new(dir.path().to_path_buf()));
+        let ca_info = mitm_ca.ensure_ca().expect("ensure MITM CA");
+        let mitm_ca_der = {
+            use rustls_pki_types::pem::PemObject;
+            let pem = std::fs::read(&ca_info.cert_path).unwrap();
+            CertificateDer::from_pem_slice(&pem).unwrap().into_owned()
+        };
+
+        let origin_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut origin_params = CertificateParams::default();
+        origin_params.subject_alt_names = vec![SanType::IpAddress("127.0.0.1".parse().unwrap())];
+        let origin_cert = origin_params.self_signed(&origin_key).unwrap();
+        let origin_cert_der = origin_cert.der().as_ref().to_vec();
+        let origin_key_der = origin_key.serialize_der();
+
+        let provider = Arc::new(ring::default_provider());
+        let mut origin_tls_cfg = ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(origin_cert_der.clone())],
+                PrivateKeyDer::try_from(origin_key_der).unwrap(),
+            )
+            .unwrap();
+        origin_tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let origin_acceptor = TlsAcceptor::from(Arc::new(origin_tls_cfg));
+
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        let origin_task = tokio::spawn(async move {
+            let (tcp, _) = origin_listener.accept().await.unwrap();
+            let tls = origin_acceptor.accept(tcp).await.unwrap();
+            let svc = hyper::service::service_fn(
+                |req: hyper::Request<hyper::body::Incoming>| async move {
+                    let got = req
+                        .headers()
+                        .get("x-delayed-alpn")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("missing")
+                        .to_string();
+                    Ok::<_, std::convert::Infallible>(hyper::Response::new(
+                        http_body_util::Full::new(hyper::body::Bytes::from(got)),
+                    ))
+                },
+            );
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(hyper_util::rt::TokioIo::new(tls), svc)
+                .await;
+        });
+
+        let mitm_cfg = MitmConfig {
+            enabled: true,
+            rules: vec![MitmRule {
+                id: "rw".to_string(),
+                name: "Delayed ALPN Rewrite".to_string(),
+                enabled: true,
+                apps: Vec::new(),
+                hosts: vec!["*".to_string()],
+                action: MitmRuleAction::Decrypt,
+                header_rewrites: vec![HeaderRewriteAction {
+                    id: "h1".to_string(),
+                    enabled: true,
+                    target: HeaderRewriteTarget::Request,
+                    op: HeaderRewriteOp::Set,
+                    name: "X-Delayed-Alpn".to_string(),
+                    value: "applied".to_string(),
+                }],
+            }],
+            ..MitmConfig::default()
+        };
+        let mitm_runtime = MitmRuntime::with_extra_upstream_roots(
+            mitm_ca,
+            mitm_cfg,
+            "test-token".to_string(),
+            vec![origin_cert_der],
+        );
+
+        let proxy = crate::shadowsocks::ShadowsocksHttpServer::start_with_mitm(
+            "127.0.0.1",
+            0,
+            &crate::shadowsocks::EndpointConfig {
+                host: "127.0.0.1".to_string(),
+                port: 1,
+                cipher: crate::shadowsocks::ShadowsocksCipher::Aes128Gcm,
+                password: "test-password".to_string(),
+            },
+            tokio_util::sync::CancellationToken::new(),
+            Some(mitm_runtime),
+        )
+        .await
+        .expect("start proxy with MITM");
+
+        let mut proxy_conn = tokio::net::TcpStream::connect(proxy.local_addr())
+            .await
+            .unwrap();
+        let connect_req = format!(
+            "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            origin_addr.port(),
+            origin_addr.port()
+        );
+        proxy_conn.write_all(connect_req.as_bytes()).await.unwrap();
+        let mut resp = [0u8; 64];
+        let n = proxy_conn.read(&mut resp).await.unwrap();
+        assert!(
+            std::str::from_utf8(&resp[..n])
+                .unwrap()
+                .starts_with("HTTP/1.1 200")
+        );
+
+        let mut client_roots = RootCertStore::empty();
+        client_roots.add(mitm_ca_der).unwrap();
+        let mut client_tls_cfg = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(client_roots)
+            .with_no_client_auth();
+        client_tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let connector = TlsConnector::from(Arc::new(client_tls_cfg));
+        let server_name = ServerName::try_from("127.0.0.1".to_string()).unwrap();
+        let mut client_tls = connector.connect(server_name, proxy_conn).await.unwrap();
+        assert_eq!(
+            client_tls.get_ref().1.alpn_protocol(),
+            Some(&b"http/1.1"[..])
+        );
+
+        // Sleep longer than the 400ms non-ALPN peek timeout to simulate a pre-warmed idle socket!
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        client_tls
+            .write_all(b"GET /delayed HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        client_tls.flush().await.unwrap();
+        let mut raw_resp = Vec::new();
+        client_tls.read_to_end(&mut raw_resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&raw_resp);
+        assert!(
+            resp_str.ends_with("\r\n\r\napplied"),
+            "ALPN-negotiated http/1.1 must retain header rewrites even after idle delay: {resp_str:?}"
+        );
 
         origin_task.await.unwrap();
         proxy.shutdown().await;
@@ -5743,6 +6070,408 @@ mod tests {
             "downstream TLS cert rejection must be visible in BOTH TCP and HTTP views (tcp={:?}, http={:?})",
             final_snap.tcp_groups, final_snap.http_exchanges
         );
+        proxy.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn non_connect_https_absolute_uri_is_rejected_without_dialing_upstream() {
+        use std::sync::atomic::AtomicUsize;
+
+        let probe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let probe_port = probe_listener.local_addr().unwrap().port();
+        let dial_count = Arc::new(AtomicUsize::new(0));
+        let dial_srv = Arc::clone(&dial_count);
+        let probe_task = tokio::spawn(async move {
+            if let Ok((mut s, _)) = probe_listener.accept().await {
+                dial_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                    )
+                    .await;
+            }
+        });
+
+        let proxy = crate::shadowsocks::ShadowsocksHttpServer::start_with_mitm_and_traffic(
+            "127.0.0.1",
+            0,
+            &crate::shadowsocks::EndpointConfig {
+                host: "127.0.0.1".to_string(),
+                port: 1,
+                cipher: crate::shadowsocks::ShadowsocksCipher::Aes128Gcm,
+                password: "test-password".to_string(),
+            },
+            CancellationToken::new(),
+            None,
+            TrafficReporter::noop(),
+        )
+        .await
+        .expect("start proxy");
+
+        // 1. Absolute-form `https://` over plain HTTP proxy MUST be rejected before any dial!
+        let mut tcp = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        let req = format!(
+            "GET https://127.0.0.1:{probe_port}/secret HTTP/1.1\r\nHost: 127.0.0.1:{probe_port}\r\nAuthorization: Bearer topsecret\r\nConnection: close\r\n\r\n"
+        );
+        tcp.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        tcp.read_to_end(&mut resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 501"),
+            "expected 501 Not Implemented for non-CONNECT https://, got: {resp_str}"
+        );
+        assert_eq!(
+            dial_count.load(Ordering::SeqCst),
+            0,
+            "non-CONNECT https:// must NEVER open a TCP connection to upstream"
+        );
+
+        // 2. Normal `http://` absolute-form still works cleanly.
+        let mut tcp2 = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        let req2 = format!(
+            "GET http://127.0.0.1:{probe_port}/ok HTTP/1.1\r\nHost: 127.0.0.1:{probe_port}\r\nConnection: close\r\n\r\n"
+        );
+        tcp2.write_all(req2.as_bytes()).await.unwrap();
+        let mut resp2 = Vec::new();
+        tcp2.read_to_end(&mut resp2).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp2).starts_with("HTTP/1.1 200"));
+        assert_eq!(dial_count.load(Ordering::SeqCst), 1);
+
+        let _ = probe_task.await;
+        proxy.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn platform_upstream_verifier_rejects_untrusted_self_signed_and_accepts_extra_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca_mgr = Arc::new(MitmCaManager::new(dir.path().to_path_buf()));
+        let ca_info = ca_mgr.ensure_ca().expect("ensure MITM CA");
+        let mitm_ca_der = {
+            use rustls_pki_types::pem::PemObject;
+            let pem = std::fs::read(&ca_info.cert_path).unwrap();
+            CertificateDer::from_pem_slice(&pem).unwrap().into_owned()
+        };
+
+        let origin_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut origin_params = CertificateParams::default();
+        origin_params.subject_alt_names = vec![SanType::IpAddress("127.0.0.1".parse().unwrap())];
+        let origin_cert = origin_params.self_signed(&origin_key).unwrap();
+        let origin_cert_der = origin_cert.der().as_ref().to_vec();
+        let origin_key_der = origin_key.serialize_der();
+
+        let origin_srv_cfg =
+            ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(origin_cert_der.clone())],
+                    PrivateKeyDer::try_from(origin_key_der).unwrap(),
+                )
+                .unwrap();
+        let origin_acceptor = TlsAcceptor::from(Arc::new(origin_srv_cfg));
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin_listener.local_addr().unwrap().port();
+        let origin_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((tcp, _)) = origin_listener.accept().await {
+                    let acc = origin_acceptor.clone();
+                    tokio::spawn(async move {
+                        if let Ok(tls) = acc.accept(tcp).await {
+                            let svc = service_fn(|_req: Request<Incoming>| async move {
+                                Ok::<_, std::convert::Infallible>(Response::new(Full::new(
+                                    Bytes::from("verified-upstream"),
+                                )))
+                            });
+                            let _ = hyper::server::conn::http1::Builder::new()
+                                .serve_connection(TokioIo::new(tls), svc)
+                                .await;
+                        }
+                    });
+                }
+            }
+        });
+
+        let mitm_cfg = MitmConfig {
+            enabled: true,
+            rules: vec![MitmRule {
+                id: "r1".to_string(),
+                name: "All".to_string(),
+                enabled: true,
+                apps: Vec::new(),
+                hosts: vec!["*".to_string()],
+                action: MitmRuleAction::Decrypt,
+                header_rewrites: Vec::new(),
+            }],
+            ..MitmConfig::default()
+        };
+
+        // 1. Default platform verifier (`MitmRuntime::new`) MUST reject untrusted self-signed origin.
+        let default_rt = MitmRuntime::new(Arc::clone(&ca_mgr), mitm_cfg.clone(), "tok".to_string());
+        let proxy_default = crate::shadowsocks::ShadowsocksHttpServer::start_with_mitm_and_traffic(
+            "127.0.0.1",
+            0,
+            &crate::shadowsocks::EndpointConfig {
+                host: "127.0.0.1".to_string(),
+                port: 1,
+                cipher: crate::shadowsocks::ShadowsocksCipher::Aes128Gcm,
+                password: "test-password".to_string(),
+            },
+            CancellationToken::new(),
+            Some(default_rt),
+            TrafficReporter::noop(),
+        )
+        .await
+        .expect("start proxy default");
+
+        let mut tcp1 = TcpStream::connect(proxy_default.local_addr())
+            .await
+            .unwrap();
+        tcp1.write_all(
+            format!(
+                "CONNECT 127.0.0.1:{origin_port} HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut buf1 = [0u8; 64];
+        let n1 = tcp1.read(&mut buf1).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf1[..n1]).starts_with("HTTP/1.1 200"));
+
+        let mut client_roots = RootCertStore::empty();
+        client_roots.add(mitm_ca_der.clone()).unwrap();
+        let client_cfg = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(client_roots)
+            .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(client_cfg));
+        assert!(
+            connector
+                .connect(ServerName::try_from("127.0.0.1".to_string()).unwrap(), tcp1)
+                .await
+                .is_err(),
+            "platform verifier must reject untrusted self-signed upstream certificate"
+        );
+        proxy_default.shutdown().await;
+
+        // 2. With explicit extra root anchor, platform verifier accepts the same upstream cert.
+        let extra_rt = MitmRuntime::with_extra_upstream_roots(
+            ca_mgr,
+            mitm_cfg,
+            "tok".to_string(),
+            vec![origin_cert_der],
+        );
+        let proxy_extra = crate::shadowsocks::ShadowsocksHttpServer::start_with_mitm_and_traffic(
+            "127.0.0.1",
+            0,
+            &crate::shadowsocks::EndpointConfig {
+                host: "127.0.0.1".to_string(),
+                port: 1,
+                cipher: crate::shadowsocks::ShadowsocksCipher::Aes128Gcm,
+                password: "test-password".to_string(),
+            },
+            CancellationToken::new(),
+            Some(extra_rt),
+            TrafficReporter::noop(),
+        )
+        .await
+        .expect("start proxy extra");
+
+        let mut tcp2 = TcpStream::connect(proxy_extra.local_addr()).await.unwrap();
+        tcp2.write_all(
+            format!(
+                "CONNECT 127.0.0.1:{origin_port} HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut buf2 = [0u8; 64];
+        let n2 = tcp2.read(&mut buf2).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf2[..n2]).starts_with("HTTP/1.1 200"));
+        let mut tls2 = connector
+            .connect(ServerName::try_from("127.0.0.1".to_string()).unwrap(), tcp2)
+            .await
+            .expect("explicit extra root must verify upstream");
+        tls2.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out2 = Vec::new();
+        tls2.read_to_end(&mut out2).await.unwrap();
+        assert!(String::from_utf8_lossy(&out2).contains("verified-upstream"));
+
+        proxy_extra.shutdown().await;
+        let _ = origin_task.await;
+    }
+
+    #[tokio::test]
+    async fn transparent_direct_dials_original_remote_ip_while_preserving_logical_host() {
+        use proxytap_mitm::{HeaderRewriteAction, HeaderRewriteOp, HeaderRewriteTarget};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca_mgr = Arc::new(MitmCaManager::new(dir.path().to_path_buf()));
+        let ca_info = ca_mgr.ensure_ca().expect("ensure MITM CA");
+        let mitm_ca_der = {
+            use rustls_pki_types::pem::PemObject;
+            let pem = std::fs::read(&ca_info.cert_path).unwrap();
+            CertificateDer::from_pem_slice(&pem).unwrap().into_owned()
+        };
+
+        // Origin server on 127.0.0.1 whose cert is valid ONLY for the unresolvable logical
+        // hostname `split-dns.proxytap.invalid`. If ProxyTap tried to re-resolve that hostname
+        // via DNS instead of dialing `X-ProxyTap-Remote-IP: 127.0.0.1`, connecting would fail!
+        let origin_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut origin_params = CertificateParams::default();
+        origin_params.subject_alt_names = vec![SanType::DnsName(
+            "split-dns.proxytap.invalid".try_into().unwrap(),
+        )];
+        let origin_cert = origin_params.self_signed(&origin_key).unwrap();
+        let origin_cert_der = origin_cert.der().as_ref().to_vec();
+        let origin_key_der = origin_key.serialize_der();
+
+        let origin_srv_cfg =
+            ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(origin_cert_der.clone())],
+                    PrivateKeyDer::try_from(origin_key_der).unwrap(),
+                )
+                .unwrap();
+        let origin_acceptor = TlsAcceptor::from(Arc::new(origin_srv_cfg));
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin_listener.local_addr().unwrap().port();
+        let origin_task = tokio::spawn(async move {
+            let (tcp, _) = origin_listener.accept().await.unwrap();
+            let tls = origin_acceptor.accept(tcp).await.unwrap();
+            let svc = service_fn(|req: Request<Incoming>| async move {
+                let host = req
+                    .headers()
+                    .get("host")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let injected = req
+                    .headers()
+                    .get("x-direct-test")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let body = format!("host={host};injected={injected}");
+                Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from(body))))
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(tls), svc)
+                .await;
+        });
+
+        let mitm_cfg = MitmConfig {
+            enabled: true,
+            rules: vec![MitmRule {
+                id: "split-dns".to_string(),
+                name: "SplitDNS".to_string(),
+                enabled: true,
+                apps: Vec::new(),
+                hosts: vec!["split-dns.proxytap.invalid".to_string()],
+                action: MitmRuleAction::Decrypt,
+                header_rewrites: vec![HeaderRewriteAction {
+                    id: "h1".to_string(),
+                    enabled: true,
+                    target: HeaderRewriteTarget::Request,
+                    op: HeaderRewriteOp::Set,
+                    name: "x-direct-test".to_string(),
+                    value: "pinned-ip".to_string(),
+                }],
+            }],
+            ..MitmConfig::default()
+        };
+        let mitm_rt = MitmRuntime::with_extra_upstream_roots(
+            ca_mgr,
+            mitm_cfg,
+            "secret-tp-token".to_string(),
+            vec![origin_cert_der],
+        );
+        let hub = proxytap_traffic::TrafficHub::new(proxytap_traffic::TrafficConfig::default());
+        let proxy = crate::shadowsocks::ShadowsocksHttpServer::start_with_mitm_and_traffic(
+            "127.0.0.1",
+            0,
+            &crate::shadowsocks::EndpointConfig {
+                host: "127.0.0.1".to_string(),
+                port: 1,
+                cipher: crate::shadowsocks::ShadowsocksCipher::Aes128Gcm,
+                password: "test-password".to_string(),
+            },
+            CancellationToken::new(),
+            Some(mitm_rt),
+            hub.reporter(),
+        )
+        .await
+        .expect("start proxy");
+
+        let mut tcp = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        let connect = format!(
+            "CONNECT split-dns.proxytap.invalid:{origin_port} HTTP/1.1\r\n\
+             Host: split-dns.proxytap.invalid:{origin_port}\r\n\
+             X-ProxyTap-Token: secret-tp-token\r\n\
+             X-ProxyTap-Route: direct\r\n\
+             X-ProxyTap-Remote-IP: 127.0.0.1\r\n\r\n"
+        );
+        tcp.write_all(connect.as_bytes()).await.unwrap();
+        let mut resp_buf = [0u8; 128];
+        let n = tcp.read(&mut resp_buf).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&resp_buf[..n]).starts_with("HTTP/1.1 200"),
+            "authenticated transparent direct CONNECT must succeed by dialing remote_ip: {}",
+            String::from_utf8_lossy(&resp_buf[..n])
+        );
+
+        let mut client_roots = RootCertStore::empty();
+        client_roots.add(mitm_ca_der).unwrap();
+        let client_cfg = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(client_roots)
+            .with_no_client_auth();
+        let mut tls = TlsConnector::from(Arc::new(client_cfg))
+            .connect(
+                ServerName::try_from("split-dns.proxytap.invalid".to_string()).unwrap(),
+                tcp,
+            )
+            .await
+            .expect("TLS handshake with exact logical SNI");
+        tls.write_all(
+            b"GET /direct-ip HTTP/1.1\r\nHost: split-dns.proxytap.invalid\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut body = Vec::new();
+        tls.read_to_end(&mut body).await.unwrap();
+        let body_str = String::from_utf8_lossy(&body);
+        assert!(
+            body_str.contains("host=split-dns.proxytap.invalid;injected=pinned-ip"),
+            "got: {body_str}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let snap = hub.snapshot();
+        assert!(
+            snap.tcp_groups.iter().any(|g| {
+                g.connections.iter().any(|c| {
+                    c.dest_host == "split-dns.proxytap.invalid"
+                        && c.dest_ip.as_deref() == Some("127.0.0.1")
+                })
+            }),
+            "telemetry must record logical host + original remote IP: {:?}",
+            snap.tcp_groups
+        );
+
+        let _ = origin_task.await;
         proxy.shutdown().await;
     }
 }

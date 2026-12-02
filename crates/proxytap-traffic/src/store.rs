@@ -10,6 +10,7 @@ use crate::sse::{SseStreamParser, truncate_utf8};
 
 const MAX_WIRE_SAMPLE_BYTES: usize = 16 * 1024;
 const MAX_WS_FRAME_PAYLOAD: usize = 256 * 1024;
+const MAX_EVICTED_CONN_META: usize = 4_096;
 pub(crate) const MAX_RETAINED_HEADERS_BYTES_PER_SIDE: usize = 128 * 1024;
 pub(crate) const MAX_RETAINED_REWRITE_BYTES: usize = 64 * 1024;
 const MAX_RETAINED_META_HEADER_BYTES: usize = 256;
@@ -126,6 +127,13 @@ impl TcpConnRecord {
     }
 }
 
+#[derive(Debug, Clone)]
+struct EvictedConnMeta {
+    route: TrafficRoute,
+    source: TrafficSource,
+    process: Option<ProcessInfo>,
+}
+
 /// Bounded in-memory telemetry store owned by the collector thread and queried by the UI.
 pub struct TrafficStore {
     config: TrafficConfig,
@@ -133,6 +141,11 @@ pub struct TrafficStore {
     tcp_order: VecDeque<u64>,
     hidden_tcp_order: VecDeque<u64>,
     tcp_conns: HashMap<u64, TcpConnRecord>,
+    /// Bounded tombstone cache preserving `(route, source, process)` for still-active TCP
+    /// connections evicted from `tcp_conns`, so subsequent `HttpDirectAction` events on those
+    /// long-lived connections never fall back to inaccurate default attribution.
+    evicted_conn_meta_order: VecDeque<u64>,
+    evicted_conn_meta: HashMap<u64, EvictedConnMeta>,
     http_order: VecDeque<u64>,
     http_exchanges: HashMap<u64, HttpExchangeSnapshot>,
     direct_exchange_ids: HashMap<(u64, u64), u64>,
@@ -151,6 +164,8 @@ impl TrafficStore {
             tcp_order: VecDeque::new(),
             hidden_tcp_order: VecDeque::new(),
             tcp_conns: HashMap::new(),
+            evicted_conn_meta_order: VecDeque::new(),
+            evicted_conn_meta: HashMap::new(),
             http_order: VecDeque::new(),
             http_exchanges: HashMap::new(),
             direct_exchange_ids: HashMap::new(),
@@ -236,6 +251,13 @@ impl TrafficStore {
                     }
                     if let Some(proc_info) = process.clone() {
                         rec.process = Some(proc_info);
+                    }
+                } else if let Some(meta) = self.evicted_conn_meta.get_mut(&conn_id) {
+                    if let Some(r) = route {
+                        meta.route = r;
+                    }
+                    if let Some(proc_info) = process.clone() {
+                        meta.process = Some(proc_info);
                     }
                 }
                 if let Some(proc_info) = process {
@@ -351,7 +373,18 @@ impl TrafficStore {
                     } else {
                         Vec::new()
                     };
-                    for action in finish_actions {
+                    for mut action in finish_actions {
+                        if let HttpAction::ResponseFinished {
+                            aborted,
+                            error: act_err,
+                            ..
+                        } = &mut action
+                        {
+                            *aborted = true;
+                            if act_err.is_none() {
+                                *act_err = Some("telemetry stream chunk gap".to_string());
+                            }
+                        }
                         self.apply_http_action(conn_id, route, source, &process, action);
                     }
                     self.finalize_remaining_exchanges_for_conn(
@@ -407,6 +440,11 @@ impl TrafficStore {
                     .tcp_conns
                     .get(&conn_id)
                     .map(|r| (r.route, r.source, r.process.clone()))
+                    .or_else(|| {
+                        self.evicted_conn_meta
+                            .get(&conn_id)
+                            .map(|m| (m.route, m.source, m.process.clone()))
+                    })
                     .unwrap_or((TrafficRoute::Proxy, TrafficSource::SystemProxy, None));
 
                 let local_id = action.exchange_id();
@@ -472,6 +510,7 @@ impl TrafficStore {
                 ended_at_ms,
                 error,
             } => {
+                self.evicted_conn_meta.remove(&conn_id);
                 let (route, source, process, finish_actions, remove_hidden, conn_error) =
                     if let Some(rec) = self.tcp_conns.get_mut(&conn_id) {
                         rec.active = false;
@@ -480,9 +519,14 @@ impl TrafficStore {
                             let (capped, _) = cap_retained_string(err, MAX_RETAINED_ERROR_BYTES);
                             rec.error = Some(capped);
                         }
+                        let force_aborted = rec.error.is_some();
                         let acts = match rec.decoder.as_mut() {
-                            Some(PlaintextDecoder::Http1(d)) => d.finish(ended_at_ms, false),
-                            Some(PlaintextDecoder::Http2(d)) => d.finish(ended_at_ms, false),
+                            Some(PlaintextDecoder::Http1(d)) => {
+                                d.finish(ended_at_ms, force_aborted)
+                            }
+                            Some(PlaintextDecoder::Http2(d)) => {
+                                d.finish(ended_at_ms, force_aborted)
+                            }
                             None => Vec::new(),
                         };
                         rec.decoder = None;
@@ -495,10 +539,38 @@ impl TrafficStore {
                             rec.error.clone(),
                         )
                     } else {
+                        let capped_err =
+                            error.map(|err| cap_retained_string(err, MAX_RETAINED_ERROR_BYTES).0);
+                        self.finalize_remaining_exchanges_for_conn(
+                            conn_id,
+                            ended_at_ms,
+                            true,
+                            capped_err.as_deref(),
+                        );
+                        let direct_rev = &mut self.direct_exchange_reverse;
+                        self.direct_exchange_ids.retain(|(cid, _), sid| {
+                            let keep = *cid != conn_id;
+                            if !keep {
+                                direct_rev.remove(sid);
+                            }
+                            keep
+                        });
                         return;
                     };
 
-                for action in finish_actions {
+                for mut action in finish_actions {
+                    if let HttpAction::ResponseFinished {
+                        aborted,
+                        error: act_err,
+                        ..
+                    } = &mut action
+                        && conn_error.is_some()
+                    {
+                        *aborted = true;
+                        if act_err.is_none() {
+                            *act_err = conn_error.clone();
+                        }
+                    }
                     self.apply_http_action(conn_id, route, source, &process, action);
                 }
                 self.finalize_remaining_exchanges_for_conn(
@@ -823,7 +895,11 @@ impl TrafficStore {
                 let mut added = 0usize;
                 if let Some(ex) = self.http_exchanges.get_mut(&exchange_id) {
                     ex.resp_wire_bytes += wire_bytes;
-                    ex.resp_bytes += data.len() as u64;
+                    if data.is_empty() && ex.response_body_truncated {
+                        ex.resp_bytes += wire_bytes;
+                    } else {
+                        ex.resp_bytes += data.len() as u64;
+                    }
                     let before = ex.response_body.len();
                     append_capped(
                         &mut ex.response_body,
@@ -1130,11 +1206,23 @@ impl TrafficStore {
     }
 
     fn remove_evicted_tcp_conn(&mut self, id: u64) {
-        let ended_at_ms = self
-            .tcp_conns
-            .remove(&id)
+        let removed = self.tcp_conns.remove(&id);
+        let ended_at_ms = removed
+            .as_ref()
             .and_then(|c| c.ended_at_ms)
             .unwrap_or_else(crate::now_unix_ms);
+        if let Some(rec) = removed
+            && rec.active
+        {
+            self.record_evicted_conn_meta(
+                id,
+                EvictedConnMeta {
+                    route: rec.route,
+                    source: rec.source,
+                    process: rec.process,
+                },
+            );
+        }
         let direct_rev = &mut self.direct_exchange_reverse;
         self.direct_exchange_ids.retain(|(cid, _), sid| {
             let keep = *cid != id;
@@ -1144,6 +1232,17 @@ impl TrafficStore {
             keep
         });
         self.finalize_remaining_exchanges_for_conn(id, ended_at_ms, true, None);
+    }
+
+    fn record_evicted_conn_meta(&mut self, conn_id: u64, meta: EvictedConnMeta) {
+        if self.evicted_conn_meta.insert(conn_id, meta).is_none() {
+            self.evicted_conn_meta_order.push_back(conn_id);
+        }
+        while self.evicted_conn_meta_order.len() > MAX_EVICTED_CONN_META {
+            if let Some(old_id) = self.evicted_conn_meta_order.pop_front() {
+                self.evicted_conn_meta.remove(&old_id);
+            }
+        }
     }
 
     fn evict_tcp_if_needed(&mut self) {
@@ -2430,5 +2529,137 @@ mod tests {
             assert!(store.direct_exchange_ids.contains_key(&(1, retained_local)));
         }
         assert!(!store.direct_exchange_ids.contains_key(&(1, 1)));
+    }
+
+    #[test]
+    fn conn_closed_with_error_marks_until_close_http1_and_ws_as_incomplete_with_error() {
+        let mut store = TrafficStore::new(TrafficConfig::default());
+        store.apply(TrafficEvent::ConnOpened {
+            conn_id: 1,
+            started_at_ms: 100,
+            dest_host: "stream.example".to_string(),
+            dest_ip: Some("1.1.1.1".to_string()),
+            dest_port: 80,
+            route: TrafficRoute::Direct,
+            source: TrafficSource::TransparentProxy,
+            process: None,
+        });
+        store.apply(TrafficEvent::ConnPlaintextChunk {
+            conn_id: 1,
+            protocol: PlaintextProtocol::Http1,
+            scheme: "http",
+            direction: Direction::Outbound,
+            chunk_seq: 0,
+            data: b"GET /events HTTP/1.1\r\nHost: stream.example\r\n\r\n".to_vec(),
+            timestamp_ms: 105,
+        });
+        // Response without Content-Length or chunked encoding -> BodyMode::UntilClose!
+        store.apply(TrafficEvent::ConnPlaintextChunk {
+            conn_id: 1,
+            protocol: PlaintextProtocol::Http1,
+            scheme: "http",
+            direction: Direction::Inbound,
+            chunk_seq: 0,
+            data: b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\npartial".to_vec(),
+            timestamp_ms: 110,
+        });
+        store.apply(TrafficEvent::ConnClosed {
+            conn_id: 1,
+            ended_at_ms: 200,
+            error: Some("connection reset by peer".to_string()),
+        });
+
+        let snap = store.snapshot(1, true, 0);
+        assert_eq!(snap.http_exchanges.len(), 1);
+        let ex = &snap.http_exchanges[0];
+        assert!(!ex.active);
+        assert!(
+            ex.incomplete,
+            "error-closed UntilClose exchange must be marked incomplete"
+        );
+        assert_eq!(ex.error.as_deref(), Some("connection reset by peer"));
+    }
+
+    #[test]
+    fn evicted_active_tcp_conn_preserves_route_source_and_process_for_subsequent_http_actions() {
+        let mut store = TrafficStore::new(TrafficConfig {
+            max_tcp_connections: 2,
+            ..TrafficConfig::default()
+        });
+        let proc_info = ProcessInfo {
+            pid: Some(4242),
+            name: "curl".to_string(),
+            detail: None,
+        };
+        store.apply(TrafficEvent::ConnOpened {
+            conn_id: 1,
+            started_at_ms: 100,
+            dest_host: "direct.internal".to_string(),
+            dest_ip: Some("10.0.0.5".to_string()),
+            dest_port: 443,
+            route: TrafficRoute::Direct,
+            source: TrafficSource::TransparentProxy,
+            process: Some(proc_info.clone()),
+        });
+        // Force eviction of active conn 1 by opening 2 newer active connections.
+        for cid in [2u64, 3u64] {
+            store.apply(TrafficEvent::ConnOpened {
+                conn_id: cid,
+                started_at_ms: cid as i64 * 100,
+                dest_host: "other.example".to_string(),
+                dest_ip: Some("2.2.2.2".to_string()),
+                dest_port: 443,
+                route: TrafficRoute::Proxy,
+                source: TrafficSource::SystemProxy,
+                process: None,
+            });
+        }
+        assert!(!store.tcp_conns.contains_key(&1));
+
+        // New HTTP exchange arrives on evicted still-active conn 1 -> MUST keep Direct/Transparent/curl!
+        store.apply(TrafficEvent::HttpDirectAction {
+            conn_id: 1,
+            action: HttpAction::RequestStarted {
+                exchange_id: 99,
+                stream_id: Some(3),
+                method: "GET".to_string(),
+                scheme: "https".to_string(),
+                host: "direct.internal".to_string(),
+                port: 443,
+                path: "/after-evict".to_string(),
+                protocol: "HTTP/2".to_string(),
+                headers: Vec::new(),
+                header_bytes: 0,
+                timestamp_ms: 400,
+            },
+            rewrite: None,
+        });
+
+        let snap = store.snapshot(2, true, 0);
+        let ex = snap
+            .http_exchanges
+            .iter()
+            .find(|e| e.path == "/after-evict")
+            .expect("exchange recorded");
+        assert_eq!(ex.route, TrafficRoute::Direct);
+        assert_eq!(ex.source, TrafficSource::TransparentProxy);
+        assert_eq!(ex.process, Some(proc_info));
+
+        // Closing evicted conn 1 removes tombstone and finalizes the active exchange with error.
+        store.apply(TrafficEvent::ConnClosed {
+            conn_id: 1,
+            ended_at_ms: 500,
+            error: Some("upstream closed".to_string()),
+        });
+        assert!(!store.evicted_conn_meta.contains_key(&1));
+        let snap2 = store.snapshot(3, true, 0);
+        let ex2 = snap2
+            .http_exchanges
+            .iter()
+            .find(|e| e.path == "/after-evict")
+            .unwrap();
+        assert!(!ex2.active);
+        assert!(ex2.incomplete);
+        assert_eq!(ex2.error.as_deref(), Some("upstream closed"));
     }
 }

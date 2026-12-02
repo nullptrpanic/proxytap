@@ -38,7 +38,7 @@ const MAX_SSE_EVENT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HTTP2_HEADER_LIST_SIZE: u32 = 1024 * 1024;
 const MAX_HTTP2_CONCURRENT_STREAMS: u32 = 256;
 const MAX_HTTP2_SERVER_PREFACE_PEEK: usize = 16 * 1024;
-const MAX_HTTP1_REQUEST_LINE_PEEK: usize = 4096;
+const MAX_HTTP1_REQUEST_LINE_PEEK: usize = 16 * 1024;
 const PEEK_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_HALF_CLOSE_GRACE: Duration = Duration::from_secs(15);
 pub(crate) const MAX_HTTP1_HEADER_BUF_SIZE: usize = 512 * 1024;
@@ -161,6 +161,7 @@ fn classify_http_prefix(bytes: &[u8], allow_http2: bool) -> HttpPrefixVerdict {
     HttpPrefixVerdict::Http1
 }
 
+#[derive(Debug)]
 pub enum PlainHttpPeekOutcome {
     PlainHttp1 {
         client_prefix: Vec<u8>,
@@ -234,9 +235,11 @@ where
             c_res = client.read(&mut c_buf[..want]) => {
                 match c_res {
                     Ok(0) => {
-                        if client_prefix.is_empty() && server_prefix.is_empty() {
+                        if server_closed && client_prefix.is_empty() && server_prefix.is_empty() {
                             return Ok(PlainHttpPeekOutcome::ClosedEmpty);
                         }
+                        // Preserve half-closed streams (e.g. client sends FIN immediately while
+                        // waiting to read a server banner/response) by falling back to raw relay.
                         return Ok(PlainHttpPeekOutcome::Raw {
                             client_prefix,
                             server_prefix,
@@ -282,16 +285,19 @@ where
             s_res = upstream.read(&mut s_buf), if !server_preface_confirmed && !server_closed => {
                 match s_res {
                     Ok(0) => {
-                        if client_prefix.is_empty() && server_prefix.is_empty() {
-                            return Ok(PlainHttpPeekOutcome::ClosedEmpty);
-                        }
-                        if !allow_http2 || !server_prefix.is_empty() {
+                        server_closed = true;
+                        if !allow_http2 {
                             return Ok(PlainHttpPeekOutcome::Raw {
                                 client_prefix,
                                 server_prefix,
                             });
                         }
-                        server_closed = true;
+                        if !server_prefix.is_empty() {
+                            return Ok(PlainHttpPeekOutcome::Raw {
+                                client_prefix,
+                                server_prefix,
+                            });
+                        }
                     }
                     Ok(n) => {
                         server_prefix.extend_from_slice(&s_buf[..n]);
@@ -680,6 +686,43 @@ fn has_content_encoding(headers: &HeaderMap) -> bool {
         })
 }
 
+/// Lock-free fast-path authorization checker for in-flight HTTPS MITM body and WebSocket capture.
+/// Avoids acquiring `MitmRuntime`'s `RwLock` unless the policy epoch actually changed.
+pub struct LiveAuthGate {
+    mitm: Arc<MitmRuntime>,
+    flow: MitmFlowContext,
+    last_epoch: AtomicU64,
+    authorized: AtomicBool,
+}
+
+impl LiveAuthGate {
+    pub fn new(mitm: Arc<MitmRuntime>, flow: MitmFlowContext, initial_authorized: bool) -> Self {
+        let epoch = mitm.policy_epoch();
+        Self {
+            mitm,
+            flow,
+            last_epoch: AtomicU64::new(epoch),
+            authorized: AtomicBool::new(initial_authorized),
+        }
+    }
+
+    pub fn is_authorized(&self) -> bool {
+        let cur = self.mitm.policy_epoch();
+        if cur == self.last_epoch.load(Ordering::Acquire) {
+            return self.authorized.load(Ordering::Acquire);
+        }
+        let ok = self.mitm.should_decrypt(&self.flow);
+        self.authorized.store(ok, Ordering::Release);
+        self.last_epoch.store(cur, Ordering::Release);
+        ok
+    }
+}
+
+/// Producer-side body copy cap matching `TrafficConfig::default().max_body_bytes` plus 1 byte
+/// so `TrafficStore` still flips `*_body_truncated` accurately while large streams allocate
+/// zero payload copies after the 2 MiB capture window.
+const MAX_TELEMETRY_BODY_CAPTURE_BYTES: usize = 2 * 1024 * 1024 + 1;
+
 /// Streaming body wrapper that forwards every `hyper::body::Incoming` frame untouched while
 /// emitting bounded, non-blocking `TrafficEvent::HttpDirectAction` chunks and live SSE events.
 pub struct TelemetryBody {
@@ -690,8 +733,10 @@ pub struct TelemetryBody {
     is_response: bool,
     started_at_ms: i64,
     sse: Option<SseStreamParser>,
+    captured_body_bytes: usize,
     body_gap: bool,
     shared_gap: Arc<AtomicBool>,
+    auth_gate: Option<Arc<LiveAuthGate>>,
     body_error: Option<String>,
     finished: bool,
 }
@@ -704,6 +749,7 @@ impl TelemetryBody {
         reporter: TrafficReporter,
         recorded_started: bool,
         shared_gap: Arc<AtomicBool>,
+        auth_gate: Option<Arc<LiveAuthGate>>,
     ) -> ProxyBody {
         if !recorded_started {
             return inner.boxed();
@@ -716,8 +762,10 @@ impl TelemetryBody {
             is_response: false,
             started_at_ms: 0,
             sse: None,
+            captured_body_bytes: 0,
             body_gap: false,
             shared_gap,
+            auth_gate,
             body_error: None,
             finished: false,
         }
@@ -735,6 +783,7 @@ impl TelemetryBody {
         compressed: bool,
         recorded_started: bool,
         shared_gap: Arc<AtomicBool>,
+        auth_gate: Option<Arc<LiveAuthGate>>,
     ) -> ProxyBody {
         if !recorded_started {
             return inner.boxed();
@@ -767,8 +816,10 @@ impl TelemetryBody {
             is_response: true,
             started_at_ms,
             sse,
+            captured_body_bytes: 0,
             body_gap: false,
             shared_gap,
+            auth_gate,
             body_error: None,
             finished: false,
         }
@@ -824,9 +875,10 @@ impl Body for TelemetryBody {
                     && !data.is_empty()
                     && !self.body_gap
                 {
-                    if !self.reporter.is_recording() {
-                        // Recording paused mid-body: stop appending disconnected chunks or
-                        // feeding corrupted gaps into SSE; `emit_finish` will mark incomplete.
+                    let auth_ok = self.auth_gate.as_ref().is_none_or(|g| g.is_authorized());
+                    if !self.reporter.is_recording() || !auth_ok {
+                        // Recording paused or HTTPS MITM authorization revoked mid-body:
+                        // immediately stop capturing chunks or SSE; `emit_finish` marks incomplete.
                         self.body_gap = true;
                         self.shared_gap.store(true, Ordering::Release);
                         self.sse = None;
@@ -840,11 +892,20 @@ impl Body for TelemetryBody {
                             }
                             None => (Vec::new(), false),
                         };
+                        let rem = MAX_TELEMETRY_BODY_CAPTURE_BYTES
+                            .saturating_sub(self.captured_body_bytes);
+                        let captured = if rem > 0 {
+                            let take = data.len().min(rem);
+                            self.captured_body_bytes += take;
+                            data[..take].to_vec()
+                        } else {
+                            Vec::new()
+                        };
                         if !self.reporter.try_emit(TrafficEvent::HttpDirectAction {
                             conn_id: self.conn_id,
                             action: HttpAction::ResponseBodyChunk {
                                 exchange_id: self.exchange_id,
-                                data: data.to_vec(),
+                                data: captured,
                                 wire_bytes: data.len() as u64,
                                 sse_events,
                                 sse_truncated,
@@ -855,17 +916,28 @@ impl Body for TelemetryBody {
                             self.shared_gap.store(true, Ordering::Release);
                             self.sse = None;
                         }
-                    } else if !self.reporter.try_emit(TrafficEvent::HttpDirectAction {
-                        conn_id: self.conn_id,
-                        action: HttpAction::RequestBodyChunk {
-                            exchange_id: self.exchange_id,
-                            data: data.to_vec(),
-                            wire_bytes: data.len() as u64,
-                        },
-                        rewrite: None,
-                    }) {
-                        self.body_gap = true;
-                        self.shared_gap.store(true, Ordering::Release);
+                    } else {
+                        let rem = MAX_TELEMETRY_BODY_CAPTURE_BYTES
+                            .saturating_sub(self.captured_body_bytes);
+                        let captured = if rem > 0 {
+                            let take = data.len().min(rem);
+                            self.captured_body_bytes += take;
+                            data[..take].to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        if !self.reporter.try_emit(TrafficEvent::HttpDirectAction {
+                            conn_id: self.conn_id,
+                            action: HttpAction::RequestBodyChunk {
+                                exchange_id: self.exchange_id,
+                                data: captured,
+                                wire_bytes: data.len() as u64,
+                            },
+                            rewrite: None,
+                        }) {
+                            self.body_gap = true;
+                            self.shared_gap.store(true, Ordering::Release);
+                        }
                     }
                 }
             }
@@ -921,6 +993,7 @@ pub fn build_host_flow_context(
     };
     MitmFlowContext {
         pid: None,
+        verified_self_component: false,
         app_identities: app_identities.to_vec(),
         hostname,
         remote_ip,
@@ -1051,6 +1124,7 @@ pub async fn bridge_upgraded_websocket(
     conn_guard: Option<Arc<ConnTelemetryGuard>>,
     is_websocket: bool,
     conn_cancel: CancellationToken,
+    auth_gate: Option<Arc<LiveAuthGate>>,
 ) {
     // Hold `_conn_guard` for the full lifetime of the upgraded tunnel so `ConnClosed` is not
     // emitted prematurely when hyper finishes the HTTP 101 handoff.
@@ -1089,6 +1163,7 @@ pub async fn bridge_upgraded_websocket(
         is_websocket,
         conn_cancel,
         WS_HALF_CLOSE_GRACE,
+        auth_gate,
     )
     .await;
 }
@@ -1100,6 +1175,7 @@ async fn bridge_upgraded_streams_with_grace<C, U>(
     is_websocket: bool,
     conn_cancel: CancellationToken,
     half_close_grace: Duration,
+    auth_gate: Option<Arc<LiveAuthGate>>,
 ) where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     U: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1118,6 +1194,7 @@ async fn bridge_upgraded_streams_with_grace<C, U>(
     let dec_c2s = decoder.clone();
     let tel_c2s = ws_telemetry.clone();
     let gap_c2s = Arc::clone(&ws_gap);
+    let auth_c2s = auth_gate.clone();
     let c2s = async move {
         let mut buf = [0u8; 8192];
         let mut capture_gap = false;
@@ -1131,9 +1208,10 @@ async fn bridge_upgraded_streams_with_grace<C, U>(
                 && let (Some((conn_id, exchange_id, rep_c2s)), Some(dec_c2s)) =
                     (tel_c2s.as_ref(), dec_c2s.as_ref())
             {
-                if !rep_c2s.is_recording() {
-                    // Recording paused mid-session: stop feeding frames for this direction so
-                    // RFC 6455 framing never desynchronizes when recording resumes.
+                let auth_ok = auth_c2s.as_ref().is_none_or(|g| g.is_authorized());
+                if !rep_c2s.is_recording() || !auth_ok {
+                    // Recording paused or HTTPS MITM revoked mid-session: stop capturing frames
+                    // immediately so no unauthorized plaintext is recorded and framing never desyncs.
                     capture_gap = true;
                     gap_c2s.store(true, Ordering::Release);
                 } else if let Ok(mut d) = dec_c2s.lock() {
@@ -1166,6 +1244,7 @@ async fn bridge_upgraded_streams_with_grace<C, U>(
     let dec_s2c = decoder;
     let tel_s2c = ws_telemetry;
     let gap_s2c = Arc::clone(&ws_gap);
+    let auth_s2c = auth_gate;
     let s2c = async move {
         let mut buf = [0u8; 8192];
         let mut capture_gap = false;
@@ -1179,7 +1258,8 @@ async fn bridge_upgraded_streams_with_grace<C, U>(
                 && let (Some((conn_id, exchange_id, rep_s2c)), Some(dec_s2c)) =
                     (tel_s2c.as_ref(), dec_s2c.as_ref())
             {
-                if !rep_s2c.is_recording() {
+                let auth_ok = auth_s2c.as_ref().is_none_or(|g| g.is_authorized());
+                if !rep_s2c.is_recording() || !auth_ok {
                     capture_gap = true;
                     gap_s2c.store(true, Ordering::Release);
                 } else if let Ok(mut d) = dec_s2c.lock() {
@@ -1312,6 +1392,14 @@ where
     let app_identities = Arc::new(app_identities);
     let default_host = Arc::new(default_host);
     let conn_remote_ip = Arc::new(conn_remote_ip);
+    let conn_flow_for_watch = build_host_flow_context(
+        &default_host,
+        conn_remote_ip.as_deref(),
+        &app_identities,
+        enforce_app_filter,
+    );
+    let mut policy_rx = mitm.subscribe_policy_changes();
+    let mitm_for_watch = Arc::clone(&mitm);
 
     let svc = {
         let upstream_closed_tx = upstream_closed_tx.clone();
@@ -1364,7 +1452,8 @@ where
                 let started_at_ms = now_unix_ms();
 
                 let mut recorded_started = false;
-                if let Some((conn_id, reporter)) = telemetry.as_ref()
+                if https_authorized
+                    && let Some((conn_id, reporter)) = telemetry.as_ref()
                     && reporter.is_recording()
                 {
                     let path = req
@@ -1400,6 +1489,9 @@ where
                     });
                 }
 
+                let auth_gate = (scheme == "https" && https_authorized)
+                    .then(|| Arc::new(LiveAuthGate::new(Arc::clone(&mitm), flow, true)));
+
                 let mut finish_guard = if recorded_started {
                     telemetry
                         .as_ref()
@@ -1418,6 +1510,7 @@ where
                             reporter.clone(),
                             recorded_started,
                             Arc::clone(&body_gap),
+                            auth_gate.clone(),
                         )
                     }),
                     None => req.map(|body| body.boxed()),
@@ -1460,14 +1553,16 @@ where
                     None
                 };
 
+                let still_authorized =
+                    https_authorized && auth_gate.as_ref().is_none_or(|g| g.is_authorized());
                 strip_hop_by_hop_headers_preserving_upgrade(resp.headers_mut(), is_101);
                 resp.headers_mut().remove(hyper::header::TRANSFER_ENCODING);
-                let resp_changes = if https_authorized {
+                let resp_changes = if still_authorized {
                     apply_header_rewrites(resp.headers_mut(), &plan.response_ops, false, None)
                 } else {
                     Vec::new()
                 };
-                if upstream_closing || (!is_101 && !https_authorized) {
+                if upstream_closing || (!is_101 && !still_authorized) {
                     resp.headers_mut()
                         .insert(hyper::header::CONNECTION, HeaderValue::from_static("close"));
                     let _ = upstream_closed_tx.send(true);
@@ -1476,7 +1571,8 @@ where
                 let kind = classify_response_kind(resp.status(), resp.headers());
                 let compressed = has_content_encoding(resp.headers());
 
-                if recorded_started && let Some((conn_id, reporter)) = telemetry.as_ref() {
+                let record_response = recorded_started && still_authorized;
+                if record_response && let Some((conn_id, reporter)) = telemetry.as_ref() {
                     let resp_rewrite = if resp_changes.is_empty() {
                         None
                     } else {
@@ -1507,10 +1603,14 @@ where
                 }
 
                 if is_101 && let (Some(c_up), Some(u_up)) = (client_upgrade, upstream_upgrade) {
-                    if let Some(g) = finish_guard.as_mut() {
-                        g.disarm();
+                    if record_response {
+                        if let Some(g) = finish_guard.as_mut() {
+                            g.disarm();
+                        }
+                    } else {
+                        drop(finish_guard.take());
                     }
-                    let ws_tel = if recorded_started {
+                    let ws_tel = if record_response {
                         telemetry
                             .as_ref()
                             .map(|(cid, rep)| (*cid, exchange_id, rep.clone()))
@@ -1524,15 +1624,20 @@ where
                         conn_guard,
                         kind == HttpKind::WebSocket,
                         req_cancel,
+                        auth_gate,
                     ));
                     return Ok(resp.map(|body| body.boxed()));
                 }
 
-                if let Some(g) = finish_guard.as_mut() {
-                    g.disarm();
+                if record_response {
+                    if let Some(g) = finish_guard.as_mut() {
+                        g.disarm();
+                    }
+                } else {
+                    drop(finish_guard.take());
                 }
                 let out_resp = match telemetry.as_ref() {
-                    Some((conn_id, reporter)) => resp.map(|body| {
+                    Some((conn_id, reporter)) if record_response => resp.map(|body| {
                         TelemetryBody::response(
                             body,
                             *conn_id,
@@ -1541,11 +1646,12 @@ where
                             started_at_ms,
                             kind,
                             compressed,
-                            recorded_started,
+                            true,
                             body_gap,
+                            auth_gate,
                         )
                     }),
-                    None => resp.map(|body| body.boxed()),
+                    _ => resp.map(|body| body.boxed()),
                 };
                 Ok(out_resp)
             }
@@ -1568,6 +1674,12 @@ where
             _ = upstream_closed_rx.wait_for(|&closed| closed), if !shutdown_initiated => {
                 shutdown_initiated = true;
                 server_conn.as_mut().graceful_shutdown();
+            }
+            changed = policy_rx.changed(), if scheme == "https" && !shutdown_initiated => {
+                if changed.is_ok() && !mitm_for_watch.should_decrypt(&conn_flow_for_watch) {
+                    shutdown_initiated = true;
+                    server_conn.as_mut().graceful_shutdown();
+                }
             }
         }
     };
@@ -1624,6 +1736,55 @@ fn is_benign_hyper_close(err: &hyper::Error, shutdown_initiated: bool) -> bool {
     false
 }
 
+fn normalize_authority_host(raw: &str) -> String {
+    raw.trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw.trim())
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+/// Extracts `(host, port)` from an incoming HTTP/2 request before user rewrites and validates
+/// that if both `:authority` and `Host` are present they refer to the same origin.
+fn extract_and_validate_h2_authority(
+    req: &Request<Incoming>,
+    default_host: &str,
+    default_port: u16,
+) -> Option<(String, u16)> {
+    if let Some(scheme) = req.uri().scheme_str()
+        && !scheme.eq_ignore_ascii_case("https")
+    {
+        return None;
+    }
+    let from_uri = req
+        .uri()
+        .authority()
+        .map(|auth| (auth.host().to_string(), auth.port_u16().unwrap_or(443)));
+    let from_host_hdr = if req.headers().contains_key(hyper::header::HOST) {
+        Some(host_from_header_or_default(
+            req.headers(),
+            default_host,
+            443,
+        ))
+    } else {
+        None
+    };
+
+    match (from_uri, from_host_hdr) {
+        (Some((u_host, u_port)), Some((h_host, h_port))) => {
+            if normalize_authority_host(&u_host) != normalize_authority_host(&h_host)
+                || u_port != h_port
+            {
+                return None;
+            }
+            Some((u_host, u_port))
+        }
+        (Some(pair), None) | (None, Some(pair)) => Some(pair),
+        (None, None) => Some((default_host.to_string(), default_port)),
+    }
+}
+
 /// Relays a MITM-decrypted HTTP/2 connection with concurrent multiplexed streams, streaming
 /// bodies (SSE-friendly), live Header Rewrites, and exact post-rewrite `HttpDirectAction` telemetry.
 #[allow(clippy::too_many_arguments)]
@@ -1672,8 +1833,17 @@ where
 
     let next_ex_id = Arc::new(AtomicU64::new(1));
     let app_identities = Arc::new(app_identities);
+    let default_host_norm = Arc::new(normalize_authority_host(&default_host));
     let default_host = Arc::new(default_host);
     let conn_remote_ip = Arc::new(conn_remote_ip);
+    let conn_flow_for_watch = build_host_flow_context(
+        &default_host,
+        conn_remote_ip.as_deref(),
+        &app_identities,
+        enforce_app_filter,
+    );
+    let mut policy_rx = mitm.subscribe_policy_changes();
+    let mitm_for_watch = Arc::clone(&mitm);
 
     let svc = {
         let upstream_closed_tx = upstream_closed_tx.clone();
@@ -1682,18 +1852,30 @@ where
             let next_ex_id = Arc::clone(&next_ex_id);
             let app_identities = Arc::clone(&app_identities);
             let default_host = Arc::clone(&default_host);
+            let default_host_norm = Arc::clone(&default_host_norm);
             let conn_remote_ip = Arc::clone(&conn_remote_ip);
             let mitm = Arc::clone(&mitm);
             let telemetry = telemetry.clone();
             let upstream_closed_tx = upstream_closed_tx.clone();
 
             async move {
-                let req_host = req
-                    .uri()
-                    .host()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| default_host.as_ref().clone());
-                let req_port = req.uri().port_u16().unwrap_or(default_port);
+                // Verify incoming HTTP/2 stream authority against the authenticated upstream TLS
+                // peer BEFORE user header rewrites or forwarding. Reject coalesced/misdirected
+                // cross-origin or cross-port requests with 421 Misdirected Request (RFC 9110).
+                let Some((req_host, req_port)) =
+                    extract_and_validate_h2_authority(&req, &default_host, default_port)
+                else {
+                    return Ok::<_, std::convert::Infallible>(empty_status_response(
+                        StatusCode::MISDIRECTED_REQUEST,
+                    ));
+                };
+                if normalize_authority_host(&req_host) != *default_host_norm
+                    || req_port != default_port
+                {
+                    return Ok::<_, std::convert::Infallible>(empty_status_response(
+                        StatusCode::MISDIRECTED_REQUEST,
+                    ));
+                }
 
                 let flow = build_host_flow_context(
                     &req_host,
@@ -1748,7 +1930,8 @@ where
                 let started_at_ms = now_unix_ms();
 
                 let mut recorded_started = false;
-                if let Some((conn_id, reporter)) = telemetry.as_ref()
+                if https_authorized
+                    && let Some((conn_id, reporter)) = telemetry.as_ref()
                     && reporter.is_recording()
                 {
                     let path = req
@@ -1795,6 +1978,9 @@ where
                     });
                 }
 
+                let auth_gate = https_authorized
+                    .then(|| Arc::new(LiveAuthGate::new(Arc::clone(&mitm), flow, true)));
+
                 // Guarantees `ResponseFinished { aborted: true }` even if Hyper drops this service
                 // future upon an HTTP/2 `RST_STREAM` before upstream response headers arrive.
                 let mut finish_guard = if recorded_started {
@@ -1815,6 +2001,7 @@ where
                             reporter.clone(),
                             recorded_started,
                             Arc::clone(&body_gap),
+                            auth_gate.clone(),
                         )
                     }),
                     None => req.map(|body| body.boxed()),
@@ -1848,8 +2035,14 @@ where
                     }
                 };
 
+                let still_authorized =
+                    https_authorized && auth_gate.as_ref().is_none_or(|g| g.is_authorized());
+                if !still_authorized {
+                    let _ = upstream_closed_tx.send(true);
+                }
+
                 strip_http2_forbidden_headers(resp.headers_mut());
-                let resp_changes = if https_authorized {
+                let resp_changes = if still_authorized {
                     apply_header_rewrites(resp.headers_mut(), &plan.response_ops, true, None)
                 } else {
                     Vec::new()
@@ -1858,7 +2051,8 @@ where
                 let kind = classify_response_kind(resp.status(), resp.headers());
                 let compressed = has_content_encoding(resp.headers());
 
-                if recorded_started && let Some((conn_id, reporter)) = telemetry.as_ref() {
+                let record_response = recorded_started && still_authorized;
+                if record_response && let Some((conn_id, reporter)) = telemetry.as_ref() {
                     let resp_rewrite = if resp_changes.is_empty() {
                         None
                     } else {
@@ -1884,11 +2078,15 @@ where
                     });
                 }
 
-                if let Some(g) = finish_guard.as_mut() {
-                    g.disarm();
+                if record_response {
+                    if let Some(g) = finish_guard.as_mut() {
+                        g.disarm();
+                    }
+                } else {
+                    drop(finish_guard.take());
                 }
                 let out_resp = match telemetry.as_ref() {
-                    Some((conn_id, reporter)) => resp.map(|body| {
+                    Some((conn_id, reporter)) if record_response => resp.map(|body| {
                         TelemetryBody::response(
                             body,
                             *conn_id,
@@ -1897,11 +2095,12 @@ where
                             started_at_ms,
                             kind,
                             compressed,
-                            recorded_started,
+                            true,
                             body_gap,
+                            auth_gate,
                         )
                     }),
-                    None => resp.map(|body| body.boxed()),
+                    _ => resp.map(|body| body.boxed()),
                 };
                 Ok(out_resp)
             }
@@ -1923,6 +2122,12 @@ where
             _ = upstream_closed_rx.wait_for(|&closed| closed), if !shutdown_initiated => {
                 shutdown_initiated = true;
                 server_conn.as_mut().graceful_shutdown();
+            }
+            changed = policy_rx.changed(), if !shutdown_initiated => {
+                if changed.is_ok() && !mitm_for_watch.should_decrypt(&conn_flow_for_watch) {
+                    shutdown_initiated = true;
+                    server_conn.as_mut().graceful_shutdown();
+                }
             }
         }
     };
@@ -2425,6 +2630,7 @@ mod tests {
             false,
             CancellationToken::new(),
             Duration::from_millis(60),
+            None,
         ));
 
         // Client half-closes write side while server stays silent: bridge MUST reap promptly.
@@ -2487,5 +2693,404 @@ mod tests {
             finalized,
             "dropping ExchangeFinishGuard must finalize exchange as aborted/incomplete"
         );
+    }
+
+    #[tokio::test]
+    async fn serve_http2_mitm_rejects_misdirected_host_or_port_with_421_without_forwarding() {
+        use proxytap_mitm::{MitmCaManager, MitmConfig, MitmRule, MitmRuleAction};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ca = Arc::new(MitmCaManager::new(tmp.path().to_path_buf()));
+        let cfg = MitmConfig {
+            enabled: true,
+            rules: vec![MitmRule {
+                id: "r1".to_string(),
+                name: "All".to_string(),
+                enabled: true,
+                apps: Vec::new(),
+                hosts: vec!["*".to_string()],
+                action: MitmRuleAction::Decrypt,
+                header_rewrites: Vec::new(),
+            }],
+            ..MitmConfig::default()
+        };
+        let mitm = MitmRuntime::new(ca, cfg, "tok".to_string());
+
+        let (client_side, proxy_client_side) = tokio::io::duplex(64 * 1024);
+        let (proxy_upstream_side, server_side) = tokio::io::duplex(64 * 1024);
+        let seen_paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+        let seen_srv = Arc::clone(&seen_paths);
+        let upstream_task = tokio::spawn(async move {
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let seen = Arc::clone(&seen_srv);
+                async move {
+                    seen.lock().unwrap().push(req.uri().path().to_string());
+                    Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from("ok"))))
+                }
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(server_side), svc)
+                .await;
+        });
+
+        let relay_task = tokio::spawn(serve_http2_mitm_with_rewrites(
+            proxy_client_side,
+            proxy_upstream_side,
+            "a.example.com".to_string(),
+            8443,
+            None,
+            Vec::new(),
+            false,
+            mitm,
+            None,
+            CancellationToken::new(),
+        ));
+
+        let (mut sender, client_conn) =
+            hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                .handshake::<_, Full<Bytes>>(TokioIo::new(client_side))
+                .await
+                .unwrap();
+        let client_task = tokio::spawn(client_conn);
+
+        // 1. Exact matching host & port -> 200 OK.
+        let r_ok = Request::builder()
+            .method("GET")
+            .uri("https://a.example.com:8443/ok")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        assert_eq!(
+            sender.send_request(r_ok).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // 2. Coalesced different sibling domain -> 421 Misdirected Request, never forwarded!
+        let r_other_host = Request::builder()
+            .method("GET")
+            .uri("https://b.example.com:8443/cross-domain")
+            .header("authorization", "Bearer secret-cookie")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        assert_eq!(
+            sender.send_request(r_other_host).await.unwrap().status(),
+            StatusCode::MISDIRECTED_REQUEST
+        );
+
+        // 3. Same domain, different port (implicit 443 != 8443) -> 421 Misdirected Request!
+        let r_other_port = Request::builder()
+            .method("GET")
+            .uri("https://a.example.com/wrong-port")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        assert_eq!(
+            sender.send_request(r_other_port).await.unwrap().status(),
+            StatusCode::MISDIRECTED_REQUEST
+        );
+
+        // 4. Conflicting Host header alongside :authority -> 421 Misdirected Request!
+        let r_conflict_host = Request::builder()
+            .method("GET")
+            .uri("https://a.example.com:8443/conflict-host")
+            .header("host", "evil.example.com:8443")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        assert_eq!(
+            sender.send_request(r_conflict_host).await.unwrap().status(),
+            StatusCode::MISDIRECTED_REQUEST
+        );
+
+        assert_eq!(*seen_paths.lock().unwrap(), vec!["/ok".to_string()]);
+
+        drop(sender);
+        let _ = client_task.await;
+        let _ = relay_task.await;
+        let _ = upstream_task.await;
+    }
+
+    #[tokio::test]
+    async fn revoking_https_mitm_immediately_stops_plaintext_capture_on_h1_h2_and_inflight_stream()
+    {
+        use proxytap_mitm::{MitmCaManager, MitmConfig, MitmRule, MitmRuleAction};
+        use tokio::sync::mpsc;
+
+        struct ChannelBody {
+            rx: mpsc::Receiver<Bytes>,
+        }
+        impl Body for ChannelBody {
+            type Data = Bytes;
+            type Error = std::convert::Infallible;
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+                match self.rx.poll_recv(cx) {
+                    Poll::Ready(Some(b)) => Poll::Ready(Some(Ok(Frame::data(b)))),
+                    Poll::Ready(None) => Poll::Ready(None),
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ca = Arc::new(MitmCaManager::new(tmp.path().to_path_buf()));
+        let cfg = MitmConfig {
+            enabled: true,
+            rules: vec![MitmRule {
+                id: "r1".to_string(),
+                name: "All".to_string(),
+                enabled: true,
+                apps: Vec::new(),
+                hosts: vec!["*".to_string()],
+                action: MitmRuleAction::Decrypt,
+                header_rewrites: Vec::new(),
+            }],
+            ..MitmConfig::default()
+        };
+        let mitm = MitmRuntime::new(ca, cfg, "tok".to_string());
+
+        let hub = proxytap_traffic::TrafficHub::new(proxytap_traffic::TrafficConfig::default());
+        let rep = hub.reporter();
+        let conn_id = rep.next_conn_id();
+        rep.emit(TrafficEvent::ConnOpened {
+            conn_id,
+            started_at_ms: now_unix_ms(),
+            dest_host: "secret.example.com".to_string(),
+            dest_ip: None,
+            dest_port: 443,
+            route: proxytap_traffic::TrafficRoute::Proxy,
+            source: proxytap_traffic::TrafficSource::SystemProxy,
+            process: None,
+        });
+
+        let (client_side, proxy_client_side) = tokio::io::duplex(64 * 1024);
+        let (proxy_upstream_side, server_side) = tokio::io::duplex(64 * 1024);
+
+        let (chunk_tx, chunk_rx) = mpsc::channel::<Bytes>(4);
+        let chunk_rx = Arc::new(tokio::sync::Mutex::new(Some(chunk_rx)));
+        let upstream_task = tokio::spawn(async move {
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let chunk_rx = Arc::clone(&chunk_rx);
+                async move {
+                    if req.uri().path() == "/stream" {
+                        let rx = chunk_rx.lock().await.take().unwrap();
+                        let resp = Response::builder()
+                            .status(StatusCode::OK)
+                            .body(ChannelBody { rx }.boxed())
+                            .unwrap();
+                        return Ok::<_, std::convert::Infallible>(resp);
+                    }
+                    let resp = Response::builder()
+                        .status(StatusCode::OK)
+                        .body(
+                            Full::new(Bytes::from("post-revoke-server-secret"))
+                                .map_err(|never| match never {})
+                                .boxed(),
+                        )
+                        .unwrap();
+                    Ok::<_, std::convert::Infallible>(resp)
+                }
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(server_side), svc)
+                .await;
+        });
+
+        let relay_task = tokio::spawn(serve_http2_mitm_with_rewrites(
+            proxy_client_side,
+            proxy_upstream_side,
+            "secret.example.com".to_string(),
+            443,
+            None,
+            Vec::new(),
+            false,
+            Arc::clone(&mitm),
+            Some((conn_id, rep.clone())),
+            CancellationToken::new(),
+        ));
+
+        let (mut sender, client_conn) =
+            hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                .handshake::<_, Full<Bytes>>(TokioIo::new(client_side))
+                .await
+                .unwrap();
+        let client_task = tokio::spawn(client_conn);
+
+        // 1. Start a streaming HTTPS/2 response while MITM is authorized.
+        let r_stream = Request::builder()
+            .method("GET")
+            .uri("https://secret.example.com/stream")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let mut resp_stream = sender.send_request(r_stream).await.unwrap();
+        assert_eq!(resp_stream.status(), StatusCode::OK);
+
+        // Chunk 1 arrives while authorized -> captured.
+        chunk_tx
+            .send(Bytes::from_static(b"BEFORE-REVOKE-"))
+            .await
+            .unwrap();
+        let f1 = resp_stream.body_mut().frame().await.unwrap().unwrap();
+        assert_eq!(f1.into_data().unwrap().as_ref(), b"BEFORE-REVOKE-");
+
+        // Revoke HTTPS decryption trust mid-stream!
+        mitm.set_ca_trusted(false);
+
+        // Chunk 2 arrives AFTER revocation -> forwarded to client, MUST NOT be captured in TrafficHub!
+        chunk_tx
+            .send(Bytes::from_static(b"SECRET-AFTER-REVOKE"))
+            .await
+            .unwrap();
+        drop(chunk_tx);
+        let f2 = resp_stream.body_mut().frame().await.unwrap().unwrap();
+        assert_eq!(f2.into_data().unwrap().as_ref(), b"SECRET-AFTER-REVOKE");
+        let _ = resp_stream.body_mut().frame().await;
+
+        // 2. Also test an already-open HTTP/1.1 HTTPS connection after revocation:
+        //    next request's headers & body MUST NOT be recorded in TrafficHub.
+        let (mut h1_client, h1_proxy_client) = tokio::io::duplex(16 * 1024);
+        let (h1_proxy_up, h1_server) = tokio::io::duplex(16 * 1024);
+        let h1_srv_task = tokio::spawn(async move {
+            let svc = service_fn(|_req: Request<Incoming>| async move {
+                Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from(
+                    "H1-SECRET-RESP",
+                ))))
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(h1_server), svc)
+                .await;
+        });
+        let h1_relay_task = tokio::spawn(serve_http1_tunnel_with_rewrites(
+            h1_proxy_client,
+            h1_proxy_up,
+            "https",
+            "secret.example.com".to_string(),
+            443,
+            None,
+            Vec::new(),
+            false,
+            Arc::clone(&mitm),
+            Some((conn_id, rep.clone())),
+            None,
+            CancellationToken::new(),
+        ));
+        h1_client
+            .write_all(
+                b"GET /after-revoke HTTP/1.1\r\nHost: secret.example.com\r\nAuthorization: Bearer H1-SECRET-TOKEN\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut h1_out = Vec::new();
+        let _ =
+            tokio::time::timeout(Duration::from_secs(2), h1_client.read_to_end(&mut h1_out)).await;
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let snap = hub.snapshot();
+        // Verify ZERO post-revoke exchange and ZERO post-revoke chunk content in TrafficHub!
+        assert!(
+            !snap
+                .http_exchanges
+                .iter()
+                .any(|e| e.path == "/after-revoke"),
+            "post-revoke H1 HTTPS request must not be recorded: {:?}",
+            snap.http_exchanges
+        );
+        let stream_ex = snap
+            .http_exchanges
+            .iter()
+            .find(|e| e.path == "/stream")
+            .expect("pre-revoke stream exchange should exist");
+        let stream_detail = hub
+            .http_exchange(stream_ex.id)
+            .expect("detail for stream exchange");
+        let resp_body = String::from_utf8_lossy(&stream_detail.response_body);
+        assert!(resp_body.contains("BEFORE-REVOKE-"), "body={resp_body}");
+        assert!(
+            !resp_body.contains("SECRET-AFTER-REVOKE"),
+            "post-revoke chunk must NOT be recorded! body={resp_body}"
+        );
+        assert!(
+            stream_ex.incomplete,
+            "revoked stream should be marked incomplete"
+        );
+
+        drop(sender);
+        let _ = tokio::time::timeout(Duration::from_secs(2), client_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), relay_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), upstream_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), h1_relay_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), h1_srv_task).await;
+    }
+
+    #[tokio::test]
+    async fn peek_preserves_server_banner_when_client_half_closes_immediately() {
+        let (mut client, mut proxy_client) = tokio::io::duplex(4096);
+        let (mut proxy_up, mut server) = tokio::io::duplex(4096);
+
+        // Client half-closes its write side before sending any bytes; server speaks first.
+        client.shutdown().await.unwrap();
+        let server_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            server
+                .write_all(b"220 banner.example ESMTP\r\n")
+                .await
+                .unwrap();
+            server.shutdown().await.unwrap();
+        });
+
+        let peeked = peek_for_http_with_timeout(
+            &mut proxy_client,
+            &mut proxy_up,
+            false,
+            Duration::from_millis(200),
+        )
+        .await
+        .expect("peek must succeed");
+        match peeked {
+            PlainHttpPeekOutcome::Raw {
+                client_prefix,
+                server_prefix,
+            } => {
+                assert!(client_prefix.is_empty());
+                if !server_prefix.is_empty() {
+                    proxy_client.write_all(&server_prefix).await.unwrap();
+                }
+                let _ = tokio::io::copy_bidirectional(&mut proxy_client, &mut proxy_up).await;
+            }
+            other => panic!("expected Raw so server banner is preserved, got {other:?}"),
+        }
+        server_task.await.unwrap();
+
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, b"220 banner.example ESMTP\r\n");
+    }
+
+    #[tokio::test]
+    async fn long_http1_request_line_over_4kb_is_still_detected_for_rewrites() {
+        let (mut client, mut proxy_client) = tokio::io::duplex(32 * 1024);
+        let (mut proxy_up, _server) = tokio::io::duplex(4096);
+
+        let long_query = "a".repeat(6000);
+        let req = format!("GET /search?q={long_query} HTTP/1.1\r\nHost: example.com\r\n\r\n");
+        let writer = tokio::spawn(async move {
+            client.write_all(req.as_bytes()).await.unwrap();
+        });
+
+        let peeked = peek_for_http_with_timeout(
+            &mut proxy_client,
+            &mut proxy_up,
+            false,
+            Duration::from_millis(200),
+        )
+        .await
+        .expect("peek must succeed");
+        match peeked {
+            PlainHttpPeekOutcome::PlainHttp1 { client_prefix } => {
+                assert!(client_prefix.len() > 6000);
+            }
+            other => panic!("expected PlainHttp1 for 6KB request line, got {other:?}"),
+        }
+        writer.await.unwrap();
     }
 }

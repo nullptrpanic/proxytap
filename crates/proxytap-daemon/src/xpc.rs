@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -10,8 +9,8 @@ use proxytap_logger::{LoggerEntry, error, info, warn};
 
 use crate::mutation::{AppliedProxyOwnership, build_patch};
 use crate::sc_prefs::{
-    ScWriteOutcome, apply_patch_to_system_with_services,
-    clear_owned_proxies_from_system_with_outcome, has_pending_apply,
+    ScWriteOutcome, apply_patch_to_system_with_ownership,
+    clear_owned_proxies_from_system_with_outcome, has_owned_services, has_pending_apply,
 };
 use crate::{
     APP_BUNDLE_ID, DAEMON_LABEL, DAEMON_VERSION, DaemonRequest, DaemonResponse, SysProxyError,
@@ -52,118 +51,20 @@ fn peer_tracker() -> &'static Mutex<PeerTracker> {
     PEER_TRACKER.get_or_init(|| Mutex::new(PeerTracker::default()))
 }
 
-fn push_unique_owner(owners: &mut Vec<AppliedProxyOwnership>, next: AppliedProxyOwnership) {
-    if !owners.contains(&next) {
-        owners.push(next);
-    }
-}
-
 #[derive(Default)]
 struct HostWatchdog {
     watched_pid: i32,
     source_addr: Option<usize>,
-    /// Per-network-service active ownership so repeated partial failures on one service can update
-    /// healthy services without ever evicting the still-active ownership on the failing service.
-    service_owners: BTreeMap<String, AppliedProxyOwnership>,
-    /// Fallback ownership entries not scoped to a single service key (e.g., carried over across
-    /// recovery handoff or unit-test helpers). Deduplicated without silent eviction.
-    fallback_owners: Vec<AppliedProxyOwnership>,
-    /// Retained across crash-recovery backoff retries so a concurrent relaunched host issuing
-    /// `Clear` or a partial `Apply` still sees and cleans up prior ownership before cancelling
-    /// the recovery thread.
-    pending_recovery_owners: Vec<AppliedProxyOwnership>,
+    /// True while this daemon instance holds active host-applied ownership waiting on the host PID.
+    active_host_ownership: bool,
+    /// True while a crash-recovery background loop is actively retrying cleanup.
+    recovery_in_progress: bool,
     applied_gen: u64,
 }
 
 impl HostWatchdog {
-    fn record_applied(
-        &mut self,
-        ownership: AppliedProxyOwnership,
-        committed_services: &[String],
-        replace_existing: bool,
-    ) {
-        if replace_existing {
-            self.service_owners.clear();
-            self.fallback_owners.clear();
-            self.pending_recovery_owners.clear();
-            if committed_services.is_empty() {
-                self.fallback_owners.push(ownership);
-            } else {
-                for svc in committed_services {
-                    self.service_owners.insert(svc.clone(), ownership.clone());
-                }
-            }
-            return;
-        }
-
-        // Partial apply: fold any in-flight recovery owners into active ownership under the new
-        // host's watchdog so they remain protected against both Clear and subsequent crashes.
-        for pending in std::mem::take(&mut self.pending_recovery_owners) {
-            push_unique_owner(&mut self.fallback_owners, pending);
-        }
-        if committed_services.is_empty() {
-            push_unique_owner(&mut self.fallback_owners, ownership);
-        } else {
-            for svc in committed_services {
-                self.service_owners.insert(svc.clone(), ownership.clone());
-            }
-        }
-    }
-
-    fn all_owners_dedup(&self) -> Vec<AppliedProxyOwnership> {
-        let mut out = Vec::new();
-        for owner in self.service_owners.values() {
-            push_unique_owner(&mut out, owner.clone());
-        }
-        for owner in &self.fallback_owners {
-            push_unique_owner(&mut out, owner.clone());
-        }
-        for owner in &self.pending_recovery_owners {
-            push_unique_owner(&mut out, owner.clone());
-        }
-        out
-    }
-
-    fn has_any_owners(&self) -> bool {
-        !self.service_owners.is_empty()
-            || !self.fallback_owners.is_empty()
-            || !self.pending_recovery_owners.is_empty()
-    }
-
-    fn has_active_owners(&self) -> bool {
-        !self.service_owners.is_empty() || !self.fallback_owners.is_empty()
-    }
-
-    /// Transfers active ownership into `pending_recovery_owners` (kept in shared state until
-    /// recovery succeeds or is fully superseded) and returns the deduplicated cleanup set.
-    fn claim_owners_for_recovery(&mut self) -> Vec<AppliedProxyOwnership> {
-        for (_, owner) in std::mem::take(&mut self.service_owners) {
-            push_unique_owner(&mut self.pending_recovery_owners, owner);
-        }
-        for owner in std::mem::take(&mut self.fallback_owners) {
-            push_unique_owner(&mut self.pending_recovery_owners, owner);
-        }
-        self.pending_recovery_owners.clone()
-    }
-
-    fn clear_all_owners(&mut self) {
-        self.service_owners.clear();
-        self.fallback_owners.clear();
-        self.pending_recovery_owners.clear();
-    }
-}
-
-#[cfg(test)]
-fn merge_ownership(
-    owners: &mut Vec<AppliedProxyOwnership>,
-    next: AppliedProxyOwnership,
-    replace_existing: bool,
-) {
-    if replace_existing {
-        owners.clear();
-        owners.push(next);
-    } else {
-        push_unique_owner(owners, next);
+    fn has_live_watchdog(&self) -> bool {
+        self.active_host_ownership || self.recovery_in_progress
     }
 }
 
@@ -417,7 +318,7 @@ pub fn run_daemon_server() -> ! {
                         // from accepting a new peer between the check and termination.
                         let _op_guard = daemon_op_lock().lock().unwrap_or_else(|e| e.into_inner());
                         let has_ownership_or_pending = has_pending_apply()
-                            || watchdog_state().lock().is_ok_and(|s| s.has_any_owners());
+                            || watchdog_state().lock().is_ok_and(|s| s.has_live_watchdog());
                         let tracker = peer_tracker().lock().unwrap_or_else(|e| e.into_inner());
                         if should_exit_for_clear(
                             expected_mut_gen,
@@ -581,24 +482,20 @@ fn is_pid_exited(pid: i32) -> bool {
 
 fn disarm_host_watchdog() {
     if let Ok(mut state) = watchdog_state().lock() {
-        state.clear_all_owners();
+        state.active_host_ownership = false;
+        state.recovery_in_progress = false;
         state.applied_gen = 0;
         unsafe { cancel_watchdog_source_locked(&mut state) };
     }
 }
 
-fn arm_host_watchdog_locked(
-    peer_pid: i32,
-    ownership: AppliedProxyOwnership,
-    committed_services: &[String],
-    applied_gen: u64,
-    replace_existing: bool,
-) {
+fn arm_host_watchdog_locked(peer_pid: i32, applied_gen: u64) {
     let (already_exited, needs_poll_fallback) = {
         let Ok(mut state) = watchdog_state().lock() else {
             return;
         };
-        state.record_applied(ownership, committed_services, replace_existing);
+        state.active_host_ownership = true;
+        state.recovery_in_progress = false;
         state.applied_gen = applied_gen;
 
         if peer_pid <= 1 {
@@ -632,9 +529,8 @@ fn arm_host_watchdog_locked(
         (exited, !exited && !source_created)
     };
 
-    if already_exited && let Some((pid, owners, applied_gen)) = take_pending_crash_recovery_locked()
-    {
-        spawn_crash_recovery_thread(pid, owners, applied_gen);
+    if already_exited && let Some((pid, applied_gen)) = take_pending_crash_recovery_locked() {
+        spawn_crash_recovery_thread(pid, applied_gen);
     } else if needs_poll_fallback {
         spawn_pid_exit_poll_fallback(peer_pid, applied_gen);
     }
@@ -654,8 +550,8 @@ fn spawn_pid_exit_poll_fallback(pid: i32, applied_gen: u64) {
                         let _op_guard = daemon_op_lock().lock().unwrap_or_else(|e| e.into_inner());
                         take_pending_crash_recovery_locked()
                     };
-                    if let Some((pid, owners, gen_val)) = pending {
-                        run_crash_recovery(pid, owners, gen_val);
+                    if let Some((pid, gen_val)) = pending {
+                        run_crash_recovery(pid, gen_val);
                     }
                     return;
                 }
@@ -668,15 +564,15 @@ extern "C" fn on_host_process_exit(_ctx: *mut c_void) {
         let _op_guard = daemon_op_lock().lock().unwrap_or_else(|e| e.into_inner());
         take_pending_crash_recovery_locked()
     };
-    if let Some((pid, owners, applied_gen)) = pending {
-        run_crash_recovery(pid, owners, applied_gen);
+    if let Some((pid, applied_gen)) = pending {
+        run_crash_recovery(pid, applied_gen);
     }
 }
 
 /// Must be called while holding `daemon_op_lock()`. Claims the pending crash recovery state once
-/// and disarms the proc-exit dispatch source while retaining `pending_recovery_owners` in shared
-/// state so a concurrent `Clear` or partial `Apply` during backoff never drops cleanup ownership.
-fn take_pending_crash_recovery_locked() -> Option<(i32, Vec<AppliedProxyOwnership>, u64)> {
+/// and disarms the proc-exit dispatch source while retaining persisted per-service ownership in
+/// `ScPersistenceState` so a concurrent `Clear` or partial `Apply` during backoff sees all owners.
+fn take_pending_crash_recovery_locked() -> Option<(i32, u64)> {
     let Ok(mut state) = watchdog_state().lock() else {
         return None;
     };
@@ -684,22 +580,25 @@ fn take_pending_crash_recovery_locked() -> Option<(i32, Vec<AppliedProxyOwnershi
     if pid <= 1 || !is_pid_exited(pid) {
         return None;
     }
-    let owners = state.claim_owners_for_recovery();
+    state.active_host_ownership = false;
     let applied_gen = state.applied_gen;
     unsafe { cancel_watchdog_source_locked(&mut state) };
-    (!owners.is_empty()).then_some((pid, owners, applied_gen))
+    if !has_owned_services() {
+        return None;
+    }
+    state.recovery_in_progress = true;
+    Some((pid, applied_gen))
 }
 
-fn spawn_crash_recovery_thread(pid: i32, owners: Vec<AppliedProxyOwnership>, applied_gen: u64) {
+fn spawn_crash_recovery_thread(pid: i32, applied_gen: u64) {
     let _ = std::thread::Builder::new()
         .name("proxytap-crash-recovery".to_string())
-        .spawn(move || run_crash_recovery(pid, owners, applied_gen));
+        .spawn(move || run_crash_recovery(pid, applied_gen));
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum MutationTransition {
     ArmWatchdog {
-        ownership: AppliedProxyOwnership,
         applied_gen: u64,
         replace_existing: bool,
     },
@@ -727,13 +626,13 @@ fn record_request_outcome(
                 return MutationTransition::NoChange;
             }
             let applied_gen = applied_gen_counter.fetch_add(1, Ordering::SeqCst) + 1;
-            match AppliedProxyOwnership::from_request(req) {
-                Some(ownership) => MutationTransition::ArmWatchdog {
-                    ownership,
+            if AppliedProxyOwnership::from_request(req).is_some() {
+                MutationTransition::ArmWatchdog {
                     applied_gen,
                     replace_existing: outcome.fully_succeeded(),
-                },
-                None => MutationTransition::NoChange,
+                }
+            } else {
+                MutationTransition::NoChange
             }
         }
     }
@@ -745,13 +644,13 @@ fn is_recovery_generation_current(applied_gen: u64) -> bool {
     }
     watchdog_state()
         .lock()
-        .is_ok_and(|state| state.watched_pid == 0 && !state.has_active_owners())
+        .is_ok_and(|state| state.watched_pid == 0 && !state.active_host_ownership)
 }
 
 /// Retries clearing ProxyTap-owned system proxy settings without holding `daemon_op_lock()` across
 /// backoff sleeps so a relaunched host can immediately supersede recovery. Never exits `0` unless
 /// cleanup actually succeeded while `applied_gen` remained current and no XPC peers are connected.
-fn run_crash_recovery(pid: i32, owners: Vec<AppliedProxyOwnership>, applied_gen: u64) {
+fn run_crash_recovery(pid: i32, applied_gen: u64) {
     let entry = LoggerEntry::new().with_entry("host_pid", pid);
     warn!(
         entry = entry,
@@ -770,7 +669,7 @@ fn run_crash_recovery(pid: i32, owners: Vec<AppliedProxyOwnership>, applied_gen:
             if !is_recovery_generation_current(applied_gen) {
                 return Ok(());
             }
-            let (write_outcome, res) = clear_owned_proxies_from_system_with_outcome(&owners);
+            let (write_outcome, res) = clear_owned_proxies_from_system_with_outcome();
             match res {
                 Ok(_) if write_outcome.fully_succeeded() => Ok(()),
                 Ok(_) => Err("SCPreferencesApplyChanges 未完成".to_string()),
@@ -794,10 +693,8 @@ fn run_crash_recovery(pid: i32, owners: Vec<AppliedProxyOwnership>, applied_gen:
     // Lock order: daemon_op_lock -> watchdog_state -> peer_tracker.
     let _op_guard = daemon_op_lock().lock().unwrap_or_else(|e| e.into_inner());
     let final_outcome = if is_recovery_generation_current(applied_gen) {
-        if outcome == CrashRecoveryOutcome::Recovered
-            && let Ok(mut state) = watchdog_state().lock()
-        {
-            state.pending_recovery_owners.clear();
+        if let Ok(mut state) = watchdog_state().lock() {
+            state.recovery_in_progress = false;
         }
         outcome
     } else {
@@ -844,11 +741,7 @@ unsafe fn handle_message(msg: XpcObject, peer_pid: i32) -> (DaemonResponse, Opti
         DaemonRequest::Clear => {
             let mut_gen = MUTATION_REQUEST_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
             let _op_guard = daemon_op_lock().lock().unwrap_or_else(|e| e.into_inner());
-            let owners = watchdog_state()
-                .lock()
-                .map(|s| s.all_owners_dedup())
-                .unwrap_or_default();
-            let (outcome, res) = clear_owned_proxies_from_system_with_outcome(&owners);
+            let (outcome, res) = clear_owned_proxies_from_system_with_outcome();
             match record_request_outcome(&req, outcome, &APPLIED_GENERATION) {
                 MutationTransition::DisarmWatchdog => disarm_host_watchdog(),
                 MutationTransition::ArmWatchdog { .. } | MutationTransition::NoChange => {}
@@ -880,19 +773,14 @@ unsafe fn handle_message(msg: XpcObject, peer_pid: i32) -> (DaemonResponse, Opti
                     return (DaemonResponse::err(err.to_string()), None);
                 }
             };
-            let (outcome, committed_services, res) = apply_patch_to_system_with_services(&patch);
+            let Some(ownership) = AppliedProxyOwnership::from_request(other) else {
+                return (DaemonResponse::err("无效的系统代理请求"), None);
+            };
+            let (outcome, res) = apply_patch_to_system_with_ownership(&patch, &ownership);
             match record_request_outcome(&req, outcome, &APPLIED_GENERATION) {
-                MutationTransition::ArmWatchdog {
-                    ownership,
-                    applied_gen,
-                    replace_existing,
-                } => arm_host_watchdog_locked(
-                    peer_pid,
-                    ownership,
-                    &committed_services,
-                    applied_gen,
-                    replace_existing,
-                ),
+                MutationTransition::ArmWatchdog { applied_gen, .. } => {
+                    arm_host_watchdog_locked(peer_pid, applied_gen);
+                }
                 MutationTransition::DisarmWatchdog => disarm_host_watchdog(),
                 MutationTransition::NoChange => {}
             }
@@ -1111,7 +999,6 @@ mod tests {
             http_host: "127.0.0.1".to_string(),
             http_port: 1088,
         };
-        let mut owners = Vec::new();
 
         // Initial full apply for port 1087.
         let full_ok = ScWriteOutcome {
@@ -1120,39 +1007,29 @@ mod tests {
             committed: true,
             applied: true,
         };
-        if let MutationTransition::ArmWatchdog {
-            ownership,
-            replace_existing,
-            ..
-        } = record_request_outcome(&req_a, full_ok, &applied_counter)
-        {
-            merge_ownership(&mut owners, ownership, replace_existing);
-        } else {
-            panic!("expected ArmWatchdog");
-        }
-        assert_eq!(owners.len(), 1);
+        assert!(matches!(
+            record_request_outcome(&req_a, full_ok, &applied_counter),
+            MutationTransition::ArmWatchdog {
+                applied_gen: 1,
+                replace_existing: true,
+            }
+        ));
 
         // Partial port switch to 1088 (1 service updated, 1 service failed): MUST arm watchdog
-        // with replace_existing=false so both 1087 and 1088 remain tracked for cleanup.
+        // with replace_existing=false.
         let partial_outcome = ScWriteOutcome {
             updated: 1,
             failed: 1,
             committed: true,
             applied: true,
         };
-        match record_request_outcome(&req_b, partial_outcome, &applied_counter) {
+        assert_eq!(
+            record_request_outcome(&req_b, partial_outcome, &applied_counter),
             MutationTransition::ArmWatchdog {
-                ownership,
-                applied_gen,
-                replace_existing,
-            } => {
-                assert_eq!(applied_gen, 2);
-                assert!(!replace_existing);
-                merge_ownership(&mut owners, ownership, replace_existing);
+                applied_gen: 2,
+                replace_existing: false,
             }
-            other => panic!("expected partial ArmWatchdog, got {other:?}"),
-        }
-        assert_eq!(owners.len(), 2);
+        );
 
         // Commit-ok + apply-fail Clear must NOT disarm watchdog.
         let clear_apply_failed = ScWriteOutcome {
@@ -1196,68 +1073,5 @@ mod tests {
         assert!(!should_exit_for_clear(3, 4, 1, false, false));
         // Remaining ownership or pending apply blocks exit.
         assert!(!should_exit_for_clear(3, 3, 1, false, true));
-    }
-
-    #[test]
-    fn host_watchdog_retains_recovery_owners_across_handoff_and_per_service_partial_failures() {
-        let mut wd = HostWatchdog::default();
-        let old_pac = AppliedProxyOwnership::Pac {
-            pac_url: "http://127.0.0.1:1089/proxy.pac?t=1".to_string(),
-        };
-        wd.record_applied(
-            old_pac.clone(),
-            &["wifi".to_string(), "eth".to_string()],
-            true,
-        );
-
-        // Simulate 12 consecutive partial failures where `eth` updates to new PAC URLs while
-        // `wifi` rejects every update: `wifi`'s original ownership MUST NEVER be evicted!
-        for t in 2..=13 {
-            let next_pac = AppliedProxyOwnership::Pac {
-                pac_url: format!("http://127.0.0.1:1089/proxy.pac?t={t}"),
-            };
-            wd.record_applied(next_pac, &["eth".to_string()], false);
-        }
-        let owners = wd.all_owners_dedup();
-        assert_eq!(
-            owners.len(),
-            2,
-            "per-service tracking keeps exact active set"
-        );
-        assert!(owners.contains(&old_pac));
-        assert!(owners.contains(&AppliedProxyOwnership::Pac {
-            pac_url: "http://127.0.0.1:1089/proxy.pac?t=13".to_string(),
-        }));
-
-        // Host exits -> claim_owners_for_recovery retains owners in `pending_recovery_owners`
-        // so a relaunched host issuing Clear during backoff STILL sees and clears both owners!
-        let claimed = wd.claim_owners_for_recovery();
-        assert_eq!(claimed.len(), 2);
-        assert!(!wd.has_active_owners());
-        assert!(wd.has_any_owners());
-        assert_eq!(wd.all_owners_dedup(), claimed);
-
-        // If a relaunched host instead issues a partial Apply, `pending_recovery_owners` are
-        // preserved under the new host's active ownership rather than dropped.
-        let new_global = AppliedProxyOwnership::Global {
-            http_host: "127.0.0.1".to_string(),
-            http_port: 2087,
-        };
-        wd.record_applied(new_global.clone(), &["eth".to_string()], false);
-        assert!(wd.pending_recovery_owners.is_empty());
-        let after_partial = wd.all_owners_dedup();
-        assert!(after_partial.contains(&old_pac));
-        assert!(after_partial.contains(&new_global));
-        assert!(after_partial.contains(&AppliedProxyOwnership::Pac {
-            pac_url: "http://127.0.0.1:1089/proxy.pac?t=13".to_string(),
-        }));
-
-        // Only a full Apply or full Clear replaces/clears everything.
-        wd.record_applied(
-            new_global.clone(),
-            &["wifi".to_string(), "eth".to_string()],
-            true,
-        );
-        assert_eq!(wd.all_owners_dedup(), vec![new_global]);
     }
 }

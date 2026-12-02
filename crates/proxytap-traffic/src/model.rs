@@ -427,13 +427,32 @@ impl HttpExchangeSummary {
     }
 }
 
+fn format_url_host(host: &str) -> std::borrow::Cow<'_, str> {
+    if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
+        std::borrow::Cow::Owned(format!("[{host}]"))
+    } else {
+        std::borrow::Cow::Borrowed(host)
+    }
+}
+
 fn format_origin(scheme: &str, host: &str, port: u16) -> String {
+    let url_host = format_url_host(host);
     let is_default_port = matches!((scheme, port), ("http" | "ws", 80) | ("https" | "wss", 443));
     if is_default_port || port == 0 {
-        format!("{scheme}://{host}")
+        format!("{scheme}://{url_host}")
     } else {
-        format!("{scheme}://{host}:{port}")
+        format!("{scheme}://{url_host}:{port}")
     }
+}
+
+/// Result of exporting an HTTP exchange as a copy-pasteable `curl` shell command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CurlCommand {
+    pub command: String,
+    /// `true` when the request body was omitted because it is oversized/truncated binary data.
+    pub body_omitted_binary: bool,
+    /// `true` when the captured request body exceeded the capture limit and was truncated.
+    pub body_truncated: bool,
 }
 
 impl HttpExchangeSnapshot {
@@ -501,6 +520,14 @@ impl HttpExchangeSnapshot {
 
     /// Generates a copy-pasteable `curl` command reproducing this request with strict shell quoting.
     pub fn to_curl(&self) -> String {
+        self.to_curl_detailed().command
+    }
+
+    /// Generates a copy-pasteable `curl` command along with metadata indicating whether the
+    /// request body was truncated or omitted (for oversized/truncated binary payloads).
+    pub fn to_curl_detailed(&self) -> CurlCommand {
+        const MAX_INLINE_BASE64_BODY: usize = 64 * 1024;
+
         let mut parts = vec![format!(
             "curl -X '{}' '{}'",
             shell_single_quote_escape(&self.method),
@@ -510,7 +537,8 @@ impl HttpExchangeSnapshot {
             (self.scheme.as_str(), self.port),
             ("http" | "ws", 80) | ("https" | "wss", 443)
         );
-        let expected_host_port = format!("{}:{}", self.host, self.port);
+        let url_host = format_url_host(&self.host);
+        let expected_host_port = format!("{url_host}:{}", self.port);
         for (k, v) in &self.request_headers {
             if k.starts_with(':')
                 || k.eq_ignore_ascii_case("content-length")
@@ -522,7 +550,8 @@ impl HttpExchangeSnapshot {
                 let trimmed = v.trim();
                 let matches_origin = trimmed.eq_ignore_ascii_case(&expected_host_port)
                     || ((is_default_port || self.port == 0)
-                        && trimmed.eq_ignore_ascii_case(&self.host));
+                        && (trimmed.eq_ignore_ascii_case(url_host.as_ref())
+                            || trimmed.eq_ignore_ascii_case(&self.host)));
                 if matches_origin {
                     continue;
                 }
@@ -533,20 +562,73 @@ impl HttpExchangeSnapshot {
                 shell_single_quote_escape(v)
             ));
         }
-        if !self.request_body.is_empty()
-            && let Ok(text) = std::str::from_utf8(&self.request_body)
-        {
-            parts.push(format!(
-                "  --data-raw '{}'",
-                shell_single_quote_escape(text)
-            ));
+
+        let mut body_omitted_binary = false;
+        let mut prefix_pipe: Option<String> = None;
+        if !self.request_body.is_empty() {
+            let has_nul = self.request_body.contains(&0);
+            match (!has_nul)
+                .then(|| std::str::from_utf8(&self.request_body).ok())
+                .flatten()
+            {
+                Some(text) => {
+                    parts.push(format!(
+                        "  --data-raw '{}'",
+                        shell_single_quote_escape(text)
+                    ));
+                }
+                None => {
+                    if !self.request_body_truncated
+                        && self.request_body.len() <= MAX_INLINE_BASE64_BODY
+                    {
+                        let b64 = encode_base64_standard(&self.request_body);
+                        prefix_pipe = Some(format!("printf '%s' '{b64}' | base64 -d | "));
+                        parts.push("  --data-binary @-".to_string());
+                    } else {
+                        body_omitted_binary = true;
+                    }
+                }
+            }
         }
-        parts.join(" \\\n")
+
+        let mut command = parts.join(" \\\n");
+        if let Some(prefix) = prefix_pipe {
+            command.insert_str(0, &prefix);
+        }
+        CurlCommand {
+            command,
+            body_omitted_binary,
+            body_truncated: self.request_body_truncated,
+        }
     }
 }
 
 fn shell_single_quote_escape(s: &str) -> String {
-    s.replace('\'', "'\\''")
+    s.replace('\0', "").replace('\'', "'\\''")
+}
+
+fn encode_base64_standard(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 /// Complete immutable snapshot queried by the UI.
@@ -796,5 +878,87 @@ mod tests {
         incomplete.incomplete = true;
         assert!(incomplete.has_network_error());
         assert!(incomplete.has_error());
+    }
+
+    #[test]
+    fn to_curl_brackets_ipv6_and_handles_binary_nul_and_truncated_bodies_safely() {
+        let mut ex = HttpExchangeSnapshot {
+            id: 10,
+            conn_id: 1,
+            stream_id: None,
+            kind: HttpKind::Http,
+            method: "POST".to_string(),
+            scheme: "https".to_string(),
+            host: "2001:db8::1".to_string(),
+            port: 8443,
+            path: "/upload".to_string(),
+            protocol: "HTTP/1.1".to_string(),
+            status: Some(200),
+            status_text: "OK".to_string(),
+            active: false,
+            incomplete: false,
+            started_at_ms: 0,
+            ttfb_ms: None,
+            ended_at_ms: Some(10),
+            req_bytes: 0,
+            resp_bytes: 0,
+            resp_wire_bytes: 0,
+            content_type: None,
+            content_encoding: None,
+            route: TrafficRoute::Proxy,
+            source: TrafficSource::SystemProxy,
+            process: None,
+            request_headers: vec![("Host".into(), "[2001:db8::1]:8443".into())],
+            request_body: b"abc\x00\xffdef".to_vec(),
+            request_body_truncated: false,
+            response_headers: Vec::new(),
+            headers_truncated: false,
+            response_body: Vec::new(),
+            response_body_truncated: false,
+            response_decompressed: false,
+            sse_events: Vec::new(),
+            sse_truncated: false,
+            ws_frames: Vec::new(),
+            ws_truncated: false,
+            rewrite: None,
+            error: None,
+        };
+
+        assert_eq!(ex.origin(), "https://[2001:db8::1]:8443");
+        assert_eq!(ex.full_url(), "https://[2001:db8::1]:8443/upload");
+
+        // Small binary/NUL payload -> safely base64-piped with zero NULs in command.
+        let small_bin = ex.to_curl_detailed();
+        assert!(!small_bin.body_omitted_binary);
+        assert!(!small_bin.body_truncated);
+        assert!(!small_bin.command.contains('\0'));
+        assert!(
+            small_bin
+                .command
+                .starts_with("printf '%s' 'YWJjAP9kZWY=' | base64 -d | curl -X 'POST' 'https://[2001:db8::1]:8443/upload'"),
+            "unexpected binary curl: {}",
+            small_bin.command
+        );
+        assert!(
+            !small_bin.command.contains("-H 'Host:"),
+            "matching bracketed IPv6 Host should be omitted: {}",
+            small_bin.command
+        );
+        assert!(small_bin.command.contains("--data-binary @-"));
+
+        // Truncated binary payload -> body omitted & flagged instead of emitting partial/corrupt data.
+        ex.request_body_truncated = true;
+        let trunc_bin = ex.to_curl_detailed();
+        assert!(trunc_bin.body_omitted_binary);
+        assert!(trunc_bin.body_truncated);
+        assert!(!trunc_bin.command.contains("--data-raw"));
+        assert!(!trunc_bin.command.contains("--data-binary"));
+
+        // Truncated UTF-8 text payload -> emitted with body_truncated = true warning flag.
+        ex.request_body = b"{\"partial\":1}".to_vec();
+        let trunc_txt = ex.to_curl_detailed();
+        assert!(!trunc_txt.body_omitted_binary);
+        assert!(trunc_txt.body_truncated);
+        assert!(trunc_txt.command.contains("--data-raw '{\"partial\":1}'"));
     }
 }

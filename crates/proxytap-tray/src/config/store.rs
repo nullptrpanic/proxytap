@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::Local;
-use proxytap_core::pac::BUNDLED_GFWLIST_B64;
-use proxytap_logger::{LoggerEntry, error};
+use proxytap_core::pac::{BUNDLED_GFWLIST_B64, decode_gfwlist};
+use proxytap_logger::{LoggerEntry, error, warn};
 use thiserror::Error;
 
 use super::{Config, ProxyMode};
@@ -95,9 +95,28 @@ impl ConfigStore {
                 Ok(cfg)
             }
             Err(err) => {
-                let ts = Local::now().format("%Y%m%d-%H%M%S");
-                let backup = self.app_support_dir.join(format!("config.json.bak-{ts}"));
-                let _ = fs::rename(&path, &backup);
+                let ts = Local::now().format("%Y%m%d-%H%M%S-%3f");
+                let pid = std::process::id();
+                let backup = loop {
+                    let seq = STORE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let candidate = self
+                        .app_support_dir
+                        .join(format!("config.json.bak-{ts}-{pid}-{seq}"));
+                    if !candidate.exists() {
+                        break candidate;
+                    }
+                };
+                if let Err(rename_err) = fs::rename(&path, &backup) {
+                    let entry = LoggerEntry::new()
+                        .with_entry("path", path.display().to_string())
+                        .with_entry("backup", backup.display().to_string())
+                        .with_error(&rename_err);
+                    error!(
+                        entry = entry,
+                        "failed to back up corrupt config.json; refusing to fall back to defaults"
+                    );
+                    return Err(ConfigError::Io(rename_err));
+                }
                 let entry = LoggerEntry::new()
                     .with_entry("backup", backup.display().to_string())
                     .with_error(err);
@@ -120,8 +139,30 @@ impl ConfigStore {
         Ok(())
     }
 
-    pub fn read_user_rules(&self) -> String {
-        fs::read_to_string(self.user_rules_path()).unwrap_or_default()
+    pub fn read_user_rules(&self) -> Result<String, ConfigError> {
+        match fs::read_to_string(self.user_rules_path()) {
+            Ok(text) => Ok(text),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(err) => Err(ConfigError::Io(err)),
+        }
+    }
+
+    /// Reads `user-rule.txt` for best-effort PAC compilation, logging a warning instead of
+    /// silently swallowing non-`NotFound` I/O or UTF-8 errors.
+    pub fn read_user_rules_lossy(&self) -> String {
+        match self.read_user_rules() {
+            Ok(text) => text,
+            Err(err) => {
+                let entry = LoggerEntry::new()
+                    .with_entry("path", self.user_rules_path().display().to_string())
+                    .with_error(err);
+                warn!(
+                    entry = entry,
+                    "failed to read user-rule.txt; falling back to empty user rules"
+                );
+                String::new()
+            }
+        }
     }
 
     pub fn read_user_rules_raw(&self) -> Result<Option<Vec<u8>>, ConfigError> {
@@ -139,10 +180,36 @@ impl ConfigStore {
     }
 
     pub fn read_gfwlist_b64(&self) -> String {
-        fs::read_to_string(self.gfwlist_path())
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| BUNDLED_GFWLIST_B64.to_string())
+        let path = self.gfwlist_path();
+        match fs::read_to_string(&path) {
+            Ok(raw) if !raw.trim().is_empty() => match decode_gfwlist(&raw) {
+                Ok(_) => raw,
+                Err(err) => {
+                    let entry = LoggerEntry::new()
+                        .with_entry("path", path.display().to_string())
+                        .with_error(err);
+                    warn!(
+                        entry = entry,
+                        "corrupt gfwlist.txt; falling back to bundled GFWList"
+                    );
+                    BUNDLED_GFWLIST_B64.to_string()
+                }
+            },
+            Ok(_) => BUNDLED_GFWLIST_B64.to_string(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                BUNDLED_GFWLIST_B64.to_string()
+            }
+            Err(err) => {
+                let entry = LoggerEntry::new()
+                    .with_entry("path", path.display().to_string())
+                    .with_error(err);
+                warn!(
+                    entry = entry,
+                    "failed to read gfwlist.txt; falling back to bundled GFWList"
+                );
+                BUNDLED_GFWLIST_B64.to_string()
+            }
+        }
     }
 
     pub fn read_gfwlist_b64_raw(&self) -> Result<Option<Vec<u8>>, ConfigError> {

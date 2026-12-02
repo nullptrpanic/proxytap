@@ -130,7 +130,7 @@ cd "$ROOT_DIR"
 
 build_target() {
   local target_triple="$1"
-  cargo build ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} \
+  cargo build --locked ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} \
     --target "$target_triple" \
     -p proxytap-app --bin proxytap-app \
     -p proxytap-daemon --bin proxytap-daemon
@@ -154,6 +154,7 @@ build_swift_extension() {
   swiftc "$opt_flag" \
     -module-name ProxyTapExtension \
     -target "${swift_arch}-apple-macosx${MIN_MACOS}" \
+    -framework Security \
     -framework NetworkExtension \
     -framework Network \
     -framework Foundation \

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,11 +37,14 @@ struct CacheState {
 }
 
 /// Async, cached, in-flight-deduplicated remote DNS reference resolver used strictly as an
-/// auxiliary hint in Traffic Dashboard when connections are forwarded by domain name through
-/// Shadowsocks and the true remote peer IP cannot be observed locally. Never populates observed
-/// `dest_ip`, never blocks the proxy forwarding hot path, and never alters what Shadowsocks dials.
+/// optional auxiliary hint in Traffic Dashboard when connections are forwarded by domain name
+/// through Shadowsocks and the true remote peer IP cannot be observed locally. Disabled by
+/// default so ProxyTap never sends unsolicited domain lookups to public DNS resolvers
+/// (`1.1.1.1`/`8.8.8.8`). Never populates observed `dest_ip`, never blocks the proxy forwarding
+/// hot path, and never alters what Shadowsocks dials.
 #[derive(Debug, Default)]
 pub struct RemoteDnsCache {
+    enabled: AtomicBool,
     state: Mutex<CacheState>,
 }
 
@@ -49,10 +53,19 @@ impl RemoteDnsCache {
         Arc::new(Self::default())
     }
 
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+    }
+
     /// Resolves `host` in the background exclusively through the remote Shadowsocks server via
     /// RFC 1035 DNS-over-TCP (never leaking proxied domain names to local ISP DNS) and emits
     /// `ConnMetaUpdated { dns_reference_ip }` (leaving observed `dest_ip` untouched) for `conn_id`
-    /// once resolved. Cancels promptly when `cancel` fires on proxy shutdown.
+    /// once resolved. Disabled by default; returns immediately unless explicitly enabled.
+    /// Cancels promptly when `cancel` fires on proxy shutdown.
     pub fn resolve_in_background(
         self: &Arc<Self>,
         host: String,
@@ -62,13 +75,13 @@ impl RemoteDnsCache {
         reporter: TrafficReporter,
         cancel: CancellationToken,
     ) {
-        if cancel.is_cancelled() {
+        if !self.is_enabled() || cancel.is_cancelled() {
             return;
         }
         let Some(key) = normalize_host(&host) else {
             return;
         };
-        if key.parse::<IpAddr>().is_ok() || key == "localhost" {
+        if key.parse::<IpAddr>().is_ok() || is_non_public_hostname(&key) {
             return;
         }
 
@@ -157,6 +170,17 @@ impl RemoteDnsCache {
             }
         });
     }
+}
+
+fn is_non_public_hostname(host: &str) -> bool {
+    !host.contains('.')
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".lan")
+        || host.ends_with(".home.arpa")
+        || host.ends_with(".corp")
 }
 
 fn normalize_host(host: &str) -> Option<String> {
@@ -381,5 +405,24 @@ mod tests {
             parse_dns_response_ip(&resp),
             Some(IpAddr::V4(Ipv4Addr::new(172, 64, 155, 209)))
         );
+    }
+
+    #[test]
+    fn remote_dns_cache_is_disabled_by_default_and_skips_private_hostnames() {
+        let cache = RemoteDnsCache::new();
+        assert!(
+            !cache.is_enabled(),
+            "background public DNS lookups must be disabled by default"
+        );
+        assert!(is_non_public_hostname("localhost"));
+        assert!(is_non_public_hostname("db.internal"));
+        assert!(is_non_public_hostname("printer.local"));
+        assert!(is_non_public_hostname("intranet"));
+        assert!(!is_non_public_hostname("api.github.com"));
+
+        cache.set_enabled(true);
+        assert!(cache.is_enabled());
+        cache.set_enabled(false);
+        assert!(!cache.is_enabled());
     }
 }

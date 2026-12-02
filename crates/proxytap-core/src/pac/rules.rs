@@ -146,6 +146,25 @@ pub fn compile_rules_detailed(gfwlist_text: &str, user_rules_text: &str) -> Comp
     }
 }
 
+/// Parses a single AutoProxy rule line into its normalized `(PacRuleAction, domain)` pair.
+/// Returns `None` for empty lines, comments, headers, regex rules, IP literals, or unsupported
+/// patterns, matching the exact parser used when compiling PAC rules.
+pub fn parse_autoproxy_rule_line(raw_line: &str) -> Option<(PacRuleAction, String)> {
+    let line = raw_line.trim();
+    if line.is_empty() || line.starts_with('!') || line.starts_with('[') {
+        return None;
+    }
+    let (action, body) = if let Some(rest) = line.strip_prefix("@@") {
+        (PacRuleAction::Direct, rest.trim())
+    } else {
+        (PacRuleAction::Proxy, line)
+    };
+    if body.is_empty() {
+        return None;
+    }
+    extract_domain(body).map(|domain| (action, domain))
+}
+
 fn parse_autoproxy_list(text: &str) -> (BTreeSet<String>, BTreeSet<String>, usize) {
     let mut proxy = BTreeSet::new();
     let mut direct = BTreeSet::new();
@@ -156,19 +175,18 @@ fn parse_autoproxy_list(text: &str) -> (BTreeSet<String>, BTreeSet<String>, usiz
         if line.is_empty() || line.starts_with('!') || line.starts_with('[') {
             continue;
         }
-        let (is_direct, body) = if let Some(rest) = line.strip_prefix("@@") {
-            (true, rest.trim())
-        } else {
-            (false, line)
-        };
+        let body = line.strip_prefix("@@").map_or(line, str::trim);
         if body.is_empty() {
             continue;
         }
-        if let Some(domain) = extract_domain(body) {
-            if is_direct {
-                direct.insert(domain);
-            } else {
-                proxy.insert(domain);
+        if let Some((action, domain)) = parse_autoproxy_rule_line(raw_line) {
+            match action {
+                PacRuleAction::Direct => {
+                    direct.insert(domain);
+                }
+                PacRuleAction::Proxy => {
+                    proxy.insert(domain);
+                }
             }
         } else {
             skipped += 1;

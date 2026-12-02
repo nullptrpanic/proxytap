@@ -8,6 +8,7 @@ enum SniffResult: Equatable {
 
 enum ProtocolSniffer {
     static let maxPeekBytes = 8192
+    static let maxTlsPeekBytes = 32768
 
     private enum RequestLineVerdict {
         case valid(method: String)
@@ -109,83 +110,134 @@ enum ProtocolSniffer {
         guard bytes.count >= 5 else {
             return .needMoreData
         }
-        // TLS Record Header: ContentType = Handshake (0x16), LegacyVersion = 0x03 0x00..0x04
+        // Validate the first TLS Record Header: ContentType = Handshake (0x16),
+        // LegacyVersion = 0x03 0x00..0x04.
         guard bytes[0] == 0x16, bytes[1] == 0x03, bytes[2] <= 0x04 else {
             return .notDetected
         }
-        let recordLen = (Int(bytes[3]) << 8) | Int(bytes[4])
-        guard recordLen > 0, recordLen <= 16384 + 2048 else {
+        let firstRecLen = (Int(bytes[3]) << 8) | Int(bytes[4])
+        guard firstRecLen > 0, firstRecLen <= 16384 + 2048 else {
             return .notDetected
         }
-        let recordEnd = min(5 + recordLen, bytes.count)
-        let recordComplete = bytes.count >= 5 + recordLen || bytes.count >= maxPeekBytes
 
-        var offset = 5
-        guard offset + 4 <= recordEnd else {
-            return recordComplete ? .notDetected : .needMoreData
+        // Reassemble consecutive TLS Handshake (0x16) records so ClientHellos fragmented across
+        // multiple TLS records (e.g. post-quantum key shares or anti-DPI record splitting) still
+        // yield their SNI.
+        var handshakeBytes: [UInt8] = []
+        handshakeBytes.reserveCapacity(min(bytes.count, maxTlsPeekBytes))
+        var recOffset = 0
+        var clientHelloComplete = false
+        var handshakeTruncated = false
+
+        while recOffset + 5 <= bytes.count {
+            let contentType = bytes[recOffset]
+            let major = bytes[recOffset + 1]
+            let minor = bytes[recOffset + 2]
+            let recordLen = (Int(bytes[recOffset + 3]) << 8) | Int(bytes[recOffset + 4])
+
+            if contentType != 0x16 || major != 0x03 || minor > 0x04 || recordLen == 0 || recordLen > 16384 + 2048 {
+                // Non-handshake or malformed record encountered before ClientHello completed.
+                handshakeTruncated = true
+                break
+            }
+
+            let payloadStart = recOffset + 5
+            let remainingBudget = max(0, maxTlsPeekBytes - handshakeBytes.count)
+            let available = min(recordLen, bytes.count - payloadStart)
+            let toCopy = min(available, remainingBudget)
+            if toCopy > 0 {
+                handshakeBytes.append(contentsOf: bytes[payloadStart..<(payloadStart + toCopy)])
+            }
+
+            if handshakeBytes.count >= 4 {
+                // HandshakeType == ClientHello (0x01)
+                if handshakeBytes[0] != 0x01 {
+                    return .notDetected
+                }
+                let expectedHandshakeLen = (Int(handshakeBytes[1]) << 16) | (Int(handshakeBytes[2]) << 8) | Int(handshakeBytes[3])
+                if handshakeBytes.count >= 4 + expectedHandshakeLen {
+                    clientHelloComplete = true
+                    break
+                }
+            }
+
+            if bytes.count < payloadStart + recordLen {
+                // Current TLS record is still incomplete across TCP segments.
+                break
+            }
+            if handshakeBytes.count >= maxTlsPeekBytes {
+                break
+            }
+            recOffset = payloadStart + recordLen
         }
-        // HandshakeType == ClientHello (0x01)
-        guard bytes[offset] == 0x01 else {
+
+        let exhausted = clientHelloComplete || handshakeTruncated || bytes.count >= maxTlsPeekBytes
+
+        var offset = 0
+        guard handshakeBytes.count >= 4 else {
+            return exhausted ? .notDetected : .needMoreData
+        }
+        guard handshakeBytes[0] == 0x01 else {
             return .notDetected
         }
-        let handshakeLen = (Int(bytes[offset + 1]) << 16) | (Int(bytes[offset + 2]) << 8) | Int(bytes[offset + 3])
-        offset += 4
-        let handshakeEnd = min(offset + handshakeLen, recordEnd)
+        let handshakeLen = (Int(handshakeBytes[1]) << 16) | (Int(handshakeBytes[2]) << 8) | Int(handshakeBytes[3])
+        offset = 4
+        let handshakeEnd = min(offset + handshakeLen, handshakeBytes.count)
 
         // ClientVersion (2) + Random (32)
         guard offset + 34 <= handshakeEnd else {
-            return recordComplete ? .notDetected : .needMoreData
+            return exhausted ? .notDetected : .needMoreData
         }
         offset += 34
 
         // SessionID
         guard offset + 1 <= handshakeEnd else {
-            return recordComplete ? .notDetected : .needMoreData
+            return exhausted ? .notDetected : .needMoreData
         }
-        let sessionIDLen = Int(bytes[offset])
+        let sessionIDLen = Int(handshakeBytes[offset])
         offset += 1 + sessionIDLen
         guard offset <= handshakeEnd else {
-            return recordComplete ? .notDetected : .needMoreData
+            return exhausted ? .notDetected : .needMoreData
         }
 
         // CipherSuites
         guard offset + 2 <= handshakeEnd else {
-            return recordComplete ? .notDetected : .needMoreData
+            return exhausted ? .notDetected : .needMoreData
         }
-        let cipherSuitesLen = (Int(bytes[offset]) << 8) | Int(bytes[offset + 1])
+        let cipherSuitesLen = (Int(handshakeBytes[offset]) << 8) | Int(handshakeBytes[offset + 1])
         offset += 2 + cipherSuitesLen
         guard offset <= handshakeEnd else {
-            return recordComplete ? .notDetected : .needMoreData
+            return exhausted ? .notDetected : .needMoreData
         }
 
         // CompressionMethods
         guard offset + 1 <= handshakeEnd else {
-            return recordComplete ? .notDetected : .needMoreData
+            return exhausted ? .notDetected : .needMoreData
         }
-        let compressionLen = Int(bytes[offset])
+        let compressionLen = Int(handshakeBytes[offset])
         offset += 1 + compressionLen
         guard offset <= handshakeEnd else {
-            return recordComplete ? .notDetected : .needMoreData
+            return exhausted ? .notDetected : .needMoreData
         }
 
         // Extensions
         if offset == handshakeEnd {
-            return recordComplete ? .notDetected : .needMoreData
+            return exhausted ? .notDetected : .needMoreData
         }
         guard offset + 2 <= handshakeEnd else {
-            return recordComplete ? .notDetected : .needMoreData
+            return exhausted ? .notDetected : .needMoreData
         }
-        let extensionsLen = (Int(bytes[offset]) << 8) | Int(bytes[offset + 1])
+        let extensionsLen = (Int(handshakeBytes[offset]) << 8) | Int(handshakeBytes[offset + 1])
         offset += 2
         let extensionsEnd = min(offset + extensionsLen, handshakeEnd)
 
         while offset + 4 <= extensionsEnd {
-            let extType = (UInt16(bytes[offset]) << 8) | UInt16(bytes[offset + 1])
-            let extLen = (Int(bytes[offset + 2]) << 8) | Int(bytes[offset + 3])
+            let extType = (UInt16(handshakeBytes[offset]) << 8) | UInt16(handshakeBytes[offset + 1])
+            let extLen = (Int(handshakeBytes[offset + 2]) << 8) | Int(handshakeBytes[offset + 3])
             offset += 4
 
             guard offset + extLen <= extensionsEnd else {
-                return recordComplete ? .notDetected : .needMoreData
+                return exhausted ? .notDetected : .needMoreData
             }
 
             if extType == 0x0000 { // server_name
@@ -194,19 +246,19 @@ enum ProtocolSniffer {
                 guard sniOffset + 2 <= sniEnd else {
                     return .notDetected
                 }
-                let listLen = (Int(bytes[sniOffset]) << 8) | Int(bytes[sniOffset + 1])
+                let listLen = (Int(handshakeBytes[sniOffset]) << 8) | Int(handshakeBytes[sniOffset + 1])
                 sniOffset += 2
                 let listEnd = min(sniOffset + listLen, sniEnd)
 
                 while sniOffset + 3 <= listEnd {
-                    let nameType = bytes[sniOffset]
-                    let nameLen = (Int(bytes[sniOffset + 1]) << 8) | Int(bytes[sniOffset + 2])
+                    let nameType = handshakeBytes[sniOffset]
+                    let nameLen = (Int(handshakeBytes[sniOffset + 1]) << 8) | Int(handshakeBytes[sniOffset + 2])
                     sniOffset += 3
                     guard sniOffset + nameLen <= listEnd else {
                         return .notDetected
                     }
                     if nameType == 0x00, nameLen > 0 {
-                        let nameBytes = bytes[sniOffset..<(sniOffset + nameLen)]
+                        let nameBytes = handshakeBytes[sniOffset..<(sniOffset + nameLen)]
                         if let raw = String(bytes: nameBytes, encoding: .ascii),
                            let cleaned = normalizeDomainCandidate(raw) {
                             return .hostname(cleaned)
@@ -220,7 +272,7 @@ enum ProtocolSniffer {
             offset += extLen
         }
 
-        return recordComplete ? .notDetected : .needMoreData
+        return exhausted ? .notDetected : .needMoreData
     }
 
     static func parseHTTPHostHeader(from data: Data) -> SniffResult {
