@@ -202,11 +202,6 @@ pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-/// Checks whether a `Content-Type` header indicates Server-Sent Events.
-pub fn is_sse_content_type(ct: Option<&str>) -> bool {
-    ct.is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

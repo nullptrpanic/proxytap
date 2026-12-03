@@ -1,9 +1,42 @@
 use super::*;
 use crate::budget::*;
 use crate::http_action::HttpAction;
-use crate::model::{PlaintextProtocol, TrafficEvent, TrafficRoute, TrafficSource};
+use crate::model::{TrafficEvent, TrafficRoute, TrafficSource};
+use crate::sse::SseStreamParser;
 use flate2::{Compression, write::GzEncoder};
 use std::io::Write;
+
+#[allow(clippy::too_many_arguments)]
+fn emit_direct_get(
+    store: &mut TrafficStore,
+    conn_id: u64,
+    exchange_id: u64,
+    stream_id: Option<u32>,
+    scheme: &str,
+    host: &str,
+    port: u16,
+    path: &str,
+    protocol: &str,
+    timestamp_ms: i64,
+) {
+    store.apply(TrafficEvent::HttpDirectAction {
+        conn_id,
+        action: HttpAction::RequestStarted {
+            exchange_id,
+            stream_id,
+            method: "GET".to_string(),
+            scheme: scheme.to_string(),
+            host: host.to_string(),
+            port,
+            path: path.to_string(),
+            protocol: protocol.to_string(),
+            headers: vec![("host".to_string(), host.to_string())],
+            header_bytes: 32,
+            timestamp_ms,
+        },
+        rewrite: None,
+    });
+}
 
 #[test]
 fn decompresses_gzip_sse_and_counts_body_bytes_cleanly() {
@@ -19,37 +52,64 @@ fn decompresses_gzip_sse_and_counts_body_bytes_cleanly() {
         process: None,
     });
 
-    let req = b"GET /stream HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
-    store.apply(TrafficEvent::ConnPlaintextChunk {
-        conn_id: 1,
-        protocol: PlaintextProtocol::Http1,
-        scheme: "https",
-        direction: Direction::Outbound,
-        chunk_seq: 0,
-        data: req.to_vec(),
-        timestamp_ms: 1001,
-    });
+    emit_direct_get(
+        &mut store,
+        1,
+        1,
+        None,
+        "https",
+        "api.example.com",
+        443,
+        "/stream",
+        "HTTP/1.1",
+        1001,
+    );
 
     let raw_sse = b"data: hello\n\ndata: world\n\n";
     let mut gz = GzEncoder::new(Vec::new(), Compression::default());
     gz.write_all(raw_sse).unwrap();
     let compressed = gz.finish().unwrap();
 
-    let mut resp = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
-        compressed.len()
-    )
-    .into_bytes();
-    resp.extend_from_slice(&compressed);
-
-    store.apply(TrafficEvent::ConnPlaintextChunk {
+    store.apply(TrafficEvent::HttpDirectAction {
         conn_id: 1,
-        protocol: PlaintextProtocol::Http1,
-        scheme: "https",
-        direction: Direction::Inbound,
-        chunk_seq: 0,
-        data: resp,
-        timestamp_ms: 1050,
+        action: HttpAction::ResponseStarted {
+            exchange_id: 1,
+            status: 200,
+            status_text: "OK".to_string(),
+            protocol: "HTTP/1.1".to_string(),
+            headers: vec![
+                ("content-type".to_string(), "text/event-stream".to_string()),
+                ("content-encoding".to_string(), "gzip".to_string()),
+                ("content-length".to_string(), compressed.len().to_string()),
+            ],
+            header_bytes: 64,
+            kind: HttpKind::Sse,
+            timestamp_ms: 1040,
+        },
+        rewrite: None,
+    });
+    store.apply(TrafficEvent::HttpDirectAction {
+        conn_id: 1,
+        action: HttpAction::ResponseBodyChunk {
+            exchange_id: 1,
+            wire_bytes: compressed.len() as u64,
+            data: compressed,
+            sse_events: Vec::new(),
+            sse_truncated: false,
+        },
+        rewrite: None,
+    });
+    store.apply(TrafficEvent::HttpDirectAction {
+        conn_id: 1,
+        action: HttpAction::ResponseFinished {
+            exchange_id: 1,
+            timestamp_ms: 1050,
+            sse_events: Vec::new(),
+            sse_truncated: false,
+            aborted: false,
+            error: None,
+        },
+        rewrite: None,
     });
 
     let snap = store.snapshot(1, true, 0);
@@ -79,15 +139,18 @@ fn decompression_exceeding_max_body_bytes_marks_truncated() {
         source: TrafficSource::SystemProxy,
         process: None,
     });
-    store.apply(TrafficEvent::ConnPlaintextChunk {
-        conn_id: 1,
-        protocol: PlaintextProtocol::Http1,
-        scheme: "https",
-        direction: Direction::Outbound,
-        chunk_seq: 0,
-        data: b"GET /big HTTP/1.1\r\nHost: example.com\r\n\r\n".to_vec(),
-        timestamp_ms: 1001,
-    });
+    emit_direct_get(
+        &mut store,
+        1,
+        1,
+        None,
+        "https",
+        "example.com",
+        443,
+        "/big",
+        "HTTP/1.1",
+        1001,
+    );
 
     let big_plain = vec![b'A'; 4096];
     let mut gz = GzEncoder::new(Vec::new(), Compression::default());
@@ -95,21 +158,45 @@ fn decompression_exceeding_max_body_bytes_marks_truncated() {
     let compressed = gz.finish().unwrap();
     assert!(compressed.len() < 1024);
 
-    let mut resp = format!(
-        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
-        compressed.len()
-    )
-    .into_bytes();
-    resp.extend_from_slice(&compressed);
-
-    store.apply(TrafficEvent::ConnPlaintextChunk {
+    store.apply(TrafficEvent::HttpDirectAction {
         conn_id: 1,
-        protocol: PlaintextProtocol::Http1,
-        scheme: "https",
-        direction: Direction::Inbound,
-        chunk_seq: 0,
-        data: resp,
-        timestamp_ms: 1050,
+        action: HttpAction::ResponseStarted {
+            exchange_id: 1,
+            status: 200,
+            status_text: "OK".to_string(),
+            protocol: "HTTP/1.1".to_string(),
+            headers: vec![
+                ("content-encoding".to_string(), "gzip".to_string()),
+                ("content-length".to_string(), compressed.len().to_string()),
+            ],
+            header_bytes: 48,
+            kind: HttpKind::Http,
+            timestamp_ms: 1040,
+        },
+        rewrite: None,
+    });
+    store.apply(TrafficEvent::HttpDirectAction {
+        conn_id: 1,
+        action: HttpAction::ResponseBodyChunk {
+            exchange_id: 1,
+            wire_bytes: compressed.len() as u64,
+            data: compressed,
+            sse_events: Vec::new(),
+            sse_truncated: false,
+        },
+        rewrite: None,
+    });
+    store.apply(TrafficEvent::HttpDirectAction {
+        conn_id: 1,
+        action: HttpAction::ResponseFinished {
+            exchange_id: 1,
+            timestamp_ms: 1050,
+            sse_events: Vec::new(),
+            sse_truncated: false,
+            aborted: false,
+            error: None,
+        },
+        rewrite: None,
     });
 
     let id = store.snapshot(1, true, 0).http_exchanges[0].id;
@@ -136,36 +223,65 @@ fn sse_event_and_global_payload_budget_are_strictly_bounded() {
         source: TrafficSource::SystemProxy,
         process: None,
     });
-    store.apply(TrafficEvent::ConnPlaintextChunk {
-        conn_id: 1,
-        protocol: PlaintextProtocol::Http1,
-        scheme: "https",
-        direction: Direction::Outbound,
-        chunk_seq: 0,
-        data: b"GET /sse HTTP/1.1\r\nHost: sse.example.com\r\n\r\n".to_vec(),
-        timestamp_ms: 1001,
-    });
+    emit_direct_get(
+        &mut store,
+        1,
+        1,
+        None,
+        "https",
+        "sse.example.com",
+        443,
+        "/sse",
+        "HTTP/1.1",
+        1001,
+    );
 
     let mut sse_body = Vec::new();
     for _ in 0..400 {
         sse_body.extend_from_slice(b"data: 0123456789abcdef0123456789abcdef\n");
     }
     sse_body.extend_from_slice(b"\n");
-    let mut resp = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
-        sse_body.len()
-    )
-    .into_bytes();
-    resp.extend_from_slice(&sse_body);
 
-    store.apply(TrafficEvent::ConnPlaintextChunk {
+    let mut parser = SseStreamParser::with_max_event_bytes(1024);
+    let mut events = parser.feed(&sse_body, 1001, 1045);
+    events.extend(parser.finish(1001, 1050));
+
+    store.apply(TrafficEvent::HttpDirectAction {
         conn_id: 1,
-        protocol: PlaintextProtocol::Http1,
-        scheme: "https",
-        direction: Direction::Inbound,
-        chunk_seq: 0,
-        data: resp,
-        timestamp_ms: 1050,
+        action: HttpAction::ResponseStarted {
+            exchange_id: 1,
+            status: 200,
+            status_text: "OK".to_string(),
+            protocol: "HTTP/1.1".to_string(),
+            headers: vec![("content-type".to_string(), "text/event-stream".to_string())],
+            header_bytes: 48,
+            kind: HttpKind::Sse,
+            timestamp_ms: 1040,
+        },
+        rewrite: None,
+    });
+    store.apply(TrafficEvent::HttpDirectAction {
+        conn_id: 1,
+        action: HttpAction::ResponseBodyChunk {
+            exchange_id: 1,
+            wire_bytes: sse_body.len() as u64,
+            data: sse_body,
+            sse_events: events,
+            sse_truncated: parser.was_truncated(),
+        },
+        rewrite: None,
+    });
+    store.apply(TrafficEvent::HttpDirectAction {
+        conn_id: 1,
+        action: HttpAction::ResponseFinished {
+            exchange_id: 1,
+            timestamp_ms: 1050,
+            sse_events: Vec::new(),
+            sse_truncated: parser.was_truncated(),
+            aborted: false,
+            error: None,
+        },
+        rewrite: None,
     });
 
     let id = store.snapshot(1, true, 0).http_exchanges[0].id;
@@ -176,7 +292,7 @@ fn sse_event_and_global_payload_budget_are_strictly_bounded() {
 }
 
 #[test]
-fn chunk_seq_gap_aborts_inflight_exchange_instead_of_corrupting_framing() {
+fn clear_preserves_active_connection_for_subsequent_requests() {
     let mut store = TrafficStore::new(TrafficConfig::default());
     store.apply(TrafficEvent::ConnOpened {
         conn_id: 1,
@@ -188,75 +304,54 @@ fn chunk_seq_gap_aborts_inflight_exchange_instead_of_corrupting_framing() {
         source: TrafficSource::SystemProxy,
         process: None,
     });
-    store.apply(TrafficEvent::ConnPlaintextChunk {
+    emit_direct_get(
+        &mut store,
+        1,
+        1,
+        None,
+        "http",
+        "example.com",
+        80,
+        "/first",
+        "HTTP/1.1",
+        1001,
+    );
+    store.apply(TrafficEvent::HttpDirectAction {
         conn_id: 1,
-        protocol: PlaintextProtocol::Http1,
-        scheme: "http",
-        direction: Direction::Outbound,
-        chunk_seq: 0,
-        data: b"GET /1 HTTP/1.1\r\nHost: example.com\r\n\r\n".to_vec(),
-        timestamp_ms: 1001,
+        action: HttpAction::ResponseStarted {
+            exchange_id: 1,
+            status: 200,
+            status_text: "OK".to_string(),
+            protocol: "HTTP/1.1".to_string(),
+            headers: vec![("content-length".to_string(), "3".to_string())],
+            header_bytes: 32,
+            kind: HttpKind::Http,
+            timestamp_ms: 1004,
+        },
+        rewrite: None,
     });
-    // Response chunk 0: headers + first 2 bytes "ab" of Content-Length: 6.
-    store.apply(TrafficEvent::ConnPlaintextChunk {
+    store.apply(TrafficEvent::HttpDirectAction {
         conn_id: 1,
-        protocol: PlaintextProtocol::Http1,
-        scheme: "http",
-        direction: Direction::Inbound,
-        chunk_seq: 0,
-        data: b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nab".to_vec(),
-        timestamp_ms: 1010,
+        action: HttpAction::ResponseBodyChunk {
+            exchange_id: 1,
+            data: b"one".to_vec(),
+            wire_bytes: 3,
+            sse_events: Vec::new(),
+            sse_truncated: false,
+        },
+        rewrite: None,
     });
-    // Chunk 1 ("cd") was dropped during pause / channel saturation; chunk 2 arrives with "ef" + next response.
-    store.apply(TrafficEvent::ConnPlaintextChunk {
+    store.apply(TrafficEvent::HttpDirectAction {
         conn_id: 1,
-        protocol: PlaintextProtocol::Http1,
-        scheme: "http",
-        direction: Direction::Inbound,
-        chunk_seq: 2,
-        data: b"efHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
-        timestamp_ms: 1020,
-    });
-
-    let snap = store.snapshot(1, true, 0);
-    assert_eq!(snap.http_exchanges.len(), 1);
-    let ex = store.http_exchange(snap.http_exchanges[0].id).unwrap();
-    assert!(!ex.active);
-    assert!(ex.incomplete);
-    assert!(ex.response_body_truncated);
-    assert_eq!(ex.response_body, b"ab");
-}
-
-#[test]
-fn clear_preserves_active_keepalive_decoder_for_subsequent_requests() {
-    let mut store = TrafficStore::new(TrafficConfig::default());
-    store.apply(TrafficEvent::ConnOpened {
-        conn_id: 1,
-        started_at_ms: 1000,
-        dest_host: "example.com".into(),
-        dest_ip: Some("1.2.3.4".into()),
-        dest_port: 80,
-        route: TrafficRoute::Proxy,
-        source: TrafficSource::SystemProxy,
-        process: None,
-    });
-    store.apply(TrafficEvent::ConnPlaintextChunk {
-        conn_id: 1,
-        protocol: PlaintextProtocol::Http1,
-        scheme: "http",
-        direction: Direction::Outbound,
-        chunk_seq: 0,
-        data: b"GET /first HTTP/1.1\r\nHost: example.com\r\n\r\n".to_vec(),
-        timestamp_ms: 1001,
-    });
-    store.apply(TrafficEvent::ConnPlaintextChunk {
-        conn_id: 1,
-        protocol: PlaintextProtocol::Http1,
-        scheme: "http",
-        direction: Direction::Inbound,
-        chunk_seq: 0,
-        data: b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none".to_vec(),
-        timestamp_ms: 1005,
+        action: HttpAction::ResponseFinished {
+            exchange_id: 1,
+            timestamp_ms: 1005,
+            sse_events: Vec::new(),
+            sse_truncated: false,
+            aborted: false,
+            error: None,
+        },
+        rewrite: None,
     });
     assert_eq!(store.snapshot(1, true, 0).http_exchanges.len(), 1);
 
@@ -266,24 +361,55 @@ fn clear_preserves_active_keepalive_decoder_for_subsequent_requests() {
     assert!(after_clear.tcp_groups.is_empty());
     assert!(after_clear.http_exchanges.is_empty());
 
-    // Second request on the same keep-alive connection must still be captured cleanly.
-    store.apply(TrafficEvent::ConnPlaintextChunk {
+    // Second request on the same keep-alive connection must unhide TCP conn & capture cleanly.
+    emit_direct_get(
+        &mut store,
+        1,
+        2,
+        None,
+        "http",
+        "example.com",
+        80,
+        "/second",
+        "HTTP/1.1",
+        1100,
+    );
+    store.apply(TrafficEvent::HttpDirectAction {
         conn_id: 1,
-        protocol: PlaintextProtocol::Http1,
-        scheme: "http",
-        direction: Direction::Outbound,
-        chunk_seq: 1,
-        data: b"GET /second HTTP/1.1\r\nHost: example.com\r\n\r\n".to_vec(),
-        timestamp_ms: 1100,
+        action: HttpAction::ResponseStarted {
+            exchange_id: 2,
+            status: 200,
+            status_text: "OK".to_string(),
+            protocol: "HTTP/1.1".to_string(),
+            headers: vec![("content-length".to_string(), "3".to_string())],
+            header_bytes: 32,
+            kind: HttpKind::Http,
+            timestamp_ms: 1105,
+        },
+        rewrite: None,
     });
-    store.apply(TrafficEvent::ConnPlaintextChunk {
+    store.apply(TrafficEvent::HttpDirectAction {
         conn_id: 1,
-        protocol: PlaintextProtocol::Http1,
-        scheme: "http",
-        direction: Direction::Inbound,
-        chunk_seq: 1,
-        data: b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo".to_vec(),
-        timestamp_ms: 1110,
+        action: HttpAction::ResponseBodyChunk {
+            exchange_id: 2,
+            data: b"two".to_vec(),
+            wire_bytes: 3,
+            sse_events: Vec::new(),
+            sse_truncated: false,
+        },
+        rewrite: None,
+    });
+    store.apply(TrafficEvent::HttpDirectAction {
+        conn_id: 1,
+        action: HttpAction::ResponseFinished {
+            exchange_id: 2,
+            timestamp_ms: 1110,
+            sse_events: Vec::new(),
+            sse_truncated: false,
+            aborted: false,
+            error: None,
+        },
+        rewrite: None,
     });
 
     let after_second = store.snapshot(3, true, 0);
@@ -309,15 +435,18 @@ fn closing_connection_before_response_finalizes_pending_http_exchange() {
         source: TrafficSource::SystemProxy,
         process: None,
     });
-    store.apply(TrafficEvent::ConnPlaintextChunk {
-        conn_id: 1,
-        protocol: PlaintextProtocol::Http1,
-        scheme: "http",
-        direction: Direction::Outbound,
-        chunk_seq: 0,
-        data: b"GET /never-replied HTTP/1.1\r\nHost: example.com\r\n\r\n".to_vec(),
-        timestamp_ms: 1001,
-    });
+    emit_direct_get(
+        &mut store,
+        1,
+        1,
+        None,
+        "http",
+        "example.com",
+        80,
+        "/never-replied",
+        "HTTP/1.1",
+        1001,
+    );
     store.apply(TrafficEvent::ConnClosed {
         conn_id: 1,
         ended_at_ms: 1050,
@@ -351,26 +480,55 @@ fn global_payload_budget_sheds_oldest_bodies_while_keeping_summaries() {
     });
 
     for idx in 0..2u64 {
-        let req = format!("GET /item{idx} HTTP/1.1\r\nHost: example.com\r\n\r\n");
-        store.apply(TrafficEvent::ConnPlaintextChunk {
+        let eid = idx + 1;
+        emit_direct_get(
+            &mut store,
+            1,
+            eid,
+            None,
+            "http",
+            "example.com",
+            80,
+            &format!("/item{idx}"),
+            "HTTP/1.1",
+            1001 + idx as i64 * 10,
+        );
+        store.apply(TrafficEvent::HttpDirectAction {
             conn_id: 1,
-            protocol: PlaintextProtocol::Http1,
-            scheme: "http",
-            direction: Direction::Outbound,
-            chunk_seq: idx,
-            data: req.into_bytes(),
-            timestamp_ms: 1001 + idx as i64 * 10,
+            action: HttpAction::ResponseStarted {
+                exchange_id: eid,
+                status: 200,
+                status_text: "OK".to_string(),
+                protocol: "HTTP/1.1".to_string(),
+                headers: vec![("content-length".to_string(), "1000".to_string())],
+                header_bytes: 32,
+                kind: HttpKind::Http,
+                timestamp_ms: 1003 + idx as i64 * 10,
+            },
+            rewrite: None,
         });
-        let mut resp = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n".to_vec();
-        resp.extend(std::iter::repeat_n(b'X', 1000));
-        store.apply(TrafficEvent::ConnPlaintextChunk {
+        store.apply(TrafficEvent::HttpDirectAction {
             conn_id: 1,
-            protocol: PlaintextProtocol::Http1,
-            scheme: "http",
-            direction: Direction::Inbound,
-            chunk_seq: idx,
-            data: resp,
-            timestamp_ms: 1005 + idx as i64 * 10,
+            action: HttpAction::ResponseBodyChunk {
+                exchange_id: eid,
+                data: vec![b'X'; 1000],
+                wire_bytes: 1000,
+                sse_events: Vec::new(),
+                sse_truncated: false,
+            },
+            rewrite: None,
+        });
+        store.apply(TrafficEvent::HttpDirectAction {
+            conn_id: 1,
+            action: HttpAction::ResponseFinished {
+                exchange_id: eid,
+                timestamp_ms: 1005 + idx as i64 * 10,
+                sse_events: Vec::new(),
+                sse_truncated: false,
+                aborted: false,
+                error: None,
+            },
+            rewrite: None,
         });
     }
 
@@ -632,7 +790,7 @@ fn dns_reference_ip_does_not_overwrite_observed_dest_ip_or_ip_grouping() {
 }
 
 #[test]
-fn clear_preserves_active_http2_hpack_table_for_next_stream() {
+fn clear_preserves_active_http2_connection_for_next_stream() {
     let mut store = TrafficStore::new(TrafficConfig::default());
     store.apply(TrafficEvent::ConnOpened {
         conn_id: 7,
@@ -645,54 +803,37 @@ fn clear_preserves_active_http2_hpack_table_for_next_stream() {
         process: None,
     });
 
-    let build_frame = |ftype: u8, flags: u8, sid: u32, payload: &[u8]| {
-        let len = payload.len();
-        let mut out = vec![
-            ((len >> 16) & 0xff) as u8,
-            ((len >> 8) & 0xff) as u8,
-            (len & 0xff) as u8,
-            ftype,
-            flags,
-        ];
-        out.extend_from_slice(&(sid & 0x7fff_ffff).to_be_bytes());
-        out.extend_from_slice(payload);
-        out
-    };
-
-    // Stream 1: preface + HEADERS inserting `:authority: www.example.com` at dynamic index 62 (0xbe).
-    let mut s1 = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
-    let h1: &[u8] = &[
-        0x82, 0x86, 0x84, 0x41, 0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90,
-        0xf4, 0xff,
-    ];
-    s1.extend_from_slice(&build_frame(0x1, 0x5, 1, h1));
-    store.apply(TrafficEvent::ConnPlaintextChunk {
-        conn_id: 7,
-        protocol: PlaintextProtocol::Http2,
-        scheme: "https",
-        direction: Direction::Outbound,
-        chunk_seq: 0,
-        data: s1,
-        timestamp_ms: 1001,
-    });
+    emit_direct_get(
+        &mut store,
+        7,
+        1,
+        Some(1),
+        "https",
+        "www.example.com",
+        443,
+        "/",
+        "HTTP/2",
+        1001,
+    );
     assert_eq!(store.snapshot(1, true, 0).http_exchanges.len(), 1);
 
     // Clear while HTTP/2 connection remains open.
     store.clear();
     assert!(store.snapshot(2, true, 0).http_exchanges.is_empty());
 
-    // Stream 3 reuses dynamic index 62 (`0xbe`) from the pre-clear HPACK dynamic table!
-    let h3: &[u8] = &[0x82, 0x86, 0x84, 0xbe];
-    let s3 = build_frame(0x1, 0x5, 3, h3);
-    store.apply(TrafficEvent::ConnPlaintextChunk {
-        conn_id: 7,
-        protocol: PlaintextProtocol::Http2,
-        scheme: "https",
-        direction: Direction::Outbound,
-        chunk_seq: 1,
-        data: s3,
-        timestamp_ms: 1100,
-    });
+    // Stream 3 on the same connection must still attach cleanly and unhide the connection.
+    emit_direct_get(
+        &mut store,
+        7,
+        2,
+        Some(3),
+        "https",
+        "www.example.com",
+        443,
+        "/",
+        "HTTP/2",
+        1100,
+    );
 
     let snap = store.snapshot(3, true, 0);
     assert_eq!(snap.http_exchanges.len(), 1);
@@ -960,7 +1101,7 @@ fn evict_http_if_needed_cleans_direct_exchange_ids_without_leaking() {
 }
 
 #[test]
-fn conn_closed_with_error_marks_until_close_http1_and_ws_as_incomplete_with_error() {
+fn conn_closed_with_error_marks_active_exchange_as_incomplete_with_error() {
     let mut store = TrafficStore::new(TrafficConfig::default());
     store.apply(TrafficEvent::ConnOpened {
         conn_id: 1,
@@ -972,24 +1113,42 @@ fn conn_closed_with_error_marks_until_close_http1_and_ws_as_incomplete_with_erro
         source: TrafficSource::TransparentProxy,
         process: None,
     });
-    store.apply(TrafficEvent::ConnPlaintextChunk {
+    emit_direct_get(
+        &mut store,
+        1,
+        1,
+        None,
+        "http",
+        "stream.example",
+        80,
+        "/events",
+        "HTTP/1.1",
+        105,
+    );
+    store.apply(TrafficEvent::HttpDirectAction {
         conn_id: 1,
-        protocol: PlaintextProtocol::Http1,
-        scheme: "http",
-        direction: Direction::Outbound,
-        chunk_seq: 0,
-        data: b"GET /events HTTP/1.1\r\nHost: stream.example\r\n\r\n".to_vec(),
-        timestamp_ms: 105,
+        action: HttpAction::ResponseStarted {
+            exchange_id: 1,
+            status: 200,
+            status_text: "OK".to_string(),
+            protocol: "HTTP/1.1".to_string(),
+            headers: vec![("content-type".to_string(), "text/plain".to_string())],
+            header_bytes: 36,
+            kind: HttpKind::Http,
+            timestamp_ms: 110,
+        },
+        rewrite: None,
     });
-    // Response without Content-Length or chunked encoding -> BodyMode::UntilClose!
-    store.apply(TrafficEvent::ConnPlaintextChunk {
+    store.apply(TrafficEvent::HttpDirectAction {
         conn_id: 1,
-        protocol: PlaintextProtocol::Http1,
-        scheme: "http",
-        direction: Direction::Inbound,
-        chunk_seq: 0,
-        data: b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\npartial".to_vec(),
-        timestamp_ms: 110,
+        action: HttpAction::ResponseBodyChunk {
+            exchange_id: 1,
+            data: b"partial".to_vec(),
+            wire_bytes: 7,
+            sse_events: Vec::new(),
+            sse_truncated: false,
+        },
+        rewrite: None,
     });
     store.apply(TrafficEvent::ConnClosed {
         conn_id: 1,
@@ -1003,7 +1162,7 @@ fn conn_closed_with_error_marks_until_close_http1_and_ws_as_incomplete_with_erro
     assert!(!ex.active);
     assert!(
         ex.incomplete,
-        "error-closed UntilClose exchange must be marked incomplete"
+        "error-closed active exchange must be marked incomplete"
     );
     assert_eq!(ex.error.as_deref(), Some("connection reset by peer"));
 }

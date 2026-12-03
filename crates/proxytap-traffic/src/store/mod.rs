@@ -6,12 +6,10 @@ mod tests;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use crate::budget::{
-    MAX_RETAINED_ERROR_BYTES, MAX_RETAINED_REWRITE_BYTES, MAX_WS_FRAME_PAYLOAD,
-    cap_retained_string, cap_rewrite_summary, exchange_payload_bytes, rewrite_summary_bytes,
+    MAX_RETAINED_ERROR_BYTES, MAX_RETAINED_REWRITE_BYTES, cap_retained_string, cap_rewrite_summary,
+    exchange_payload_bytes, rewrite_summary_bytes,
 };
 use crate::http_action::HttpAction;
-use crate::http1::Http1ConnDecoder;
-use crate::http2::Http2ConnDecoder;
 use crate::model::*;
 use crate::protocol::identify_protocol;
 
@@ -43,12 +41,6 @@ impl Default for TrafficConfig {
 }
 
 #[derive(Debug)]
-enum PlaintextDecoder {
-    Http1(Box<Http1ConnDecoder>),
-    Http2(Box<Http2ConnDecoder>),
-}
-
-#[derive(Debug)]
 struct TcpConnRecord {
     conn_id: u64,
     dest_host: String,
@@ -56,8 +48,9 @@ struct TcpConnRecord {
     dns_reference_ip: Option<String>,
     dest_port: u16,
     active: bool,
-    /// Active connections remain in `tcp_conns` across `clear()` so keep-alive / HTTP/2 decoders
-    /// stay synchronized; they stay hidden from the TCP list until new post-clear activity arrives.
+    /// Active connections remain in `tcp_conns` across `clear()` so subsequent requests on the
+    /// same keep-alive / HTTP/2 connection keep their TCP metadata; they stay hidden from the TCP
+    /// list until new post-clear activity arrives.
     hidden_after_clear: bool,
     started_at_ms: i64,
     ended_at_ms: Option<i64>,
@@ -73,10 +66,6 @@ struct TcpConnRecord {
     error: Option<String>,
     client_wire_sample: Vec<u8>,
     server_wire_sample: Vec<u8>,
-    expected_out_chunk_seq: u64,
-    expected_in_chunk_seq: u64,
-    stream_desynced: bool,
-    decoder: Option<PlaintextDecoder>,
 }
 
 impl TcpConnRecord {
@@ -210,10 +199,6 @@ impl TrafficStore {
                     error: None,
                     client_wire_sample: Vec::new(),
                     server_wire_sample: Vec::new(),
-                    expected_out_chunk_seq: 0,
-                    expected_in_chunk_seq: 0,
-                    stream_desynced: false,
-                    decoder: None,
                 };
                 rec.refresh_protocol();
                 self.tcp_conns.insert(conn_id, rec);
@@ -308,127 +293,6 @@ impl TrafficStore {
                     }
                 }
             }
-            TrafficEvent::ConnPlaintextChunk {
-                conn_id,
-                protocol,
-                scheme,
-                direction,
-                chunk_seq,
-                data,
-                timestamp_ms,
-            } => {
-                let Some((host, port, route, source, process, already_desynced, gap_detected)) =
-                    self.tcp_conns.get_mut(&conn_id).map(|r| {
-                        if r.stream_desynced {
-                            return (String::new(), 0, r.route, r.source, None, true, false);
-                        }
-                        let expected = match direction {
-                            Direction::Outbound => &mut r.expected_out_chunk_seq,
-                            Direction::Inbound => &mut r.expected_in_chunk_seq,
-                        };
-                        if chunk_seq != *expected {
-                            r.stream_desynced = true;
-                            return (
-                                r.dest_host.clone(),
-                                r.dest_port,
-                                r.route,
-                                r.source,
-                                r.process.clone(),
-                                false,
-                                true,
-                            );
-                        }
-                        *expected = chunk_seq.saturating_add(1);
-                        (
-                            r.dest_host.clone(),
-                            r.dest_port,
-                            r.route,
-                            r.source,
-                            r.process.clone(),
-                            false,
-                            false,
-                        )
-                    })
-                else {
-                    return;
-                };
-
-                if already_desynced {
-                    return;
-                }
-
-                if gap_detected {
-                    // Telemetry gap (pause/resume or channel saturation): abort any in-flight
-                    // exchange on this connection and drop the decoder rather than corrupt framing.
-                    let finish_actions = if let Some(rec) = self.tcp_conns.get_mut(&conn_id) {
-                        let acts = match rec.decoder.as_mut() {
-                            Some(PlaintextDecoder::Http1(d)) => d.finish(timestamp_ms, true),
-                            Some(PlaintextDecoder::Http2(d)) => d.finish(timestamp_ms, true),
-                            None => Vec::new(),
-                        };
-                        rec.decoder = None;
-                        acts
-                    } else {
-                        Vec::new()
-                    };
-                    for mut action in finish_actions {
-                        if let HttpAction::ResponseFinished {
-                            aborted,
-                            error: act_err,
-                            ..
-                        } = &mut action
-                        {
-                            *aborted = true;
-                            if act_err.is_none() {
-                                *act_err = Some("telemetry stream chunk gap".to_string());
-                            }
-                        }
-                        self.apply_http_action(conn_id, route, source, &process, action);
-                    }
-                    self.finalize_remaining_exchanges_for_conn(
-                        conn_id,
-                        timestamp_ms,
-                        true,
-                        Some("telemetry stream chunk gap"),
-                    );
-                    return;
-                }
-
-                let mut next_id = self.next_exchange_id;
-                let max_sse_event_bytes = self.config.max_body_bytes;
-                let actions = {
-                    let rec = self.tcp_conns.get_mut(&conn_id).unwrap();
-                    let dec = rec.decoder.get_or_insert_with(|| match protocol {
-                        PlaintextProtocol::Http1 => PlaintextDecoder::Http1(Box::new(
-                            Http1ConnDecoder::new(scheme, host.clone(), port, max_sse_event_bytes),
-                        )),
-                        PlaintextProtocol::Http2 => PlaintextDecoder::Http2(Box::new(
-                            Http2ConnDecoder::new(scheme, host.clone(), port, max_sse_event_bytes),
-                        )),
-                    });
-                    let mut alloc = || {
-                        next_id += 1;
-                        next_id
-                    };
-                    match dec {
-                        PlaintextDecoder::Http1(d) => d.feed(
-                            direction,
-                            &data,
-                            timestamp_ms,
-                            MAX_WS_FRAME_PAYLOAD,
-                            &mut alloc,
-                        ),
-                        PlaintextDecoder::Http2(d) => {
-                            d.feed(direction, &data, timestamp_ms, &mut alloc)
-                        }
-                    }
-                };
-                self.next_exchange_id = next_id;
-
-                for action in actions {
-                    self.apply_http_action(conn_id, route, source, &process, action);
-                }
-            }
             TrafficEvent::HttpDirectAction {
                 conn_id,
                 mut action,
@@ -509,7 +373,7 @@ impl TrafficStore {
                 error,
             } => {
                 self.evicted_conn_meta.remove(&conn_id);
-                let (route, source, process, finish_actions, remove_hidden, conn_error) =
+                let (remove_hidden, conn_error) =
                     if let Some(rec) = self.tcp_conns.get_mut(&conn_id) {
                         rec.active = false;
                         rec.ended_at_ms = Some(ended_at_ms);
@@ -517,60 +381,13 @@ impl TrafficStore {
                             let (capped, _) = cap_retained_string(err, MAX_RETAINED_ERROR_BYTES);
                             rec.error = Some(capped);
                         }
-                        let force_aborted = rec.error.is_some();
-                        let acts = match rec.decoder.as_mut() {
-                            Some(PlaintextDecoder::Http1(d)) => {
-                                d.finish(ended_at_ms, force_aborted)
-                            }
-                            Some(PlaintextDecoder::Http2(d)) => {
-                                d.finish(ended_at_ms, force_aborted)
-                            }
-                            None => Vec::new(),
-                        };
-                        rec.decoder = None;
-                        (
-                            rec.route,
-                            rec.source,
-                            rec.process.clone(),
-                            acts,
-                            rec.hidden_after_clear,
-                            rec.error.clone(),
-                        )
+                        (rec.hidden_after_clear, rec.error.clone())
                     } else {
                         let capped_err =
                             error.map(|err| cap_retained_string(err, MAX_RETAINED_ERROR_BYTES).0);
-                        self.finalize_remaining_exchanges_for_conn(
-                            conn_id,
-                            ended_at_ms,
-                            true,
-                            capped_err.as_deref(),
-                        );
-                        let direct_rev = &mut self.direct_exchange_reverse;
-                        self.direct_exchange_ids.retain(|(cid, _), sid| {
-                            let keep = *cid != conn_id;
-                            if !keep {
-                                direct_rev.remove(sid);
-                            }
-                            keep
-                        });
-                        return;
+                        (false, capped_err)
                     };
 
-                for mut action in finish_actions {
-                    if let HttpAction::ResponseFinished {
-                        aborted,
-                        error: act_err,
-                        ..
-                    } = &mut action
-                        && conn_error.is_some()
-                    {
-                        *aborted = true;
-                        if act_err.is_none() {
-                            *act_err = conn_error.clone();
-                        }
-                    }
-                    self.apply_http_action(conn_id, route, source, &process, action);
-                }
                 self.finalize_remaining_exchanges_for_conn(
                     conn_id,
                     ended_at_ms,
@@ -595,9 +412,9 @@ impl TrafficStore {
     }
 
     pub fn clear(&mut self) {
-        // Retain still-active TCP connections (with their HTTP/1.1 & HTTP/2 decoders and chunk_seq
-        // continuity) hidden from display until new post-clear activity arrives, while tracking
-        // them in `hidden_tcp_order` so total `tcp_conns` strictly respects `max_tcp_connections`.
+        // Retain still-active TCP connections hidden from display until new post-clear activity
+        // arrives, while tracking them in `hidden_tcp_order` so total `tcp_conns` strictly
+        // respects `max_tcp_connections`.
         self.tcp_conns.retain(|_, rec| rec.active);
         let prev_visible = std::mem::take(&mut self.tcp_order);
         for id in prev_visible {

@@ -15,7 +15,6 @@ proxytap-traffic = { workspace = true }
 reqwest = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
-rustls-platform-verifier = { workspace = true }
 serde = { workspace = true }
 shadowsocks = { workspace = true }
 shadowsocks-service = { workspace = true }
@@ -23,6 +22,12 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 tokio-util = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = { workspace = true }
+core-foundation-sys = { workspace = true }
+security-framework = { workspace = true }
+security-framework-sys = { workspace = true }
 
 [build-dependencies]
 cc = { workspace = true }
@@ -32,3 +37,4 @@ rcgen = { workspace = true }
 serde_json = { workspace = true }
 shadowsocks-service = { workspace = true, features = ["server"] }
 tempfile = { workspace = true }
+time = { workspace = true }

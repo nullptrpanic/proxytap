@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
@@ -393,15 +395,30 @@ impl PrefsView {
                                     .child(
                                         Button::new("mitm-ca-copy-env")
                                             .small()
+                                            .disabled(self.mitm.ca_busy)
                                             .label(t!(lang, "prefs.mitm.ca.action_copy_env"))
-                                            .on_click(cx.listener(|this, _, _window, cx| {
-                                                let cmd =
-                                                    this.controller.mitm_terminal_trust_env_command();
-                                                write_clipboard(&cmd);
-                                                show_hud_toast(
-                                                    t!(this.language, "prefs.mitm.ca.toast_env_copied"),
-                                                    cx,
-                                                );
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let ctrl = Arc::clone(&this.controller);
+                                                let lang = this.language;
+                                                cx.spawn_in(window, async move |_weak, cx| {
+                                                    let cmd = cx
+                                                        .background_executor()
+                                                        .spawn(async move {
+                                                            ctrl.mitm_terminal_trust_env_command()
+                                                        })
+                                                        .await;
+                                                    let _ = cx.update(|_window, cx| {
+                                                        write_clipboard(&cmd);
+                                                        show_hud_toast(
+                                                            t!(
+                                                                lang,
+                                                                "prefs.mitm.ca.toast_env_copied"
+                                                            ),
+                                                            cx,
+                                                        );
+                                                    });
+                                                })
+                                                .detach();
                                             })),
                                     )
                                     .child(

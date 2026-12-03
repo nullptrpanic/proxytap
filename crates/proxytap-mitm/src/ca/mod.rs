@@ -10,8 +10,8 @@ use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use rcgen::{
     CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
@@ -118,6 +118,7 @@ pub struct WildcardCertPlan {
 pub struct LeafCertBundle {
     pub cache_key: String,
     pub common_name: String,
+    pub ca_generation: u64,
     pub ca_fingerprint: String,
     pub cert_der: Vec<u8>,
     pub ca_cert_der: Vec<u8>,
@@ -172,15 +173,18 @@ pub fn compute_wildcard_cert_plan(raw_host: &str) -> WildcardCertPlan {
     }
 }
 
-struct CachedLeaf {
-    bundle: LeafCertBundle,
-}
-
 #[derive(Default)]
 struct LeafCacheState {
-    entries: HashMap<String, CachedLeaf>,
+    entries: HashMap<String, LeafCertBundle>,
     hits: u64,
     misses: u64,
+}
+
+struct CachedRootCa {
+    generation: u64,
+    ca_cert_der: Vec<u8>,
+    ca_fingerprint: String,
+    issuer: Issuer<'static, KeyPair>,
 }
 
 pub struct MitmCaManager {
@@ -188,6 +192,8 @@ pub struct MitmCaManager {
     ca_io_lock: Mutex<()>,
     ca_generation: AtomicU64,
     cache: Mutex<LeafCacheState>,
+    cached_root_ca: Mutex<Option<Arc<CachedRootCa>>>,
+    root_ca_disk_loads: AtomicU64,
 }
 
 impl MitmCaManager {
@@ -197,7 +203,17 @@ impl MitmCaManager {
             ca_io_lock: Mutex::new(()),
             ca_generation: AtomicU64::new(0),
             cache: Mutex::new(LeafCacheState::default()),
+            cached_root_ca: Mutex::new(None),
+            root_ca_disk_loads: AtomicU64::new(0),
         }
+    }
+
+    pub fn root_ca_disk_loads(&self) -> u64 {
+        self.root_ca_disk_loads.load(Ordering::Acquire)
+    }
+
+    pub fn ca_generation(&self) -> u64 {
+        self.ca_generation.load(Ordering::Acquire)
     }
 
     pub fn cert_path(&self) -> PathBuf {
@@ -236,11 +252,17 @@ impl MitmCaManager {
 
         let metadata = {
             let io_guard = self.ca_io_lock.lock().map_err(|_| CaError::LockPoisoned)?;
+            let prev_cached_fp = self
+                .cached_root_ca
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|c| c.ca_fingerprint.clone()));
             let bundle_exists = bundle_path.exists();
             let cert_exists = cert_path.exists();
             let key_exists = key_path.exists();
+            let mut upgraded_legacy = false;
 
-            if !bundle_exists && !cert_exists && !key_exists {
+            let meta = if !bundle_exists && !cert_exists && !key_exists {
                 self.regenerate_ca_locked(&io_guard)?
             } else if let Some((bundle, _cert_der)) = load_valid_ca_bundle(&bundle_path) {
                 // Authoritative atomic bundle is intact: self-heal projected files if missing or
@@ -281,10 +303,21 @@ impl MitmCaManager {
                     let _ = write_atomic(&meta_path, &meta_bytes, 0o644);
                 }
                 let _ = self.refresh_combined_ca_bundle(&cert_pem);
+                upgraded_legacy = true;
                 metadata
             } else {
                 return Err(CaError::MissingCaFiles);
+            };
+            if upgraded_legacy
+                || prev_cached_fp
+                    .as_deref()
+                    .is_some_and(|fp| fp != meta.sha256_fingerprint)
+            {
+                self.clear_leaf_cache();
+            } else if let Ok(mut root_cache) = self.cached_root_ca.lock() {
+                *root_cache = None;
             }
+            meta
         };
 
         let trust_status = self.check_trust_status();
@@ -391,8 +424,7 @@ impl MitmCaManager {
         ) {
             if disk_dirty {
                 // Rollback failed so on-disk CA files may have diverged: invalidate cached leaves
-                // immediately so stale certificates cannot continue being served.
-                self.ca_generation.fetch_add(1, Ordering::AcqRel);
+                // and bump generation atomically so stale certificates cannot continue being served.
                 self.clear_leaf_cache();
             }
             return Err(err);
@@ -400,7 +432,6 @@ impl MitmCaManager {
 
         let _ = self.refresh_combined_ca_bundle(&cert_pem);
 
-        self.ca_generation.fetch_add(1, Ordering::AcqRel);
         self.clear_leaf_cache();
         Ok(metadata)
     }
@@ -423,39 +454,34 @@ impl MitmCaManager {
         })
     }
 
-    /// Issues (or returns cached) a 1-day auto-wildcard leaf certificate for `host`.
-    pub fn issue_leaf_cert(&self, host: &str) -> Result<LeafCertBundle, CaError> {
-        let plan = compute_wildcard_cert_plan(host);
-        let now = OffsetDateTime::now_utc();
-        let now_unix = now.unix_timestamp();
-
-        // Check in-memory cache (require at least 10 minutes remaining validity).
+    fn load_or_cache_root_ca(&self) -> Result<Arc<CachedRootCa>, CaError> {
+        let current_gen = self.ca_generation.load(Ordering::Acquire);
+        if let Ok(guard) = self.cached_root_ca.lock()
+            && let Some(cached) = guard.as_ref()
+            && cached.generation == current_gen
         {
-            let mut cache = self.cache.lock().map_err(|_| CaError::LockPoisoned)?;
-            if let Some(bundle) = cache
-                .entries
-                .get(&plan.cache_key)
-                .filter(|entry| entry.bundle.expires_at_unix > now_unix + 600)
-                .map(|entry| entry.bundle.clone())
-            {
-                cache.hits += 1;
-                return Ok(bundle);
-            }
-            cache.misses += 1;
+            return Ok(Arc::clone(cached));
         }
 
         // Load persisted Root CA cert+key atomically under `ca_io_lock` WITHOUT calling
-        // `ensure_ca()` (which would scan macOS Keychain). Prefer the single authoritative atomic
-        // `mitm-ca-bundle.json` (self-healing torn projected files if needed), falling back to
-        // `.crt` + `.key` for legacy directories.
-        let (ca_cert_der, key_pem, ca_fingerprint, ca_gen) = {
-            let _io_guard = self.ca_io_lock.lock().map_err(|_| CaError::LockPoisoned)?;
-            let bundle_path = self.bundle_path();
+        // `ensure_ca()` (which scans macOS Keychain) or re-reading `/etc/ssl/cert.pem` on every
+        // subdomain miss. Double-check the cache under `ca_io_lock` so concurrent cold misses only
+        // read disk once.
+        let _io_guard = self.ca_io_lock.lock().map_err(|_| CaError::LockPoisoned)?;
+        let generation = self.ca_generation.load(Ordering::Acquire);
+        if let Ok(guard) = self.cached_root_ca.lock()
+            && let Some(cached) = guard.as_ref()
+            && cached.generation == generation
+        {
+            return Ok(Arc::clone(cached));
+        }
+
+        self.root_ca_disk_loads.fetch_add(1, Ordering::AcqRel);
+        let bundle_path = self.bundle_path();
+        let (ca_cert_der, key_pem, ca_fingerprint) =
             if let Some((bundle, cert_der)) = load_valid_ca_bundle(&bundle_path) {
-                let _ = self.heal_projected_files_from_bundle(&bundle);
                 let fingerprint = format_sha256_fingerprint(&cert_der);
-                let generation = self.ca_generation.load(Ordering::Acquire);
-                (cert_der, bundle.key_pem, fingerprint, generation)
+                (cert_der, bundle.key_pem, fingerprint)
             } else {
                 let cert_path = self.cert_path();
                 let key_path = self.key_path();
@@ -469,15 +495,52 @@ impl MitmCaManager {
                     .as_ref()
                     .to_vec();
                 let fingerprint = format_sha256_fingerprint(&ca_cert_der);
-                let generation = self.ca_generation.load(Ordering::Acquire);
-                (ca_cert_der, key_pem, fingerprint, generation)
-            }
-        };
+                (ca_cert_der, key_pem, fingerprint)
+            };
+
         let ca_key = KeyPair::from_pem(&key_pem)?;
         if !verify_ca_cert_matches_key(&ca_cert_der, &ca_key) {
             return Err(CaError::KeyCertMismatch);
         }
         let issuer = Issuer::new(build_ca_params(), ca_key);
+        let cached = Arc::new(CachedRootCa {
+            generation,
+            ca_cert_der,
+            ca_fingerprint,
+            issuer,
+        });
+        if let Ok(mut guard) = self.cached_root_ca.lock()
+            && self.ca_generation.load(Ordering::Acquire) == generation
+        {
+            *guard = Some(Arc::clone(&cached));
+        }
+        Ok(cached)
+    }
+
+    /// Issues (or returns cached) a 1-day auto-wildcard leaf certificate for `host`.
+    pub fn issue_leaf_cert(&self, host: &str) -> Result<LeafCertBundle, CaError> {
+        let plan = compute_wildcard_cert_plan(host);
+        let now = OffsetDateTime::now_utc();
+        let now_unix = now.unix_timestamp();
+
+        // Check in-memory cache (require current CA generation and ≥10 minutes remaining validity).
+        {
+            let mut cache = self.cache.lock().map_err(|_| CaError::LockPoisoned)?;
+            let current_gen = self.ca_generation.load(Ordering::Acquire);
+            if let Some(bundle) = cache
+                .entries
+                .get(&plan.cache_key)
+                .filter(|b| b.ca_generation == current_gen && b.expires_at_unix > now_unix + 600)
+                .cloned()
+            {
+                cache.hits += 1;
+                return Ok(bundle);
+            }
+            cache.misses += 1;
+        }
+
+        let root_ca = self.load_or_cache_root_ca()?;
+        let ca_gen = root_ca.generation;
 
         let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
         let mut params = CertificateParams::default();
@@ -503,13 +566,14 @@ impl MitmCaManager {
         }
         params.subject_alt_names = sans;
 
-        let cert = params.signed_by(&leaf_key, &issuer)?;
+        let cert = params.signed_by(&leaf_key, &root_ca.issuer)?;
         let bundle = LeafCertBundle {
             cache_key: plan.cache_key.clone(),
             common_name: plan.common_name,
-            ca_fingerprint,
+            ca_generation: ca_gen,
+            ca_fingerprint: root_ca.ca_fingerprint.clone(),
             cert_der: cert.der().as_ref().to_vec(),
-            ca_cert_der,
+            ca_cert_der: root_ca.ca_cert_der.clone(),
             key_der: leaf_key.serialize_der(),
             cert_pem: cert.pem(),
             key_pem: leaf_key.serialize_pem(),
@@ -518,25 +582,20 @@ impl MitmCaManager {
             expires_at_unix: not_after.unix_timestamp(),
         };
 
-        // Re-check `ca_generation` under `cache` lock (serialized against `regenerate_ca`'s
-        // `ca_generation.fetch_add` + `clear_leaf_cache`) so a concurrent CA regeneration never
-        // gets polluted by a leaf signed under the previous CA.
+        // Re-check `ca_generation` under `cache` lock (serialized against `clear_leaf_cache`, which
+        // clears caches and bumps `ca_generation` while holding the same `cache` lock) so a
+        // concurrent CA regeneration can never be polluted by a leaf signed under the previous CA.
         let mut cache = self.cache.lock().map_err(|_| CaError::LockPoisoned)?;
         if self.ca_generation.load(Ordering::Acquire) == ca_gen {
             if cache.entries.len() >= MAX_LEAF_CACHE_ENTRIES {
                 cache
                     .entries
-                    .retain(|_, v| v.bundle.expires_at_unix > now_unix + 600);
+                    .retain(|_, b| b.ca_generation == ca_gen && b.expires_at_unix > now_unix + 600);
                 if cache.entries.len() >= MAX_LEAF_CACHE_ENTRIES {
                     cache.entries.clear();
                 }
             }
-            cache.entries.insert(
-                plan.cache_key,
-                CachedLeaf {
-                    bundle: bundle.clone(),
-                },
-            );
+            cache.entries.insert(plan.cache_key, bundle.clone());
         }
 
         Ok(bundle)
@@ -553,10 +612,19 @@ impl MitmCaManager {
             .unwrap_or_default()
     }
 
+    /// Atomically clears both in-memory leaf and root CA caches and advances `ca_generation` while
+    /// holding the locks (lock order: `cache` -> `cached_root_ca`), preventing concurrent leaf
+    /// issuers from observing the new generation while reading a pre-rotation cached leaf.
     pub fn clear_leaf_cache(&self) {
-        if let Ok(mut cache) = self.cache.lock() {
+        let mut cache_guard = self.cache.lock().ok();
+        let mut root_guard = self.cached_root_ca.lock().ok();
+        if let Some(cache) = cache_guard.as_mut() {
             cache.entries.clear();
         }
+        if let Some(root_cache) = root_guard.as_mut() {
+            **root_cache = None;
+        }
+        self.ca_generation.fetch_add(1, Ordering::AcqRel);
     }
 
     pub fn export_ca_cert(&self, dest: &Path) -> Result<PathBuf, CaError> {
@@ -571,7 +639,9 @@ impl MitmCaManager {
     }
 
     pub fn terminal_trust_env_command(&self) -> String {
-        if let Ok(cert_pem) = fs::read_to_string(self.cert_path()) {
+        if let Ok(_io_guard) = self.ca_io_lock.lock()
+            && let Ok(cert_pem) = fs::read_to_string(self.cert_path())
+        {
             let _ = self.refresh_combined_ca_bundle(&cert_pem);
         }
         let ca_only = self.cert_path().display().to_string();

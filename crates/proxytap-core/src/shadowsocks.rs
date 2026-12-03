@@ -17,8 +17,6 @@ use shadowsocks::crypto::CipherKind;
 use shadowsocks::net::ConnectOpts;
 use shadowsocks_service::config::ServerInstanceConfig;
 use shadowsocks_service::local::context::ServiceContext;
-use shadowsocks_service::local::http::HttpConnectionHandler;
-use shadowsocks_service::local::http::config::HttpAuthConfig;
 use shadowsocks_service::local::loadbalancing::PingBalancerBuilder;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -432,11 +430,6 @@ impl ShadowsocksHttpServer {
 
         let listener = TcpListener::bind(bind_addr).await?;
         let local_addr = listener.local_addr()?;
-        let handler = HttpConnectionHandler::new(
-            Arc::clone(&context),
-            balancer.clone(),
-            Arc::new(HttpAuthConfig::default()),
-        );
 
         let accept_cancel = CancellationToken::new();
         let loop_accept_cancel = accept_cancel.clone();
@@ -451,7 +444,6 @@ impl ShadowsocksHttpServer {
                         match accepted {
                             Ok((stream, peer_addr)) => {
                                 let _ = stream.set_nodelay(true);
-                                let conn_handler = handler.clone();
                                 let conn_ctx = Arc::clone(&context);
                                 let conn_balancer = balancer.clone();
                                 let conn_mitm = mitm_runtime.clone();
@@ -469,7 +461,6 @@ impl ShadowsocksHttpServer {
                                         wrapped,
                                         peer_addr,
                                         local_addr,
-                                        conn_handler,
                                         conn_ctx,
                                         conn_balancer,
                                         conn_mitm,

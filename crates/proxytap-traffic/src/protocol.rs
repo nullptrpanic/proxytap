@@ -79,6 +79,7 @@ fn looks_like_plaintext_http(sample: &[u8]) -> bool {
         b"OPTIONS ",
         b"PATCH ",
         b"TRACE ",
+        b"PRI * HTTP/2.0",
     ];
     METHODS.iter().any(|m| sample.starts_with(m))
 }

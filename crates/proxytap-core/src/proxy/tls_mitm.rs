@@ -10,7 +10,6 @@ use proxytap_traffic::{
 };
 use rustls::pki_types::ServerName;
 use shadowsocks_service::local::context::ServiceContext;
-use shadowsocks_service::local::http::HttpConnectionHandler;
 use shadowsocks_service::local::loadbalancing::PingBalancer;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::client::TlsStream as ClientTlsStream;
@@ -33,7 +32,7 @@ use super::dial::{
 };
 use super::http_relay::{
     PlainHttpPeekOutcome, peek_for_http, serve_http1_tunnel_with_rewrites,
-    serve_http2_mitm_with_rewrites,
+    serve_http2_tunnel_with_rewrites,
 };
 use super::plain_http::{
     PlainClientProcess, serve_plain_http_connection, spawn_plain_client_proc_lookup,
@@ -108,7 +107,6 @@ pub async fn serve_http_or_mitm_connection<S>(
     mut stream: S,
     peer_addr: SocketAddr,
     local_addr: SocketAddr,
-    conn_handler: HttpConnectionHandler,
     ss_context: Arc<ServiceContext>,
     ss_balancer: PingBalancer,
     mitm_runtime: Option<Arc<MitmRuntime>>,
@@ -120,9 +118,6 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let local_http_port = local_addr.port();
-    let rewrite_active = mitm_runtime
-        .as_ref()
-        .is_some_and(|rt| rt.has_enabled_header_rewrites());
     let recording = traffic_reporter.is_recording();
 
     // Always inspect initial request line/headers so the CONNECT 403 self-loop guard,
@@ -204,21 +199,6 @@ where
         .as_ref()
         .is_some_and(|rt| rt.is_enabled() && rt.should_decrypt(&flow_ctx));
     let dial_mode = select_connect_dial_mode(&parsed, should_decrypt, mitm_runtime.as_deref());
-
-    // Fast-path pass-through when MITM, recording, rewrites, and transparent headers are all inactive.
-    if !should_decrypt
-        && !recording
-        && !parsed.transparent_direct
-        && parsed.upstream_proxy.is_none()
-        && !rewrite_active
-        && mitm_runtime.is_none()
-    {
-        let prefixed = PrefixedStream::new(head_buf, stream);
-        return conn_handler
-            .serve_connection(prefixed, peer_addr)
-            .await
-            .map_err(|e| e.to_string());
-    }
 
     let leftover = head_buf.split_off(parsed.header_end);
     let established = establish_connect_tunnel(
@@ -857,6 +837,7 @@ async fn perform_mitm_tls_handshake<S: AsyncRead + AsyncWrite + Unpin + Send + '
 
     let client_hello = start_handshake.client_hello();
     let sni = client_hello.server_name().map(str::to_string);
+    let has_sni = sni.as_deref().is_some_and(|s| !s.trim().is_empty());
     let offered_alpns: Vec<Vec<u8>> = client_hello
         .alpn()
         .map(|iter| iter.map(|p| p.to_vec()).collect())
@@ -886,6 +867,7 @@ async fn perform_mitm_tls_handshake<S: AsyncRead + AsyncWrite + Unpin + Send + '
         .build_upstream_client_config(&offered_alpns)
         .map_err(|e| e.to_string())?;
     let connector = TlsConnector::from(Arc::new(upstream_client_cfg));
+
     let upstream_tls = tokio::time::timeout(
         TLS_HANDSHAKE_TIMEOUT,
         connector.connect(server_name, upstream_tcp),
@@ -896,15 +878,25 @@ async fn perform_mitm_tls_handshake<S: AsyncRead + AsyncWrite + Unpin + Send + '
 
     let negotiated_alpn = upstream_tls.get_ref().1.alpn_protocol().map(|p| p.to_vec());
 
-    let mitm_for_cert = Arc::clone(mitm);
-    let host_for_cert = effective_host.clone();
-    let alpn_for_cert = negotiated_alpn.clone();
-    let (server_cfg, cert_cn) = tokio::task::spawn_blocking(move || {
-        mitm_for_cert.build_downstream_server_config(&host_for_cert, alpn_for_cert.as_deref())
-    })
-    .await
-    .map_err(|e| format!("MITM leaf cert task failed: {e}"))?
-    .map_err(|e| e.to_string())?;
+    // Resolve downstream leaf key AFTER upstream TLS verification succeeds so failed upstream
+    // handshakes never pollute the leaf cache and the leaf always matches the latest `ca_generation`.
+    // Cache hits stay lock-only (no `spawn_blocking`); cold misses take <0.5 ms with CachedRootCa.
+    let resolved_key = match mitm.get_cached_downstream_key(&effective_host) {
+        Some(hit) => hit,
+        None => {
+            let mitm_for_cert = Arc::clone(mitm);
+            let host_for_cert = effective_host.clone();
+            tokio::task::spawn_blocking(move || {
+                mitm_for_cert.resolve_downstream_key(&host_for_cert)
+            })
+            .await
+            .map_err(|e| format!("MITM leaf cert task failed: {e}"))?
+            .map_err(|e| e.to_string())?
+        }
+    };
+    let (server_cfg, cert_cn) = mitm
+        .build_downstream_server_config_with_key(resolved_key, negotiated_alpn.as_deref(), has_sni)
+        .map_err(|e| e.to_string())?;
 
     let client_tls = tokio::time::timeout(
         TLS_HANDSHAKE_TIMEOUT,
@@ -949,12 +941,14 @@ where
             serve_h2_maybe_metered(
                 client_tls,
                 upstream_tls,
+                "https",
                 effective_host.to_string(),
                 parsed,
                 effective_remote_ip,
-                mitm,
+                Some(mitm),
                 conn_id,
                 recording,
+                false,
                 traffic_reporter,
                 conn_cancel,
             )
@@ -968,7 +962,7 @@ where
                 effective_host.to_string(),
                 parsed,
                 effective_remote_ip,
-                mitm,
+                Some(mitm),
                 conn_id,
                 recording,
                 false,
@@ -978,7 +972,7 @@ where
             )
             .await
         }
-        _ => match peek_for_http(&mut client_tls, &mut upstream_tls, false).await {
+        _ => match peek_for_http(&mut client_tls, &mut upstream_tls, true).await {
             Err(err) => Err(err),
             Ok(PlainHttpPeekOutcome::ClosedEmpty) => Ok(()),
             Ok(PlainHttpPeekOutcome::PlainHttp2 {
@@ -988,12 +982,14 @@ where
                 serve_h2_maybe_metered(
                     PrefixedStream::new(client_prefix, client_tls),
                     PrefixedStream::new(server_prefix, upstream_tls),
+                    "https",
                     effective_host.to_string(),
                     parsed,
                     effective_remote_ip,
-                    mitm,
+                    Some(mitm),
                     conn_id,
                     recording,
+                    false,
                     traffic_reporter,
                     conn_cancel,
                 )
@@ -1007,7 +1003,7 @@ where
                     effective_host.to_string(),
                     parsed,
                     effective_remote_ip,
-                    mitm,
+                    Some(mitm),
                     conn_id,
                     recording,
                     false,
@@ -1044,12 +1040,14 @@ where
 async fn serve_h2_maybe_metered<C, U>(
     client: C,
     upstream: U,
+    scheme: &'static str,
     effective_host: String,
     parsed: &ParsedConnect,
     effective_remote_ip: Option<String>,
-    mitm: Arc<MitmRuntime>,
+    mitm: Option<Arc<MitmRuntime>>,
     conn_id: u64,
     recording: bool,
+    plaintext_wire: bool,
     traffic_reporter: &TrafficReporter,
     conn_cancel: CancellationToken,
 ) -> Result<(), String>
@@ -1060,10 +1058,11 @@ where
     if recording {
         let tel = Some((conn_id, traffic_reporter.clone()));
         let metered =
-            MeteredTapStream::bytes_only(client, conn_id, traffic_reporter.clone(), false);
-        serve_http2_mitm_with_rewrites(
+            MeteredTapStream::bytes_only(client, conn_id, traffic_reporter.clone(), plaintext_wire);
+        serve_http2_tunnel_with_rewrites(
             metered,
             upstream,
+            scheme,
             effective_host,
             parsed.port,
             effective_remote_ip,
@@ -1075,9 +1074,10 @@ where
         )
         .await
     } else {
-        serve_http2_mitm_with_rewrites(
+        serve_http2_tunnel_with_rewrites(
             client,
             upstream,
+            scheme,
             effective_host,
             parsed.port,
             effective_remote_ip,
@@ -1099,7 +1099,7 @@ async fn serve_h1_maybe_metered<C, U>(
     effective_host: String,
     parsed: &ParsedConnect,
     effective_remote_ip: Option<String>,
-    mitm: Arc<MitmRuntime>,
+    mitm: Option<Arc<MitmRuntime>>,
     conn_id: u64,
     recording: bool,
     plaintext_wire: bool,
@@ -1297,8 +1297,8 @@ where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     U: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    if let Some(mitm) = rewrite_mitm {
-        match peek_for_http(&mut client, &mut upstream, false).await {
+    if rewrite_mitm.is_some() || recording {
+        match peek_for_http(&mut client, &mut upstream, true).await {
             Err(err) if is_benign_close_msg(&err) => return Ok(()),
             Err(err) => return Err(err),
             Ok(PlainHttpPeekOutcome::ClosedEmpty) => return Ok(()),
@@ -1310,7 +1310,7 @@ where
                     parsed.host.clone(),
                     parsed,
                     conn_remote_ip,
-                    mitm,
+                    rewrite_mitm,
                     conn_id,
                     recording,
                     true,
@@ -1325,16 +1325,35 @@ where
                     Err(err) => Err(err),
                 };
             }
-            Ok(
-                PlainHttpPeekOutcome::PlainHttp2 {
-                    client_prefix,
-                    server_prefix,
-                }
-                | PlainHttpPeekOutcome::Raw {
-                    client_prefix,
-                    server_prefix,
-                },
-            ) => {
+            Ok(PlainHttpPeekOutcome::PlainHttp2 {
+                client_prefix,
+                server_prefix,
+            }) => {
+                let res = serve_h2_maybe_metered(
+                    PrefixedStream::new(client_prefix, client),
+                    PrefixedStream::new(server_prefix, upstream),
+                    "http",
+                    parsed.host.clone(),
+                    parsed,
+                    conn_remote_ip,
+                    rewrite_mitm,
+                    conn_id,
+                    recording,
+                    true,
+                    &traffic_reporter,
+                    conn_cancel,
+                )
+                .await;
+                return match res {
+                    Ok(()) => Ok(()),
+                    Err(err) if is_benign_close_msg(&err) => Ok(()),
+                    Err(err) => Err(err),
+                };
+            }
+            Ok(PlainHttpPeekOutcome::Raw {
+                client_prefix,
+                server_prefix,
+            }) => {
                 return copy_bidirectional_wire_only(
                     PrefixedStream::new(client_prefix, client),
                     PrefixedStream::new(server_prefix, upstream),

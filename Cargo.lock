@@ -5238,6 +5238,8 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "cc",
+ "core-foundation 0.10.1",
+ "core-foundation-sys",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -5249,13 +5251,15 @@ dependencies = [
  "reqwest",
  "rustls",
  "rustls-pki-types",
- "rustls-platform-verifier",
+ "security-framework",
+ "security-framework-sys",
  "serde",
  "serde_json",
  "shadowsocks",
  "shadowsocks-service",
  "tempfile",
  "thiserror 2.0.21",
+ "time",
  "tokio",
  "tokio-rustls",
  "tokio-util",
@@ -5317,7 +5321,6 @@ name = "proxytap-traffic"
 version = "0.1.0"
 dependencies = [
  "flate2",
- "httparse",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -6492,10 +6495,7 @@ dependencies = [
  "bytes",
  "cfg-if",
  "futures",
- "http",
- "http-body-util",
  "httparse",
- "hyper",
  "idna",
  "ipnet",
  "iprange",
@@ -6507,7 +6507,6 @@ dependencies = [
  "pin-project",
  "rand 0.10.4",
  "regex",
- "rustls-native-certs",
  "serde",
  "serde_json",
  "shadowsocks",
@@ -6515,10 +6514,8 @@ dependencies = [
  "spin 0.12.3",
  "thiserror 2.0.21",
  "tokio",
- "tokio-rustls",
  "trait-variant",
  "url",
- "webpki-roots",
  "windows-sys 0.61.2",
 ]
 
@@ -7972,15 +7969,6 @@ name = "webpki-root-certs"
 version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
-dependencies = [
- "rustls-pki-types",
-]
-
-[[package]]
-name = "webpki-roots"
-version = "1.0.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
 ]

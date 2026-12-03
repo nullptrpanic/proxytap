@@ -31,23 +31,62 @@ fn end_to_end_hub_groups_tcp_by_ip_port_and_decodes_http_and_sse() {
         direction: Direction::Inbound,
         bytes: 2048,
     });
-    rep.emit(TrafficEvent::ConnPlaintextChunk {
+    rep.emit(TrafficEvent::HttpDirectAction {
         conn_id: c1,
-        protocol: PlaintextProtocol::Http1,
-        scheme: "https",
-        direction: Direction::Outbound,
-        chunk_seq: 0,
-        data: b"GET /v1/models HTTP/1.1\r\nHost: api.openai.com\r\n\r\n".to_vec(),
-        timestamp_ms: 1010,
+        action: HttpAction::RequestStarted {
+            exchange_id: 1,
+            stream_id: None,
+            method: "GET".into(),
+            scheme: "https".into(),
+            host: "api.openai.com".into(),
+            port: 443,
+            path: "/v1/models".into(),
+            protocol: "HTTP/1.1".into(),
+            headers: vec![("host".into(), "api.openai.com".into())],
+            header_bytes: 49,
+            timestamp_ms: 1010,
+        },
+        rewrite: None,
     });
-    rep.emit(TrafficEvent::ConnPlaintextChunk {
+    rep.emit(TrafficEvent::HttpDirectAction {
         conn_id: c1,
-        protocol: PlaintextProtocol::Http1,
-        scheme: "https",
-        direction: Direction::Inbound,
-        chunk_seq: 0,
-        data: b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}".to_vec(),
-        timestamp_ms: 1050,
+        action: HttpAction::ResponseStarted {
+            exchange_id: 1,
+            status: 200,
+            status_text: "OK".into(),
+            protocol: "HTTP/1.1".into(),
+            headers: vec![
+                ("content-type".into(), "application/json".into()),
+                ("content-length".into(), "11".into()),
+            ],
+            header_bytes: 70,
+            kind: HttpKind::Http,
+            timestamp_ms: 1050,
+        },
+        rewrite: None,
+    });
+    rep.emit(TrafficEvent::HttpDirectAction {
+        conn_id: c1,
+        action: HttpAction::ResponseBodyChunk {
+            exchange_id: 1,
+            data: b"{\"ok\":true}".to_vec(),
+            wire_bytes: 11,
+            sse_events: Vec::new(),
+            sse_truncated: false,
+        },
+        rewrite: None,
+    });
+    rep.emit_lifecycle(TrafficEvent::HttpDirectAction {
+        conn_id: c1,
+        action: HttpAction::ResponseFinished {
+            exchange_id: 1,
+            timestamp_ms: 1055,
+            sse_events: Vec::new(),
+            sse_truncated: false,
+            aborted: false,
+            error: None,
+        },
+        rewrite: None,
     });
     rep.emit_lifecycle(TrafficEvent::ConnClosed {
         conn_id: c1,

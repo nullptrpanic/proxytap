@@ -75,10 +75,17 @@ pub struct LocalProxyEngine {
     traffic_reporter: Mutex<TrafficReporter>,
 }
 
+fn engine_worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(4, 8)
+}
+
 impl LocalProxyEngine {
     pub fn new() -> Result<Self, CoreError> {
         let runtime = Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(engine_worker_threads())
             .thread_name("proxytap-core")
             .enable_all()
             .build()?;
@@ -301,5 +308,20 @@ impl ProxyEngine for LocalProxyEngine {
 
     fn shutdown(&self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_runtime_allocates_enough_workers_to_avoid_two_thread_starvation() {
+        let engine = LocalProxyEngine::new().expect("create engine");
+        let workers = engine.runtime.metrics().num_workers();
+        assert!(
+            (4..=8).contains(&workers),
+            "LocalProxyEngine should run 4..=8 Tokio worker threads so concurrent TLS/PAC work cannot starve, got {workers}"
+        );
     }
 }

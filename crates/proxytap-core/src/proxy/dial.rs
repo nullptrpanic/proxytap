@@ -1,8 +1,10 @@
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use proxytap_mitm::net_match::strip_brackets;
 use shadowsocks::relay::socks5::Address;
@@ -271,30 +273,62 @@ pub(crate) async fn connect_via_upstream_http_proxy(
                 ));
             }
         }
-    } else if let Ok(iter) = lookup_host((proxy_host, proxy.port)).await {
-        let candidates = interleave_ipv4_ipv6(iter.collect());
-        for sock in candidates.into_iter().take(6) {
-            if is_self_proxy_socket(sock, local_addr) {
-                last_err = Some(SELF_LOOP_DIAL_ERR.to_string());
-                continue;
+    } else {
+        match tokio::time::timeout(
+            UPSTREAM_CONNECT_TIMEOUT,
+            lookup_host((proxy_host, proxy.port)),
+        )
+        .await
+        {
+            Ok(Ok(iter)) => {
+                let raw_candidates = interleave_ipv4_ipv6(iter.collect());
+                let mut candidates = Vec::new();
+                let mut saw_self_loop = false;
+                for sock in raw_candidates.into_iter().take(6) {
+                    if is_self_proxy_socket(sock, local_addr) {
+                        saw_self_loop = true;
+                        continue;
+                    }
+                    candidates.push(sock);
+                }
+                if !candidates.is_empty() {
+                    let proxy_host_label = proxy.host.clone();
+                    let proxy_port = proxy.port;
+                    match connect_happy_eyeballs(
+                        candidates,
+                        HAPPY_EYEBALLS_STAGGER,
+                        UPSTREAM_CONNECT_TIMEOUT,
+                        move |sock| {
+                            let label = proxy_host_label.clone();
+                            async move {
+                                TcpStream::connect(sock).await.map_err(|e| {
+                                    format!(
+                                        "connect upstream HTTP proxy {label}:{proxy_port} ({sock}) failed: {e}"
+                                    )
+                                })
+                            }
+                        },
+                    )
+                    .await
+                    {
+                        Ok((tcp, _sock)) => proxy_tcp = Some(tcp),
+                        Err(e) => last_err = Some(e),
+                    }
+                } else if saw_self_loop {
+                    last_err = Some(SELF_LOOP_DIAL_ERR.to_string());
+                }
             }
-            match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(sock)).await {
-                Ok(Ok(tcp)) => {
-                    proxy_tcp = Some(tcp);
-                    break;
-                }
-                Ok(Err(e)) => {
-                    last_err = Some(format!(
-                        "connect upstream HTTP proxy {}:{} ({sock}) failed: {e}",
-                        proxy.host, proxy.port
-                    ));
-                }
-                Err(_) => {
-                    last_err = Some(format!(
-                        "connect upstream HTTP proxy {}:{} ({sock}) timed out",
-                        proxy.host, proxy.port
-                    ));
-                }
+            Ok(Err(e)) => {
+                last_err = Some(format!(
+                    "failed to resolve upstream HTTP proxy {}:{}: {e}",
+                    proxy.host, proxy.port
+                ));
+            }
+            Err(_) => {
+                last_err = Some(format!(
+                    "DNS lookup for upstream HTTP proxy {}:{} timed out",
+                    proxy.host, proxy.port
+                ));
             }
         }
     }
@@ -427,62 +461,94 @@ pub(crate) async fn connect_upstream_tcp(
                 return Err(SELF_LOOP_DIAL_ERR.to_string());
             }
             let addr = Address::SocketAddress(sock);
-            let stream = AutoProxyClientStream::connect_bypassed(ss_context, &addr)
-                .await
-                .map_err(|e| format!("direct connect to {host}:{port} failed: {e}"))?;
+            let stream = tokio::time::timeout(
+                UPSTREAM_CONNECT_TIMEOUT,
+                AutoProxyClientStream::connect_bypassed(ss_context, &addr),
+            )
+            .await
+            .map_err(|_| format!("direct connect to {host}:{port} timed out"))?
+            .map_err(|e| format!("direct connect to {host}:{port} failed: {e}"))?;
             return Ok((
                 UpstreamStream::Shadowsocks(Box::new(stream)),
                 Some(ip.to_string()),
             ));
         }
 
-        if let Ok(iter) = lookup_host((stripped, port)).await {
-            // Interleave IPv4 and IPv6 candidates so unreachable IPv4s never starve reachable IPv6.
-            let addrs = interleave_ipv4_ipv6(iter.collect());
-
-            let mut last_err = None;
-            for sock in addrs.into_iter().take(6) {
-                if is_self_proxy_socket(sock, local_addr) {
-                    last_err = Some(SELF_LOOP_DIAL_ERR.to_string());
-                    continue;
+        match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, lookup_host((stripped, port))).await {
+            Ok(Ok(iter)) => {
+                // Interleave IPv4 and IPv6 candidates so unreachable IPv4s never starve reachable IPv6.
+                let raw_addrs = interleave_ipv4_ipv6(iter.collect());
+                let mut candidates = Vec::new();
+                let mut saw_self_loop = false;
+                for sock in raw_addrs.into_iter().take(6) {
+                    if is_self_proxy_socket(sock, local_addr) {
+                        saw_self_loop = true;
+                        continue;
+                    }
+                    candidates.push(sock);
                 }
-                let addr = Address::SocketAddress(sock);
-                match AutoProxyClientStream::connect_bypassed(Arc::clone(&ss_context), &addr).await
-                {
-                    Ok(stream) => {
-                        return Ok((
-                            UpstreamStream::Shadowsocks(Box::new(stream)),
-                            Some(sock.ip().to_string()),
-                        ));
-                    }
-                    Err(err) => {
-                        last_err = Some(format!(
-                            "direct connect to {host}:{port} ({sock}) failed: {err}"
-                        ));
-                    }
+
+                if !candidates.is_empty() {
+                    let host_owned = host.to_string();
+                    let (stream, sock) = connect_happy_eyeballs(
+                        candidates,
+                        HAPPY_EYEBALLS_STAGGER,
+                        UPSTREAM_CONNECT_TIMEOUT,
+                        move |sock| {
+                            let ctx = Arc::clone(&ss_context);
+                            let h = host_owned.clone();
+                            async move {
+                                let addr = Address::SocketAddress(sock);
+                                AutoProxyClientStream::connect_bypassed(ctx, &addr)
+                                    .await
+                                    .map_err(|err| {
+                                        format!(
+                                            "direct connect to {h}:{port} ({sock}) failed: {err}"
+                                        )
+                                    })
+                            }
+                        },
+                    )
+                    .await?;
+                    return Ok((
+                        UpstreamStream::Shadowsocks(Box::new(stream)),
+                        Some(sock.ip().to_string()),
+                    ));
+                }
+                if saw_self_loop {
+                    return Err(SELF_LOOP_DIAL_ERR.to_string());
                 }
             }
-            if let Some(err) = last_err {
-                return Err(err);
+            Ok(Err(_)) => {}
+            Err(_) => {
+                return Err(format!("direct DNS lookup for {host}:{port} timed out"));
             }
         }
 
         let addr = build_socks_address(host, port);
-        let stream = AutoProxyClientStream::connect_bypassed(ss_context, &addr)
-            .await
-            .map_err(|e| format!("direct connect to {host}:{port} failed: {e}"))?;
+        let stream = tokio::time::timeout(
+            UPSTREAM_CONNECT_TIMEOUT,
+            AutoProxyClientStream::connect_bypassed(ss_context, &addr),
+        )
+        .await
+        .map_err(|_| format!("direct connect to {host}:{port} timed out"))?
+        .map_err(|e| format!("direct connect to {host}:{port} failed: {e}"))?;
         Ok((UpstreamStream::Shadowsocks(Box::new(stream)), None))
     } else {
         let addr = build_socks_address(host, port);
         let literal_ip = stripped.parse::<IpAddr>().ok().map(|ip| ip.to_string());
         let server = ss_balancer.best_tcp_server();
-        let stream = AutoProxyClientStream::connect_with_opts(
-            ss_context,
-            server.as_ref(),
-            &addr,
-            server.connect_opts_ref(),
+        let stream = tokio::time::timeout(
+            UPSTREAM_CONNECT_TIMEOUT,
+            AutoProxyClientStream::connect_with_opts(
+                ss_context,
+                server.as_ref(),
+                &addr,
+                server.connect_opts_ref(),
+            ),
         )
         .await
+        .map_err(|_| format!("shadowsocks connect to {host}:{port} timed out"))?
         .map_err(|e| format!("shadowsocks connect to {host}:{port} failed: {e}"))?;
         Ok((UpstreamStream::Shadowsocks(Box::new(stream)), literal_ip))
     }
@@ -511,6 +577,122 @@ pub(crate) fn is_benign_tls_close(err: &io::Error) -> bool {
     is_benign_close_msg(&err.to_string())
 }
 
+pub(crate) const HAPPY_EYEBALLS_STAGGER: Duration = Duration::from_millis(250);
+
+fn happy_eyeballs_timeout_error(last_err: Option<String>) -> String {
+    match last_err {
+        Some(err) => format!("upstream TCP connect timed out (last error: {err})"),
+        None => "upstream TCP connect timed out".to_string(),
+    }
+}
+
+/// RFC 8305 Happy Eyeballs staggered concurrent connector:
+/// - Launches candidate #0 immediately, then starts the next candidate every `stagger` (250 ms)
+///   OR immediately if an in-flight candidate fails early (e.g. `ECONNREFUSED`).
+/// - Returns the first connected stream and aborts all remaining in-flight dial attempts.
+/// - Enforces a strict `overall_timeout` so blackholed IPs never stall for the OS 75 s SYN timeout.
+pub(crate) async fn connect_happy_eyeballs<T, F, Fut>(
+    candidates: Vec<SocketAddr>,
+    stagger: Duration,
+    overall_timeout: Duration,
+    connect: F,
+) -> Result<(T, SocketAddr), String>
+where
+    T: Send + 'static,
+    F: Fn(SocketAddr) -> Fut,
+    Fut: Future<Output = Result<T, String>> + Send + 'static,
+{
+    if candidates.is_empty() {
+        return Err("no candidate addresses to connect".to_string());
+    }
+
+    let deadline = tokio::time::Instant::now() + overall_timeout;
+    let mut in_flight: tokio::task::JoinSet<Result<(T, SocketAddr), String>> =
+        tokio::task::JoinSet::new();
+
+    let spawn_candidate =
+        |in_flight: &mut tokio::task::JoinSet<Result<(T, SocketAddr), String>>,
+         sock: SocketAddr,
+         connect: &F| {
+            let fut = connect(sock);
+            in_flight.spawn(async move { fut.await.map(|stream| (stream, sock)) });
+        };
+
+    spawn_candidate(&mut in_flight, candidates[0], &connect);
+    let mut next_idx = 1usize;
+    let mut stagger_deadline = (tokio::time::Instant::now() + stagger).min(deadline);
+    let mut last_err: Option<String> = None;
+
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            in_flight.abort_all();
+            return Err(happy_eyeballs_timeout_error(last_err));
+        }
+
+        if next_idx < candidates.len() {
+            tokio::select! {
+                res = in_flight.join_next(), if !in_flight.is_empty() => {
+                    match res {
+                        Some(Ok(Ok(ok))) => {
+                            in_flight.abort_all();
+                            return Ok(ok);
+                        }
+                        Some(Ok(Err(err))) => {
+                            last_err = Some(err);
+                            spawn_candidate(&mut in_flight, candidates[next_idx], &connect);
+                            next_idx += 1;
+                            stagger_deadline = (tokio::time::Instant::now() + stagger).min(deadline);
+                        }
+                        Some(Err(join_err)) => {
+                            last_err = Some(format!("upstream connect task failed: {join_err}"));
+                            spawn_candidate(&mut in_flight, candidates[next_idx], &connect);
+                            next_idx += 1;
+                            stagger_deadline = (tokio::time::Instant::now() + stagger).min(deadline);
+                        }
+                        None => {}
+                    }
+                }
+                _ = tokio::time::sleep_until(stagger_deadline) => {
+                    spawn_candidate(&mut in_flight, candidates[next_idx], &connect);
+                    next_idx += 1;
+                    stagger_deadline = (tokio::time::Instant::now() + stagger).min(deadline);
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    in_flight.abort_all();
+                    return Err(happy_eyeballs_timeout_error(last_err));
+                }
+            }
+        } else {
+            if in_flight.is_empty() {
+                return Err(last_err.unwrap_or_else(|| "upstream TCP connect failed".to_string()));
+            }
+            tokio::select! {
+                res = in_flight.join_next() => {
+                    match res {
+                        Some(Ok(Ok(ok))) => {
+                            in_flight.abort_all();
+                            return Ok(ok);
+                        }
+                        Some(Ok(Err(err))) => {
+                            last_err = Some(err);
+                        }
+                        Some(Err(join_err)) => {
+                            last_err = Some(format!("upstream connect task failed: {join_err}"));
+                        }
+                        None => {
+                            return Err(last_err.unwrap_or_else(|| "upstream TCP connect failed".to_string()));
+                        }
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    in_flight.abort_all();
+                    return Err(happy_eyeballs_timeout_error(last_err));
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn is_benign_close_msg(raw: &str) -> bool {
     let msg = raw.to_ascii_lowercase();
     msg.contains("close_notify")
@@ -520,4 +702,111 @@ pub(crate) fn is_benign_close_msg(raw: &str) -> bool {
         || msg.contains("connection closed before message completed")
         || msg.contains("local proxy stopped")
         || msg.contains("half-closed tunnel idle timeout")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn happy_eyeballs_fails_over_past_stalled_first_candidate_within_stagger_window() {
+        let dead: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let live: SocketAddr = "127.0.0.1:443".parse().unwrap();
+
+        let started = std::time::Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_millis(250),
+            connect_happy_eyeballs(
+                vec![dead, live],
+                Duration::from_millis(40),
+                Duration::from_secs(2),
+                move |addr| async move {
+                    if addr == dead {
+                        // Simulate a blackholed IPv6/IPv4 SYN that hangs for seconds.
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        Err("stalled".to_string())
+                    } else {
+                        Ok("connected")
+                    }
+                },
+            ),
+        )
+        .await;
+
+        let (val, chosen) = res
+            .expect("Happy Eyeballs should not hang behind stalled first candidate")
+            .expect("second candidate should succeed");
+        assert_eq!(val, "connected");
+        assert_eq!(chosen, live);
+        assert!(
+            started.elapsed() < Duration::from_millis(350),
+            "failover took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_launches_next_candidate_immediately_on_fast_error() {
+        let refused: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let live: SocketAddr = "127.0.0.1:2".parse().unwrap();
+
+        let started = std::time::Instant::now();
+        let (val, chosen) = connect_happy_eyeballs(
+            vec![refused, live],
+            Duration::from_millis(500),
+            Duration::from_secs(2),
+            move |addr| async move {
+                if addr == refused {
+                    Err("connection refused".to_string())
+                } else {
+                    Ok("fast-ok")
+                }
+            },
+        )
+        .await
+        .expect("should succeed on second candidate");
+
+        assert_eq!(val, "fast-ok");
+        assert_eq!(chosen, live);
+        assert!(
+            started.elapsed() < Duration::from_millis(350),
+            "fast error should not wait full stagger delay (took {:?})",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_enforces_overall_timeout_and_preserves_timeout_context() {
+        let a: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let b: SocketAddr = "192.0.2.2:443".parse().unwrap();
+
+        let started = std::time::Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_millis(400),
+            connect_happy_eyeballs(
+                vec![a, b],
+                Duration::from_millis(30),
+                Duration::from_millis(100),
+                move |addr| async move {
+                    if addr == a {
+                        Err("connection refused".to_string())
+                    } else {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        Ok::<_, String>(())
+                    }
+                },
+            ),
+        )
+        .await;
+
+        let err = res
+            .expect("overall_timeout should abort before outer test timeout")
+            .expect_err("stalled second candidate must return timeout error");
+        let lower = err.to_ascii_lowercase();
+        assert!(
+            lower.contains("timed out") && lower.contains("connection refused"),
+            "timeout must preserve both timeout and last fast error: {err}"
+        );
+        assert!(started.elapsed() < Duration::from_millis(350));
+    }
 }

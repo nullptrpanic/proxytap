@@ -112,7 +112,6 @@ pub(crate) fn estimate_event_bytes(event: &TrafficEvent) -> usize {
             })),
         TrafficEvent::ConnBytes { .. } => 96,
         TrafficEvent::ConnWireSample { data, .. } => 128usize.saturating_add(data.len()),
-        TrafficEvent::ConnPlaintextChunk { data, .. } => 160usize.saturating_add(data.len()),
         TrafficEvent::ConnClosed { error, .. } => {
             128usize.saturating_add(error.as_ref().map_or(0, String::len))
         }

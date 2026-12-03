@@ -5,6 +5,7 @@ pub(crate) mod plain_http;
 pub(crate) mod runtime;
 pub(crate) mod telemetry_body;
 pub(crate) mod tls_mitm;
+pub(crate) mod upstream_tls;
 pub(crate) mod ws_bridge;
 
 #[cfg(test)]

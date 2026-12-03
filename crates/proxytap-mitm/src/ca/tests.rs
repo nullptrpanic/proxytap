@@ -437,3 +437,74 @@ fn terminal_trust_env_uses_combined_ca_bundle_for_ssl_and_requests() {
     assert!(bundle_text2.contains(ca2_pem.trim()));
     assert!(!bundle_text2.contains(ca_pem.trim()));
 }
+
+#[test]
+fn issue_leaf_cert_reuses_in_memory_root_ca_across_distinct_hosts_until_invalidated() {
+    let dir = tempdir().unwrap();
+    let mgr = MitmCaManager::new(dir.path().to_path_buf());
+    let ca = mgr.ensure_ca().expect("init CA");
+
+    let l1 = mgr.issue_leaf_cert("a.example.com").expect("leaf 1");
+    assert_eq!(l1.ca_fingerprint, ca.metadata.sha256_fingerprint);
+    let loads_after_first = mgr.root_ca_disk_loads();
+    assert_eq!(loads_after_first, 1);
+
+    for host in [
+        "b.example.com",
+        "c.example.com",
+        "d.example.com",
+        "e.example.com",
+    ] {
+        let leaf = mgr.issue_leaf_cert(host).expect("subsequent leaf");
+        assert_eq!(leaf.ca_fingerprint, ca.metadata.sha256_fingerprint);
+    }
+    assert_eq!(
+        mgr.root_ca_disk_loads(),
+        1,
+        "distinct subdomain misses must reuse cached in-memory Root CA without rereading disk"
+    );
+
+    // Explicitly clearing cache must invalidate cached Root CA so next issuance reloads from disk.
+    mgr.clear_leaf_cache();
+    let _ = mgr
+        .issue_leaf_cert("f.example.com")
+        .expect("leaf after clear");
+    assert_eq!(mgr.root_ca_disk_loads(), 2);
+
+    // Regenerating CA must also invalidate cached Root CA and sign under the new CA.
+    let ca2 = mgr.regenerate_ca().expect("regenerate CA");
+    let l_new = mgr
+        .issue_leaf_cert("g.example.com")
+        .expect("leaf after regen");
+    assert_eq!(l_new.ca_fingerprint, ca2.metadata.sha256_fingerprint);
+    assert!(l_new.ca_generation > l1.ca_generation);
+    assert_eq!(mgr.root_ca_disk_loads(), 3);
+
+    // Concurrent `regenerate_ca` + `issue_leaf_cert` must never associate an old-CA leaf with the
+    // new `ca_generation`.
+    let mgr_arc = std::sync::Arc::new(mgr);
+    let m1 = std::sync::Arc::clone(&mgr_arc);
+    let writer = std::thread::spawn(move || {
+        for _ in 0..4 {
+            let _ = m1.regenerate_ca();
+        }
+    });
+    for i in 0..20 {
+        let host = format!("race-{i}.example.com");
+        if let Ok(bundle) = mgr_arc.issue_leaf_cert(&host) {
+            // Every returned bundle carries a valid generation <= current generation.
+            assert!(bundle.ca_generation <= mgr_arc.ca_generation());
+        }
+    }
+    writer.join().unwrap();
+    let final_ca = mgr_arc.ensure_ca().expect("final ensure");
+    let final_gen = mgr_arc.ca_generation();
+    let after_race = mgr_arc
+        .issue_leaf_cert("race-0.example.com")
+        .expect("post-race leaf");
+    assert_eq!(after_race.ca_generation, final_gen);
+    assert_eq!(
+        after_race.ca_fingerprint,
+        final_ca.metadata.sha256_fingerprint
+    );
+}

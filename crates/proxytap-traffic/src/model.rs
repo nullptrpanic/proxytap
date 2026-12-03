@@ -34,13 +34,6 @@ pub enum TrafficSource {
     TransparentProxy,
 }
 
-/// Protocol running inside a decrypted or plaintext HTTP stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum PlaintextProtocol {
-    Http1,
-    Http2,
-}
-
 /// Process identity attributed to a TCP connection and its HTTP exchanges.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ProcessInfo {
@@ -659,18 +652,6 @@ pub enum TrafficEvent {
         conn_id: u64,
         direction: Direction,
         data: Vec<u8>,
-    },
-    /// Decrypted MITM or plaintext HTTP stream chunk for passive HTTP/1.1, HTTP/2, SSE & WS decoding.
-    ConnPlaintextChunk {
-        conn_id: u64,
-        protocol: PlaintextProtocol,
-        scheme: &'static str,
-        direction: Direction,
-        /// Per-connection, per-direction monotonic sequence number starting at 0; gaps indicate
-        /// dropped chunks (pause or channel saturation) so decoders never corrupt framing.
-        chunk_seq: u64,
-        data: Vec<u8>,
-        timestamp_ms: i64,
     },
     /// Structured HTTP/SSE/WS event emitted directly by an HTTP-layer rewriting relay so
     /// post-rewrite headers and per-header diffs stay exact without stream correlation drift.

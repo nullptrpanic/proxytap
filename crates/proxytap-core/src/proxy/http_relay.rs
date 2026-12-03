@@ -41,9 +41,17 @@ enum Http2ServerPrefaceVerdict {
     NotHttp2,
 }
 
-/// Checks whether bytes received from an ALPN `h2` upstream start with an RFC 9113 §3.4 server
+/// Checks whether bytes received from an HTTP/2 upstream start with an RFC 9113 §3.4 server
 /// connection preface (`SETTINGS` frame: type `0x04` at byte 3, stream ID `0` at bytes 5..9).
 fn classify_http2_server_preface(bytes: &[u8]) -> Http2ServerPrefaceVerdict {
+    if bytes.is_empty() {
+        return Http2ServerPrefaceVerdict::NeedMore;
+    }
+    // Initial HTTP/2 SETTINGS frames are tiny (≤511 bytes); reject ASCII banners (SSH, SMTP, etc.)
+    // immediately on the very first byte instead of waiting for 4+ bytes.
+    if bytes[0] != 0 || (bytes.len() >= 2 && bytes[1] > 0x01) {
+        return Http2ServerPrefaceVerdict::NotHttp2;
+    }
     if bytes.len() >= 4 && bytes[3] != 0x04 {
         return Http2ServerPrefaceVerdict::NotHttp2;
     }
@@ -55,6 +63,21 @@ fn classify_http2_server_preface(bytes: &[u8]) -> Http2ServerPrefaceVerdict {
         Http2ServerPrefaceVerdict::Http2Settings
     } else {
         Http2ServerPrefaceVerdict::NotHttp2
+    }
+}
+
+/// Evaluates tunnel authorization and live Header Rewrite rules for both HTTP/1.1 and HTTP/2.
+/// Always fails closed when `scheme == "https"` and no `MitmRuntime` is supplied.
+pub(crate) fn evaluate_tunnel_rewrite(
+    mitm: Option<&MitmRuntime>,
+    scheme: &str,
+    flow: &proxytap_mitm::MitmFlowContext,
+) -> (bool, proxytap_mitm::HeaderRewritePlan) {
+    match mitm {
+        Some(rt) if scheme == "https" => rt.evaluate_https_rewrite(flow),
+        Some(rt) => (true, rt.plan_header_rewrite(flow)),
+        None if scheme == "https" => (false, proxytap_mitm::HeaderRewritePlan::default()),
+        None => (true, proxytap_mitm::HeaderRewritePlan::default()),
     }
 }
 
@@ -336,7 +359,7 @@ pub async fn serve_http1_tunnel_with_rewrites<C, U>(
     conn_remote_ip: Option<String>,
     app_identities: Vec<String>,
     enforce_app_filter: bool,
-    mitm: Arc<MitmRuntime>,
+    mitm: Option<Arc<MitmRuntime>>,
     telemetry: Option<(u64, TrafficReporter)>,
     conn_guard: Option<Arc<ConnTelemetryGuard>>,
     conn_cancel: CancellationToken,
@@ -388,8 +411,8 @@ where
         &app_identities,
         enforce_app_filter,
     );
-    let mut policy_rx = mitm.subscribe_policy_changes();
-    let mitm_for_watch = Arc::clone(&mitm);
+    let mut policy_rx = mitm.as_ref().map(|m| m.subscribe_policy_changes());
+    let mitm_for_watch = mitm.clone();
 
     let svc = {
         let upstream_closed_tx = upstream_closed_tx.clone();
@@ -400,7 +423,7 @@ where
             let app_identities = Arc::clone(&app_identities);
             let default_host = Arc::clone(&default_host);
             let conn_remote_ip = Arc::clone(&conn_remote_ip);
-            let mitm = Arc::clone(&mitm);
+            let mitm = mitm.clone();
             let telemetry = telemetry.clone();
             let conn_guard = conn_guard.clone();
             let upstream_closed_tx = upstream_closed_tx.clone();
@@ -415,11 +438,8 @@ where
                     &app_identities,
                     enforce_app_filter,
                 );
-                let (https_authorized, plan) = if scheme == "https" {
-                    mitm.evaluate_https_rewrite(&flow)
-                } else {
-                    (true, mitm.plan_header_rewrite(&flow))
-                };
+                let (https_authorized, plan) =
+                    evaluate_tunnel_rewrite(mitm.as_deref(), scheme, &flow);
                 if !https_authorized {
                     let _ = upstream_closed_tx.send(true);
                 }
@@ -468,8 +488,12 @@ where
                     false
                 };
 
-                let auth_gate = (scheme == "https" && https_authorized)
-                    .then(|| Arc::new(LiveAuthGate::new(Arc::clone(&mitm), flow, true)));
+                let auth_gate = if scheme == "https" && https_authorized {
+                    mitm.as_ref()
+                        .map(|rt| Arc::new(LiveAuthGate::new(Arc::clone(rt), flow, true)))
+                } else {
+                    None
+                };
 
                 let mut finish_guard = if recorded_started {
                     telemetry
@@ -626,6 +650,7 @@ where
     };
 
     let server_conn = hyper::server::conn::http1::Builder::new()
+        .half_close(true)
         .preserve_header_case(true)
         .auto_date_header(false)
         .max_buf_size(MAX_HTTP1_HEADER_BUF_SIZE)
@@ -642,8 +667,17 @@ where
                 shutdown_initiated = true;
                 server_conn.as_mut().graceful_shutdown();
             }
-            changed = policy_rx.changed(), if scheme == "https" && !shutdown_initiated => {
-                if changed.is_ok() && !mitm_for_watch.should_decrypt(&conn_flow_for_watch) {
+            changed = async {
+                match policy_rx.as_mut() {
+                    Some(rx) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            }, if scheme == "https" && !shutdown_initiated && policy_rx.is_some() => {
+                if changed.is_ok()
+                    && mitm_for_watch
+                        .as_deref()
+                        .is_some_and(|rt| !rt.should_decrypt(&conn_flow_for_watch))
+                {
                     shutdown_initiated = true;
                     server_conn.as_mut().graceful_shutdown();
                 }
@@ -713,26 +747,34 @@ fn normalize_authority_host(raw: &str) -> String {
 }
 
 /// Extracts `(host, port)` from an incoming HTTP/2 request before user rewrites and validates
-/// that if both `:authority` and `Host` are present they refer to the same origin.
+/// that `:scheme` matches `expected_scheme` and that `:authority` and `Host` agree when both exist.
 fn extract_and_validate_h2_authority(
     req: &Request<Incoming>,
+    expected_scheme: &str,
     default_host: &str,
     default_port: u16,
 ) -> Option<(String, u16)> {
     if let Some(scheme) = req.uri().scheme_str()
-        && !scheme.eq_ignore_ascii_case("https")
+        && !scheme.eq_ignore_ascii_case(expected_scheme)
     {
         return None;
     }
-    let from_uri = req
-        .uri()
-        .authority()
-        .map(|auth| (auth.host().to_string(), auth.port_u16().unwrap_or(443)));
+    let default_scheme_port = if expected_scheme.eq_ignore_ascii_case("https") {
+        443
+    } else {
+        80
+    };
+    let from_uri = req.uri().authority().map(|auth| {
+        (
+            auth.host().to_string(),
+            auth.port_u16().unwrap_or(default_scheme_port),
+        )
+    });
     let from_host_hdr = if req.headers().contains_key(hyper::header::HOST) {
         Some(host_from_header_or_default(
             req.headers(),
             default_host,
-            443,
+            default_scheme_port,
         ))
     } else {
         None
@@ -752,18 +794,20 @@ fn extract_and_validate_h2_authority(
     }
 }
 
-/// Relays a MITM-decrypted HTTP/2 connection with concurrent multiplexed streams, streaming
-/// bodies (SSE-friendly), live Header Rewrites, and exact post-rewrite `HttpDirectAction` telemetry.
+/// Relays an HTTP/2 tunnel connection (MITM-decrypted `https` or plaintext `h2c` `http`) with
+/// concurrent multiplexed streams, streaming bodies (SSE-friendly), optional live Header Rewrites,
+/// and exact post-rewrite `HttpDirectAction` telemetry.
 #[allow(clippy::too_many_arguments)]
-pub async fn serve_http2_mitm_with_rewrites<C, U>(
+pub async fn serve_http2_tunnel_with_rewrites<C, U>(
     client_stream: C,
     upstream_stream: U,
+    scheme: &'static str,
     default_host: String,
     default_port: u16,
     conn_remote_ip: Option<String>,
     app_identities: Vec<String>,
     enforce_app_filter: bool,
-    mitm: Arc<MitmRuntime>,
+    mitm: Option<Arc<MitmRuntime>>,
     telemetry: Option<(u64, TrafficReporter)>,
     conn_cancel: CancellationToken,
 ) -> Result<(), String>
@@ -809,8 +853,9 @@ where
         &app_identities,
         enforce_app_filter,
     );
-    let mut policy_rx = mitm.subscribe_policy_changes();
-    let mitm_for_watch = Arc::clone(&mitm);
+    let mut policy_rx = mitm.as_ref().map(|m| m.subscribe_policy_changes());
+    let mitm_for_watch = mitm.clone();
+    let default_scheme_port = if scheme == "https" { 443 } else { 80 };
 
     let svc = {
         let upstream_closed_tx = upstream_closed_tx.clone();
@@ -821,16 +866,16 @@ where
             let default_host = Arc::clone(&default_host);
             let default_host_norm = Arc::clone(&default_host_norm);
             let conn_remote_ip = Arc::clone(&conn_remote_ip);
-            let mitm = Arc::clone(&mitm);
+            let mitm = mitm.clone();
             let telemetry = telemetry.clone();
             let upstream_closed_tx = upstream_closed_tx.clone();
 
             async move {
-                // Verify incoming HTTP/2 stream authority against the authenticated upstream TLS
-                // peer BEFORE user header rewrites or forwarding. Reject coalesced/misdirected
+                // Verify incoming HTTP/2 stream authority against the authenticated tunnel peer
+                // BEFORE user header rewrites or forwarding. Reject coalesced/misdirected
                 // cross-origin or cross-port requests with 421 Misdirected Request (RFC 9110).
                 let Some((req_host, req_port)) =
-                    extract_and_validate_h2_authority(&req, &default_host, default_port)
+                    extract_and_validate_h2_authority(&req, scheme, &default_host, default_port)
                 else {
                     return Ok::<_, std::convert::Infallible>(empty_status_response(
                         StatusCode::MISDIRECTED_REQUEST,
@@ -850,7 +895,8 @@ where
                     &app_identities,
                     enforce_app_filter,
                 );
-                let (https_authorized, plan) = mitm.evaluate_https_rewrite(&flow);
+                let (https_authorized, plan) =
+                    evaluate_tunnel_rewrite(mitm.as_deref(), scheme, &flow);
                 if !https_authorized {
                     let _ = upstream_closed_tx.send(true);
                 }
@@ -864,7 +910,7 @@ where
                     } else {
                         req_host.clone()
                     };
-                    let auth_str = if req_port == 443 {
+                    let auth_str = if req_port == default_scheme_port {
                         formatted_host
                     } else {
                         format!("{formatted_host}:{req_port}")
@@ -874,7 +920,7 @@ where
                         .path_and_query()
                         .map(|pq| pq.as_str())
                         .unwrap_or("/");
-                    if let Ok(full_uri) = format!("https://{auth_str}{path}").parse::<Uri>() {
+                    if let Ok(full_uri) = format!("{scheme}://{auth_str}{path}").parse::<Uri>() {
                         *req.uri_mut() = full_uri;
                     }
                 }
@@ -916,7 +962,7 @@ where
                         telemetry.as_ref(),
                         exchange_id,
                         req.method().as_str(),
-                        "https",
+                        scheme,
                         &req_host,
                         req_port,
                         path,
@@ -931,8 +977,12 @@ where
                     false
                 };
 
-                let auth_gate = https_authorized
-                    .then(|| Arc::new(LiveAuthGate::new(Arc::clone(&mitm), flow, true)));
+                let auth_gate = if scheme == "https" && https_authorized {
+                    mitm.as_ref()
+                        .map(|rt| Arc::new(LiveAuthGate::new(Arc::clone(rt), flow, true)))
+                } else {
+                    None
+                };
 
                 // Guarantees `ResponseFinished { aborted: true }` even if Hyper drops this service
                 // future upon an HTTP/2 `RST_STREAM` before upstream response headers arrive.
@@ -1063,8 +1113,17 @@ where
                 shutdown_initiated = true;
                 server_conn.as_mut().graceful_shutdown();
             }
-            changed = policy_rx.changed(), if !shutdown_initiated => {
-                if changed.is_ok() && !mitm_for_watch.should_decrypt(&conn_flow_for_watch) {
+            changed = async {
+                match policy_rx.as_mut() {
+                    Some(rx) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            }, if scheme == "https" && !shutdown_initiated && policy_rx.is_some() => {
+                if changed.is_ok()
+                    && mitm_for_watch
+                        .as_deref()
+                        .is_some_and(|rt| !rt.should_decrypt(&conn_flow_for_watch))
+                {
                     shutdown_initiated = true;
                     server_conn.as_mut().graceful_shutdown();
                 }

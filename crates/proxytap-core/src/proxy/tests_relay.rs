@@ -224,15 +224,16 @@ async fn serve_http2_mitm_handles_large_24kb_headers_and_upstream_goaway_gracefu
         }
     });
 
-    let relay_task = tokio::spawn(serve_http2_mitm_with_rewrites(
+    let relay_task = tokio::spawn(serve_http2_tunnel_with_rewrites(
         proxy_client_side,
         proxy_upstream_side,
+        "https",
         "bytedance.larkoffice.com".to_string(),
         443,
         None,
         Vec::new(),
         false,
-        mitm,
+        Some(mitm),
         None,
         CancellationToken::new(),
     ));
@@ -380,7 +381,7 @@ async fn serve_http1_tunnel_propagates_upstream_connection_close_and_revokes_htt
         None,
         Vec::new(),
         false,
-        Arc::clone(&mitm),
+        Some(Arc::clone(&mitm)),
         None,
         None,
         CancellationToken::new(),
@@ -439,7 +440,7 @@ async fn serve_http1_tunnel_propagates_upstream_connection_close_and_revokes_htt
         None,
         Vec::new(),
         false,
-        Arc::clone(&mitm),
+        Some(Arc::clone(&mitm)),
         None,
         None,
         CancellationToken::new(),
@@ -610,15 +611,16 @@ async fn serve_http2_mitm_rejects_misdirected_host_or_port_with_421_without_forw
             .await;
     });
 
-    let relay_task = tokio::spawn(serve_http2_mitm_with_rewrites(
+    let relay_task = tokio::spawn(serve_http2_tunnel_with_rewrites(
         proxy_client_side,
         proxy_upstream_side,
+        "https",
         "a.example.com".to_string(),
         8443,
         None,
         Vec::new(),
         false,
-        mitm,
+        Some(mitm),
         None,
         CancellationToken::new(),
     ));
@@ -770,15 +772,16 @@ async fn revoking_https_mitm_immediately_stops_plaintext_capture_on_h1_h2_and_in
             .await;
     });
 
-    let relay_task = tokio::spawn(serve_http2_mitm_with_rewrites(
+    let relay_task = tokio::spawn(serve_http2_tunnel_with_rewrites(
         proxy_client_side,
         proxy_upstream_side,
+        "https",
         "secret.example.com".to_string(),
         443,
         None,
         Vec::new(),
         false,
-        Arc::clone(&mitm),
+        Some(Arc::clone(&mitm)),
         Some((conn_id, rep.clone())),
         CancellationToken::new(),
     ));
@@ -842,7 +845,7 @@ async fn revoking_https_mitm_immediately_stops_plaintext_capture_on_h1_h2_and_in
         None,
         Vec::new(),
         false,
-        Arc::clone(&mitm),
+        Some(Arc::clone(&mitm)),
         Some((conn_id, rep.clone())),
         None,
         CancellationToken::new(),
@@ -964,4 +967,161 @@ async fn long_http1_request_line_over_4kb_is_still_detected_for_rewrites() {
         other => panic!("expected PlainHttp1 for 6KB request line, got {other:?}"),
     }
     writer.await.unwrap();
+}
+
+#[test]
+fn evaluate_tunnel_rewrite_fails_closed_for_https_without_mitm_runtime() {
+    let flow = build_host_flow_context("secret.example.com", None, &[], false);
+    let (https_auth, https_plan) = evaluate_tunnel_rewrite(None, "https", &flow);
+    assert!(
+        !https_auth,
+        "https tunnel with mitm=None must fail closed (unauthorized)"
+    );
+    assert!(https_plan.is_empty());
+
+    let (http_auth, http_plan) = evaluate_tunnel_rewrite(None, "http", &flow);
+    assert!(http_auth, "plaintext http recording tunnel must pass");
+    assert!(http_plan.is_empty());
+}
+
+#[tokio::test]
+async fn serve_http1_tunnel_delivers_delayed_response_to_half_closed_client() {
+    let (mut client_side, proxy_client_side) = tokio::io::duplex(64 * 1024);
+    let (proxy_upstream_side, mut server_side) = tokio::io::duplex(64 * 1024);
+
+    let server_task = tokio::spawn(async move {
+        let mut buf = [0u8; 1024];
+        let n = server_side.read(&mut buf).await.unwrap();
+        let req_text = std::str::from_utf8(&buf[..n]).unwrap();
+        assert!(req_text.starts_with("GET /delayed HTTP/1.1"));
+        // Simulate delayed upstream response arriving AFTER client sent FIN on write half.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        server_side
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhalf-closed",
+            )
+            .await
+            .unwrap();
+        let _ = server_side.shutdown().await;
+    });
+
+    let relay_task = tokio::spawn(serve_http1_tunnel_with_rewrites(
+        proxy_client_side,
+        proxy_upstream_side,
+        "http",
+        "example.com".to_string(),
+        80,
+        None,
+        Vec::new(),
+        false,
+        None,
+        None,
+        None,
+        CancellationToken::new(),
+    ));
+
+    client_side
+        .write_all(b"GET /delayed HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    // Client half-closes its write side immediately while keeping read half open.
+    client_side.shutdown().await.unwrap();
+
+    let mut resp_bytes = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        client_side.read_to_end(&mut resp_bytes),
+    )
+    .await
+    .expect("half-closed client must receive delayed response")
+    .unwrap();
+    let resp_str = std::str::from_utf8(&resp_bytes).unwrap();
+    assert!(
+        resp_str.contains("200 OK") && resp_str.ends_with("half-closed"),
+        "half-closed client response was truncated: {resp_str}"
+    );
+    let _ = relay_task.await;
+    server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn serve_http2_tunnel_captures_plaintext_h2c_without_mitm_runtime() {
+    let hub = proxytap_traffic::TrafficHub::new(proxytap_traffic::TrafficConfig::default());
+    let rep = hub.reporter();
+    let conn_id = rep.next_conn_id();
+    rep.emit(TrafficEvent::ConnOpened {
+        conn_id,
+        started_at_ms: now_unix_ms(),
+        dest_host: "h2c.example.test".to_string(),
+        dest_ip: None,
+        dest_port: 8080,
+        route: proxytap_traffic::TrafficRoute::Direct,
+        source: proxytap_traffic::TrafficSource::SystemProxy,
+        process: None,
+    });
+
+    let (client_side, proxy_client_side) = tokio::io::duplex(64 * 1024);
+    let (proxy_upstream_side, server_side) = tokio::io::duplex(64 * 1024);
+
+    let upstream_task = tokio::spawn(async move {
+        let svc = service_fn(|req: Request<Incoming>| async move {
+            assert_eq!(req.uri().path(), "/grpc.Health/Check");
+            Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from("SERVING"))))
+        });
+        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+            .serve_connection(TokioIo::new(server_side), svc)
+            .await;
+    });
+
+    let relay_task = tokio::spawn(serve_http2_tunnel_with_rewrites(
+        proxy_client_side,
+        proxy_upstream_side,
+        "http",
+        "h2c.example.test".to_string(),
+        8080,
+        None,
+        Vec::new(),
+        false,
+        None,
+        Some((conn_id, rep.clone())),
+        CancellationToken::new(),
+    ));
+
+    let (mut sender, client_conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .handshake::<_, Full<Bytes>>(TokioIo::new(client_side))
+        .await
+        .expect("h2c client handshake");
+    let client_task = tokio::spawn(client_conn);
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("http://h2c.example.test:8080/grpc.Health/Check")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = sender.send_request(req).await.expect("send h2c request");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body.as_ref(), b"SERVING");
+
+    drop(sender);
+    let _ = client_task.await;
+    let _ = relay_task.await;
+    let _ = upstream_task.await;
+
+    let mut captured = None;
+    for _ in 0..40 {
+        let snap = hub.snapshot();
+        if let Some(ex) = snap.http_exchanges.first()
+            && !ex.active
+        {
+            captured = Some(ex.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let ex = captured.expect("plaintext h2c exchange must be captured in TrafficHub");
+    assert_eq!(ex.scheme, "http");
+    assert_eq!(ex.protocol, "HTTP/2");
+    assert_eq!(ex.path, "/grpc.Health/Check");
+    assert_eq!(ex.status, Some(200));
 }
