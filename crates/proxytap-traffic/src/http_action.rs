@@ -22,6 +22,9 @@ pub enum HttpAction {
         data: Vec<u8>,
         wire_bytes: u64,
     },
+    /// Signals that the client request body stream reached EOF so deferred decompression
+    /// runs cleanly without racing HTTP/2 full-duplex `ResponseStarted` events.
+    RequestFinished { exchange_id: u64 },
     ResponseStarted {
         exchange_id: u64,
         status: u16,
@@ -58,6 +61,7 @@ impl HttpAction {
         match self {
             Self::RequestStarted { exchange_id, .. }
             | Self::RequestBodyChunk { exchange_id, .. }
+            | Self::RequestFinished { exchange_id }
             | Self::ResponseStarted { exchange_id, .. }
             | Self::ResponseBodyChunk { exchange_id, .. }
             | Self::ResponseFinished { exchange_id, .. }
@@ -69,6 +73,7 @@ impl HttpAction {
         match self {
             Self::RequestStarted { exchange_id, .. }
             | Self::RequestBodyChunk { exchange_id, .. }
+            | Self::RequestFinished { exchange_id }
             | Self::ResponseStarted { exchange_id, .. }
             | Self::ResponseBodyChunk { exchange_id, .. }
             | Self::ResponseFinished { exchange_id, .. }

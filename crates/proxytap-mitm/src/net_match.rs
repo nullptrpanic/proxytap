@@ -169,6 +169,26 @@ fn ipv6_in_cidr(net: Ipv6Addr, target: Ipv6Addr, prefix: u32) -> bool {
     (u128::from(net) & mask) == (u128::from(target) & mask)
 }
 
+/// Returns true when a single host rule token is an IP literal, CIDR block, or IP range
+/// (as opposed to `*`, empty, or a domain/wildcard hostname).
+pub fn is_ip_cidr_or_range_pattern(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return false;
+    }
+    if trimmed.contains('/') {
+        let Some((net_s, prefix_s)) = trimmed.split_once('/') else {
+            return false;
+        };
+        return strip_brackets(net_s.trim()).parse::<IpAddr>().is_ok()
+            && prefix_s.trim().parse::<u32>().is_ok();
+    }
+    if parse_ip_range(trimmed).is_some() {
+        return true;
+    }
+    strip_brackets(trimmed).parse::<IpAddr>().is_ok()
+}
+
 /// Strict `*`-only wildcard matching (case-sensitive; callers normalize case beforehand).
 pub fn wildcard_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();

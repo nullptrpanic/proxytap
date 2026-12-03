@@ -153,14 +153,27 @@ impl TrafficStore {
                         rec.dest_host = host.clone();
                     }
                 }
-                let header_cap =
-                    MAX_RETAINED_HEADERS_BYTES_PER_SIDE.min(self.config.max_total_payload_bytes);
-                let (retained_headers, req_hdr_truncated) =
+                let meta_cap =
+                    MAX_RETAINED_META_HEADER_BYTES.min(self.config.max_total_payload_bytes / 4);
+                let mut req_hdr_truncated = false;
+                let (request_content_encoding, req_enc_truncated) =
+                    join_content_encoding_headers(&headers, meta_cap);
+                if req_enc_truncated {
+                    req_hdr_truncated = true;
+                }
+                let req_enc_bytes = request_content_encoding.as_ref().map_or(0, String::len);
+                let header_cap = MAX_RETAINED_HEADERS_BYTES_PER_SIDE.min(
+                    self.config
+                        .max_total_payload_bytes
+                        .saturating_sub(req_enc_bytes),
+                );
+                let (retained_headers, retained_hdr_truncated) =
                     cap_retained_headers(headers, header_cap);
+                req_hdr_truncated |= retained_hdr_truncated;
                 let (method, _) = cap_retained_string(method, MAX_RETAINED_METHOD_BYTES);
                 let (host, _) = cap_retained_string(host, MAX_RETAINED_HOST_BYTES);
                 let (path, _) = cap_retained_string(path, MAX_RETAINED_PATH_BYTES);
-                let added_headers = header_pairs_bytes(&retained_headers);
+                let added_headers = header_pairs_bytes(&retained_headers) + req_enc_bytes;
                 let exchange = HttpExchangeSnapshot {
                     meta: HttpExchangeMeta {
                         id: exchange_id,
@@ -187,12 +200,15 @@ impl TrafficStore {
                         route,
                         source,
                         process: process.clone(),
+                        blocked: false,
                         error: None,
                     },
                     resp_wire_bytes: 0,
                     request_headers: retained_headers,
+                    request_content_encoding,
                     request_body: Vec::new(),
                     request_body_truncated: false,
+                    request_decompressed: false,
                     response_headers: Vec::new(),
                     headers_truncated: req_hdr_truncated,
                     response_body: Vec::new(),
@@ -222,17 +238,36 @@ impl TrafficStore {
                 let mut added = 0usize;
                 if let Some(ex) = self.http_exchanges.get_mut(&exchange_id) {
                     ex.req_bytes += wire_bytes;
-                    let before = ex.request_body.len();
-                    append_capped(
-                        &mut ex.request_body,
-                        &data,
-                        self.config.max_body_bytes,
-                        &mut ex.request_body_truncated,
-                    );
-                    added = ex.request_body.len().saturating_sub(before);
+                    // Guard against appending raw compressed bytes if request was already decompressed.
+                    if !ex.request_decompressed {
+                        let before = ex.request_body.len();
+                        append_capped(
+                            &mut ex.request_body,
+                            &data,
+                            self.config.max_body_bytes,
+                            &mut ex.request_body_truncated,
+                        );
+                        added = ex.request_body.len().saturating_sub(before);
+                    }
                 }
                 if added > 0 {
                     self.total_retained_payload_bytes += added;
+                    self.enforce_global_payload_budget(exchange_id);
+                }
+            }
+            HttpAction::RequestFinished { exchange_id } => {
+                let mut req_added = 0usize;
+                let mut req_removed = 0usize;
+                if let Some(ex) = self.http_exchanges.get_mut(&exchange_id) {
+                    let (ra, rr) = maybe_decompress_request_body(ex, self.config.max_body_bytes);
+                    req_added = ra;
+                    req_removed = rr;
+                }
+                self.total_retained_payload_bytes = self
+                    .total_retained_payload_bytes
+                    .saturating_add(req_added)
+                    .saturating_sub(req_removed);
+                if req_added > req_removed {
                     self.enforce_global_payload_budget(exchange_id);
                 }
             }
@@ -274,16 +309,12 @@ impl TrafficStore {
                             }
                             capped
                         });
-                    ex.content_encoding = headers
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
-                        .map(|(_, v)| {
-                            let (capped, truncated) = cap_retained_string(v.clone(), meta_cap);
-                            if truncated {
-                                ex.headers_truncated = true;
-                            }
-                            capped
-                        });
+                    let (resp_enc, resp_enc_truncated) =
+                        join_content_encoding_headers(&headers, meta_cap);
+                    if resp_enc_truncated {
+                        ex.headers_truncated = true;
+                    }
+                    ex.content_encoding = resp_enc;
                     let used_meta = meta_header_bytes(ex);
                     let header_cap = MAX_RETAINED_HEADERS_BYTES_PER_SIDE
                         .min(remaining_budget.saturating_sub(used_meta));
@@ -369,6 +400,10 @@ impl TrafficStore {
                     if sse_truncated {
                         ex.sse_truncated = true;
                     }
+                    let (req_a, req_r) =
+                        maybe_decompress_request_body(ex, self.config.max_body_bytes);
+                    added += req_a;
+                    removed += req_r;
                     if !aborted
                         && !ex.response_body.is_empty()
                         && !ex.response_body_truncated
@@ -376,22 +411,26 @@ impl TrafficStore {
                         && let Some(decompressed) =
                             decompress_body(enc, &ex.response_body, self.config.max_body_bytes)
                     {
-                        let old_len = ex.response_body.len();
-                        let new_len = decompressed.bytes.len();
-                        if new_len >= old_len {
-                            added += new_len - old_len;
-                        } else {
-                            removed += old_len - new_len;
-                        }
-                        ex.resp_bytes = new_len as u64;
-                        ex.response_body = decompressed.bytes;
-                        ex.response_decompressed = true;
-                        if decompressed.truncated {
+                        if decompressed.bytes.is_empty() && decompressed.truncated {
                             ex.response_body_truncated = true;
-                        }
-                        if ex.kind == HttpKind::Sse && ex.sse_events.is_empty() {
-                            reparse_compressed_sse =
-                                Some((ex.started_at_ms, ex.response_body.clone()));
+                        } else {
+                            let old_len = ex.response_body.len();
+                            let new_len = decompressed.bytes.len();
+                            if new_len >= old_len {
+                                added += new_len - old_len;
+                            } else {
+                                removed += old_len - new_len;
+                            }
+                            ex.resp_bytes = new_len as u64;
+                            ex.response_body = decompressed.bytes;
+                            ex.response_decompressed = true;
+                            if decompressed.truncated {
+                                ex.response_body_truncated = true;
+                            }
+                            if ex.kind == HttpKind::Sse && ex.sse_events.is_empty() {
+                                reparse_compressed_sse =
+                                    Some((ex.started_at_ms, ex.response_body.clone()));
+                            }
                         }
                     }
                 }
@@ -489,5 +528,67 @@ impl TrafficStore {
             ex.sse_events.push(evt);
         }
         added
+    }
+}
+
+/// Collects all `Content-Encoding` header lines in wire order (RFC 9110 §5.3) joined with `", "`.
+/// Returns `(None, true)` if the joined value exceeds `meta_cap` so downstream decompression
+/// never attempts to decode a body using a truncated encoding chain.
+fn join_content_encoding_headers(
+    headers: &[(String, String)],
+    meta_cap: usize,
+) -> (Option<String>, bool) {
+    let mut joined = String::new();
+    for (k, v) in headers {
+        if !k.eq_ignore_ascii_case("content-encoding") {
+            continue;
+        }
+        let trimmed = v.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !joined.is_empty() {
+            joined.push_str(", ");
+        }
+        joined.push_str(trimmed);
+        if joined.len() > meta_cap {
+            return (None, true);
+        }
+    }
+    if joined.is_empty() {
+        (None, false)
+    } else {
+        (Some(joined), false)
+    }
+}
+
+fn maybe_decompress_request_body(
+    ex: &mut HttpExchangeSnapshot,
+    max_body_bytes: usize,
+) -> (usize, usize) {
+    if ex.request_decompressed || ex.request_body.is_empty() || ex.request_body_truncated {
+        return (0, 0);
+    }
+    let Some(enc) = ex.request_content_encoding.as_deref() else {
+        return (0, 0);
+    };
+    let Some(decompressed) = decompress_body(enc, &ex.request_body, max_body_bytes) else {
+        return (0, 0);
+    };
+    if decompressed.bytes.is_empty() && decompressed.truncated {
+        ex.request_body_truncated = true;
+        return (0, 0);
+    }
+    let old_len = ex.request_body.len();
+    let new_len = decompressed.bytes.len();
+    ex.request_body = decompressed.bytes;
+    ex.request_decompressed = true;
+    if decompressed.truncated {
+        ex.request_body_truncated = true;
+    }
+    if new_len >= old_len {
+        (new_len - old_len, 0)
+    } else {
+        (0, old_len - new_len)
     }
 }

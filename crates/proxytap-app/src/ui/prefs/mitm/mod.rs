@@ -3,18 +3,21 @@ mod rules;
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::time::Duration;
 
 use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::hover_card::HoverCard;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use proxytap_i18n::{t, tf};
 use proxytap_mitm::{
-    CaInfo, CaTrustStatus, HeaderRewriteAction, HeaderRewriteOp, HeaderRewritePlan,
-    HeaderRewriteTarget, HeaderValidationError, MitmConfig, MitmFlowContext, MitmMatchOrigin,
-    MitmMatchResult, MitmRule, MitmRuleAction, compute_wildcard_cert_plan, evaluate_header_rewrite,
-    evaluate_mitm, validate_header_action,
+    CaInfo, CaTrustStatus, HeaderRewriteAction, HeaderRewriteOp, HeaderRewriteTarget,
+    HeaderValidationError, HttpRequestPolicy, JsonBodyRewriteAction, JsonPathError, JsonRewriteOp,
+    MitmConfig, MitmFlowContext, MitmMatchOrigin, MitmMatchResult, MitmRule, MitmRuleAction,
+    UrlRewriteRule, UrlRuleAction, UrlScheme, compute_wildcard_cert_plan, evaluate_mitm,
+    evaluate_request_policy, validate_header_action, validate_json_action,
 };
 use proxytap_transparent::{HostTokenKind, classify_host_token, validate_app_token};
 use proxytap_tray::config::AppLanguage;
@@ -36,59 +39,130 @@ pub enum MitmSubTab {
     Ca,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UrlRewriteSubTab {
+    ReqHeader,
+    RespHeader,
+    ReqJson,
+    RespJson,
+}
+
+pub(super) struct UrlRuleInputs {
+    pub host: Entity<InputState>,
+    pub path: Entity<InputState>,
+    pub _subs: Vec<Subscription>,
+}
+
 pub(super) struct RewriteActionInputs {
     pub name: Entity<InputState>,
     pub value: Entity<InputState>,
     pub _subs: Vec<Subscription>,
 }
 
-#[derive(Debug, Clone)]
-pub struct MitmRuleDraft {
-    pub id: String,
-    pub name: String,
-    pub enabled: bool,
-    pub apps: Vec<String>,
-    pub hosts: Vec<String>,
-    pub action: MitmRuleAction,
-    pub header_rewrites: Vec<HeaderRewriteAction>,
+pub(super) struct JsonActionInputs {
+    pub path: Entity<InputState>,
+    pub value: Entity<InputState>,
+    pub _subs: Vec<Subscription>,
 }
 
-impl MitmRuleDraft {
-    pub fn from_model(rule: MitmRule) -> Self {
+#[derive(Debug, Clone)]
+pub struct UrlRuleDraft {
+    pub id: String,
+    pub enabled: bool,
+    pub scheme: UrlScheme,
+    pub host: String,
+    pub path: String,
+    pub action: UrlRuleAction,
+    pub header_rewrites: Vec<HeaderRewriteAction>,
+    pub json_rewrites: Vec<JsonBodyRewriteAction>,
+    pub expanded: bool,
+    pub active_tab: UrlRewriteSubTab,
+}
+
+impl UrlRuleDraft {
+    pub fn from_model(rule: UrlRewriteRule, expanded: bool) -> Self {
+        let active_tab = if rule
+            .header_rewrites
+            .iter()
+            .any(|a| a.target == HeaderRewriteTarget::Request)
+        {
+            UrlRewriteSubTab::ReqHeader
+        } else if rule
+            .header_rewrites
+            .iter()
+            .any(|a| a.target == HeaderRewriteTarget::Response)
+        {
+            UrlRewriteSubTab::RespHeader
+        } else if rule
+            .json_rewrites
+            .iter()
+            .any(|a| a.target == HeaderRewriteTarget::Request)
+        {
+            UrlRewriteSubTab::ReqJson
+        } else if rule
+            .json_rewrites
+            .iter()
+            .any(|a| a.target == HeaderRewriteTarget::Response)
+        {
+            UrlRewriteSubTab::RespJson
+        } else {
+            UrlRewriteSubTab::ReqHeader
+        };
         Self {
             id: rule.id,
-            name: rule.name,
             enabled: rule.enabled,
-            apps: chips_from_model_tokens(rule.apps),
-            hosts: chips_from_model_tokens(rule.hosts),
+            scheme: rule.scheme,
+            host: rule.host,
+            path: rule.path,
             action: rule.action,
             header_rewrites: rule.header_rewrites,
+            json_rewrites: rule.json_rewrites,
+            expanded,
+            active_tab,
         }
     }
 
-    pub fn display_name(&self, lang: AppLanguage) -> String {
-        let trimmed = self.name.trim();
-        if trimmed.is_empty() {
-            t!(lang, "prefs.mitm.untitled_rule").to_string()
+    pub fn formatted_url(&self) -> String {
+        let host = self.host.trim();
+        let path = self.path.trim();
+        let path_display = if path.is_empty() {
+            if host.is_empty() {
+                String::new()
+            } else {
+                "/".to_string()
+            }
+        } else if path == "*" {
+            "/*".to_string()
+        } else if path.starts_with('/') {
+            path.to_string()
         } else {
-            trimmed.to_string()
-        }
+            format!("/{path}")
+        };
+        format!("{}://{}{}", self.scheme.as_str(), host, path_display)
     }
 
     pub fn active_rewrite_count(&self) -> usize {
+        if self.action == UrlRuleAction::Block {
+            return 0;
+        }
         self.header_rewrites
             .iter()
             .filter(|a| a.is_active_and_valid())
             .count()
+            + self
+                .json_rewrites
+                .iter()
+                .filter(|a| a.is_active_and_valid())
+                .count()
     }
 
-    pub fn to_model(&self, lang: AppLanguage) -> MitmRule {
-        MitmRule {
+    pub fn to_model(&self) -> UrlRewriteRule {
+        UrlRewriteRule {
             id: self.id.clone(),
-            name: self.display_name(lang),
             enabled: self.enabled,
-            apps: model_tokens_from_chips(&self.apps),
-            hosts: model_tokens_from_chips(&self.hosts),
+            scheme: self.scheme,
+            host: self.host.trim().to_string(),
+            path: self.path.trim().to_string(),
             action: self.action,
             header_rewrites: self
                 .header_rewrites
@@ -102,6 +176,112 @@ impl MitmRuleDraft {
                     value: a.value.clone(),
                 })
                 .collect(),
+            json_rewrites: self
+                .json_rewrites
+                .iter()
+                .map(|a| JsonBodyRewriteAction {
+                    id: a.id.clone(),
+                    enabled: a.enabled,
+                    target: a.target,
+                    op: a.op,
+                    path: a.path.trim().to_string(),
+                    value: a.value.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MitmRuleDraft {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub apps: Vec<String>,
+    pub action: MitmRuleAction,
+    pub url_rules: Vec<UrlRuleDraft>,
+}
+
+impl MitmRuleDraft {
+    pub fn from_model(rule: MitmRule) -> Self {
+        let effective = rule.effective_url_rules().into_owned();
+        let url_rules = if effective.is_empty() {
+            vec![UrlRuleDraft::from_model(
+                UrlRewriteRule {
+                    id: format!("url-{}", Uuid::new_v4()),
+                    enabled: true,
+                    scheme: UrlScheme::Any,
+                    host: "*".to_string(),
+                    path: "/*".to_string(),
+                    action: UrlRuleAction::Rewrite,
+                    header_rewrites: Vec::new(),
+                    json_rewrites: Vec::new(),
+                },
+                true,
+            )]
+        } else {
+            effective
+                .into_iter()
+                .enumerate()
+                .map(|(idx, u)| UrlRuleDraft::from_model(u, idx == 0))
+                .collect()
+        };
+        Self {
+            id: rule.id,
+            name: rule.name,
+            enabled: rule.enabled,
+            apps: chips_from_model_tokens(rule.apps),
+            action: rule.action,
+            url_rules,
+        }
+    }
+
+    pub fn display_name(&self, lang: AppLanguage) -> String {
+        let trimmed = self.name.trim();
+        if trimmed.is_empty() {
+            t!(lang, "prefs.mitm.untitled_rule").to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    pub fn active_rewrite_count(&self) -> usize {
+        self.url_rules
+            .iter()
+            .filter(|u| u.enabled)
+            .map(UrlRuleDraft::active_rewrite_count)
+            .sum()
+    }
+
+    pub fn active_block_count(&self) -> usize {
+        self.url_rules
+            .iter()
+            .filter(|u| u.enabled && u.action == UrlRuleAction::Block)
+            .count()
+    }
+
+    pub fn url_summary(&self) -> String {
+        if self.url_rules.is_empty() {
+            return "*".to_string();
+        }
+        let first = self.url_rules[0].formatted_url();
+        if self.url_rules.len() == 1 {
+            first
+        } else {
+            format!("{first} +{}", self.url_rules.len() - 1)
+        }
+    }
+
+    pub fn to_model(&self, lang: AppLanguage) -> MitmRule {
+        MitmRule {
+            id: self.id.clone(),
+            name: self.display_name(lang),
+            enabled: self.enabled,
+            apps: model_tokens_from_chips(&self.apps),
+            hosts: Vec::new(),
+            action: self.action,
+            url_rules: self.url_rules.iter().map(UrlRuleDraft::to_model).collect(),
+            header_rewrites: Vec::new(),
         }
     }
 }
@@ -110,7 +290,7 @@ pub(super) struct MitmRuleSimulation {
     pub(super) is_plain_http: bool,
     pub(super) mitm: MitmMatchResult,
     pub(super) cert_cn: Option<String>,
-    pub(super) rewrite: HeaderRewritePlan,
+    pub(super) policy: HttpRequestPolicy,
 }
 
 pub(super) struct MitmPrefsState {
@@ -123,9 +303,10 @@ pub(super) struct MitmPrefsState {
     pub(super) test_app_input: Entity<InputState>,
     pub(super) test_host_input: Entity<InputState>,
     pub(super) rule_name_input: Entity<InputState>,
-    pub(super) rule_hosts_input: Entity<InputState>,
     pub(super) rule_apps_input: Entity<InputState>,
-    pub(super) rewrite_inputs: HashMap<String, RewriteActionInputs>,
+    pub(super) url_inputs: HashMap<String, UrlRuleInputs>,
+    pub(super) rewrite_inputs: HashMap<(String, String), RewriteActionInputs>,
+    pub(super) json_inputs: HashMap<(String, String), JsonActionInputs>,
     pub(super) ca_info: Option<CaInfo>,
     pub(super) ca_busy: bool,
     pub(super) syncing_inputs: bool,
@@ -151,16 +332,12 @@ impl MitmPrefsState {
         let test_host_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx)
                 .placeholder(t!(initial_lang, "prefs.mitm.placeholder.test_target"));
-            s.set_value("http://www.baidu.com", window, cx);
+            s.set_value("https://www.baidu.com/", window, cx);
             s
         });
         let rule_name_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(t!(initial_lang, "prefs.mitm.placeholder.rule_name"))
-        });
-        let rule_hosts_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(t!(initial_lang, "prefs.mitm.placeholder.rule_hosts"))
         });
         let rule_apps_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -196,14 +373,6 @@ impl MitmPrefsState {
             },
         ));
         subscriptions.push(subscribe_tag_input(
-            &rule_hosts_input,
-            window,
-            cx,
-            |this| this.mitm.syncing_inputs,
-            |this, v| this.mitm.syncing_inputs = v,
-            |this| this.selected_mitm_rule_mut().map(|r| &mut r.hosts),
-        ));
-        subscriptions.push(subscribe_tag_input(
             &rule_apps_input,
             window,
             cx,
@@ -222,9 +391,10 @@ impl MitmPrefsState {
             test_app_input,
             test_host_input,
             rule_name_input,
-            rule_hosts_input,
             rule_apps_input,
+            url_inputs: HashMap::new(),
             rewrite_inputs: HashMap::new(),
+            json_inputs: HashMap::new(),
             ca_info: None,
             ca_busy: false,
             syncing_inputs: false,
@@ -256,16 +426,39 @@ impl PrefsView {
         cx: &mut Context<Self>,
     ) {
         let pending_name = self.mitm.rule_name_input.read(cx).value().to_string();
-        let pending_hosts = self.mitm.rule_hosts_input.read(cx).value().to_string();
         let pending_apps = self.mitm.rule_apps_input.read(cx).value().to_string();
-        let rewrite_vals: Vec<(String, String, String)> = self
+        let url_vals: Vec<(String, String, String)> = self
+            .mitm
+            .url_inputs
+            .iter()
+            .map(|(uid, inp)| {
+                (
+                    uid.clone(),
+                    inp.host.read(cx).value().to_string(),
+                    inp.path.read(cx).value().to_string(),
+                )
+            })
+            .collect();
+        let rewrite_vals: Vec<((String, String), String, String)> = self
             .mitm
             .rewrite_inputs
             .iter()
-            .map(|(aid, inp)| {
+            .map(|(key, inp)| {
                 (
-                    aid.clone(),
+                    key.clone(),
                     inp.name.read(cx).value().to_string(),
+                    inp.value.read(cx).value().to_string(),
+                )
+            })
+            .collect();
+        let json_vals: Vec<((String, String), String, String)> = self
+            .mitm
+            .json_inputs
+            .iter()
+            .map(|(key, inp)| {
+                (
+                    key.clone(),
+                    inp.path.read(cx).value().to_string(),
                     inp.value.read(cx).value().to_string(),
                 )
             })
@@ -275,23 +468,33 @@ impl PrefsView {
             && let Some(rule) = self.mitm.rules.get_mut(idx)
         {
             rule.name = pending_name;
-            commit_tag_tokens(&mut rule.hosts, &pending_hosts);
             commit_tag_tokens(&mut rule.apps, &pending_apps);
-            for (aid, hname, hval) in rewrite_vals {
-                if let Some(act) = rule.header_rewrites.iter_mut().find(|a| a.id == aid) {
+            for (uid, host, path) in url_vals {
+                if let Some(u) = rule.url_rules.iter_mut().find(|u| u.id == uid) {
+                    u.host = host;
+                    u.path = path;
+                }
+            }
+            for ((uid, aid), hname, hval) in rewrite_vals {
+                if let Some(u) = rule.url_rules.iter_mut().find(|u| u.id == uid)
+                    && let Some(act) = u.header_rewrites.iter_mut().find(|a| a.id == aid)
+                {
                     act.name = hname;
                     act.value = hval;
+                }
+            }
+            for ((uid, jid), jpath, jval) in json_vals {
+                if let Some(u) = rule.url_rules.iter_mut().find(|u| u.id == uid)
+                    && let Some(act) = u.json_rewrites.iter_mut().find(|a| a.id == jid)
+                {
+                    act.path = jpath;
+                    act.value = jval;
                 }
             }
         }
 
         let prev = self.mitm.syncing_inputs;
         self.mitm.syncing_inputs = true;
-        if !pending_hosts.is_empty() {
-            self.mitm
-                .rule_hosts_input
-                .update(cx, |s, cx| s.set_value("", window, cx));
-        }
         if !pending_apps.is_empty() {
             self.mitm
                 .rule_apps_input
@@ -300,96 +503,320 @@ impl PrefsView {
         self.mitm.syncing_inputs = prev;
     }
 
-    fn sync_selected_mitm_rewrite_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn sync_selected_mitm_url_inputs(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let lang = self.language;
-        let actions: Vec<HeaderRewriteAction> = self
+        let url_rules: Vec<UrlRuleDraft> = self
             .selected_mitm_rule_index()
             .and_then(|i| self.mitm.rules.get(i))
-            .map(|r| r.header_rewrites.clone())
+            .map(|r| r.url_rules.clone())
             .unwrap_or_default();
 
-        let keep_ids: HashSet<&str> = actions.iter().map(|a| a.id.as_str()).collect();
+        let keep_url_ids: HashSet<&str> = url_rules.iter().map(|u| u.id.as_str()).collect();
+        self.mitm
+            .url_inputs
+            .retain(|id, _| keep_url_ids.contains(id.as_str()));
+
+        let keep_hdr_ids: HashSet<(&str, &str)> = url_rules
+            .iter()
+            .flat_map(|u| {
+                u.header_rewrites
+                    .iter()
+                    .map(move |a| (u.id.as_str(), a.id.as_str()))
+            })
+            .collect();
         self.mitm
             .rewrite_inputs
-            .retain(|id, _| keep_ids.contains(id.as_str()));
+            .retain(|(uid, aid), _| keep_hdr_ids.contains(&(uid.as_str(), aid.as_str())));
+
+        let keep_json_ids: HashSet<(&str, &str)> = url_rules
+            .iter()
+            .flat_map(|u| {
+                u.json_rewrites
+                    .iter()
+                    .map(move |a| (u.id.as_str(), a.id.as_str()))
+            })
+            .collect();
+        self.mitm
+            .json_inputs
+            .retain(|(uid, jid), _| keep_json_ids.contains(&(uid.as_str(), jid.as_str())));
 
         let prev = self.mitm.syncing_inputs;
         self.mitm.syncing_inputs = true;
-        for act in actions {
-            if self.mitm.rewrite_inputs.contains_key(&act.id) {
-                continue;
+
+        for u in url_rules {
+            if !self.mitm.url_inputs.contains_key(&u.id) {
+                let init_host = u.host.clone();
+                let init_path = u.path.clone();
+                let host_input = cx.new(|cx| {
+                    let mut s = InputState::new(window, cx)
+                        .placeholder(t!(lang, "prefs.mitm.rules.placeholder_host"));
+                    s.set_value(init_host, window, cx);
+                    s
+                });
+                let path_input = cx.new(|cx| {
+                    let mut s = InputState::new(window, cx)
+                        .placeholder(t!(lang, "prefs.mitm.rules.placeholder_path"));
+                    s.set_value(init_path, window, cx);
+                    s
+                });
+
+                let uid_host = u.id.clone();
+                let sub_host = cx.subscribe_in(
+                    &host_input,
+                    window,
+                    move |this, input, event: &InputEvent, _window, cx| {
+                        if matches!(event, InputEvent::Change) && !this.mitm.syncing_inputs {
+                            let val = input.read(cx).value().to_string();
+                            if let Some(rule) = this.selected_mitm_rule_mut()
+                                && let Some(ur) =
+                                    rule.url_rules.iter_mut().find(|x| x.id == uid_host)
+                            {
+                                ur.host = val;
+                                cx.notify();
+                            }
+                        }
+                    },
+                );
+                let uid_path = u.id.clone();
+                let sub_path = cx.subscribe_in(
+                    &path_input,
+                    window,
+                    move |this, input, event: &InputEvent, _window, cx| {
+                        if matches!(event, InputEvent::Change) && !this.mitm.syncing_inputs {
+                            let val = input.read(cx).value().to_string();
+                            if let Some(rule) = this.selected_mitm_rule_mut()
+                                && let Some(ur) =
+                                    rule.url_rules.iter_mut().find(|x| x.id == uid_path)
+                            {
+                                ur.path = val;
+                                cx.notify();
+                            }
+                        }
+                    },
+                );
+                self.mitm.url_inputs.insert(
+                    u.id.clone(),
+                    UrlRuleInputs {
+                        host: host_input,
+                        path: path_input,
+                        _subs: vec![sub_host, sub_path],
+                    },
+                );
             }
-            let init_name = act.name.clone();
-            let init_val = act.value.clone();
-            let val_ph = rewrite_value_placeholder(act.op, lang);
-            let name_input = cx.new(|cx| {
-                let mut s = InputState::new(window, cx)
-                    .placeholder(t!(lang, "prefs.mitm.placeholder.header_name"));
-                s.set_value(init_name, window, cx);
-                s
-            });
-            let value_input = cx.new(|cx| {
-                let mut s = InputState::new(window, cx).placeholder(val_ph);
-                s.set_value(init_val, window, cx);
-                s
-            });
 
-            let aid_name = act.id.clone();
-            let sub_name = cx.subscribe_in(
-                &name_input,
-                window,
-                move |this, input, event: &InputEvent, _window, cx| {
-                    if matches!(event, InputEvent::Change) && !this.mitm.syncing_inputs {
-                        let val = input.read(cx).value().to_string();
-                        if let Some(rule) = this.selected_mitm_rule_mut()
-                            && let Some(a) =
-                                rule.header_rewrites.iter_mut().find(|a| a.id == aid_name)
-                        {
-                            a.name = val;
-                            cx.notify();
+            for act in u.header_rewrites {
+                let key = (u.id.clone(), act.id.clone());
+                if self.mitm.rewrite_inputs.contains_key(&key) {
+                    continue;
+                }
+                let init_name = act.name.clone();
+                let init_val = act.value.clone();
+                let val_ph = rewrite_value_placeholder(act.op, lang);
+                let name_input = cx.new(|cx| {
+                    let mut s = InputState::new(window, cx)
+                        .placeholder(t!(lang, "prefs.mitm.placeholder.header_name"));
+                    s.set_value(init_name, window, cx);
+                    s
+                });
+                let value_input = cx.new(|cx| {
+                    let mut s = InputState::new(window, cx).placeholder(val_ph);
+                    s.set_value(init_val, window, cx);
+                    s
+                });
+
+                let uid_name = u.id.clone();
+                let aid_name = act.id.clone();
+                let sub_name = cx.subscribe_in(
+                    &name_input,
+                    window,
+                    move |this, input, event: &InputEvent, _window, cx| {
+                        if matches!(event, InputEvent::Change) && !this.mitm.syncing_inputs {
+                            let val = input.read(cx).value().to_string();
+                            if let Some(rule) = this.selected_mitm_rule_mut()
+                                && let Some(ur) =
+                                    rule.url_rules.iter_mut().find(|ur| ur.id == uid_name)
+                                && let Some(a) =
+                                    ur.header_rewrites.iter_mut().find(|a| a.id == aid_name)
+                            {
+                                a.name = val;
+                                cx.notify();
+                            }
                         }
-                    }
-                },
-            );
-
-            let aid_val = act.id.clone();
-            let sub_val = cx.subscribe_in(
-                &value_input,
-                window,
-                move |this, input, event: &InputEvent, _window, cx| {
-                    if matches!(event, InputEvent::Change) && !this.mitm.syncing_inputs {
-                        let val = input.read(cx).value().to_string();
-                        if let Some(rule) = this.selected_mitm_rule_mut()
-                            && let Some(a) =
-                                rule.header_rewrites.iter_mut().find(|a| a.id == aid_val)
-                        {
-                            a.value = val;
-                            cx.notify();
+                    },
+                );
+                let uid_val = u.id.clone();
+                let aid_val = act.id.clone();
+                let sub_val = cx.subscribe_in(
+                    &value_input,
+                    window,
+                    move |this, input, event: &InputEvent, _window, cx| {
+                        if matches!(event, InputEvent::Change) && !this.mitm.syncing_inputs {
+                            let val = input.read(cx).value().to_string();
+                            if let Some(rule) = this.selected_mitm_rule_mut()
+                                && let Some(ur) =
+                                    rule.url_rules.iter_mut().find(|ur| ur.id == uid_val)
+                                && let Some(a) =
+                                    ur.header_rewrites.iter_mut().find(|a| a.id == aid_val)
+                            {
+                                a.value = val;
+                                cx.notify();
+                            }
                         }
-                    }
-                },
-            );
+                    },
+                );
 
-            self.mitm.rewrite_inputs.insert(
-                act.id,
-                RewriteActionInputs {
-                    name: name_input,
-                    value: value_input,
-                    _subs: vec![sub_name, sub_val],
-                },
-            );
+                self.mitm.rewrite_inputs.insert(
+                    key,
+                    RewriteActionInputs {
+                        name: name_input,
+                        value: value_input,
+                        _subs: vec![sub_name, sub_val],
+                    },
+                );
+            }
+
+            for jact in u.json_rewrites {
+                let key = (u.id.clone(), jact.id.clone());
+                if self.mitm.json_inputs.contains_key(&key) {
+                    continue;
+                }
+                let init_path = jact.path.clone();
+                let init_val = jact.value.clone();
+                let val_ph = json_value_placeholder(jact.op, lang);
+                let path_input = cx.new(|cx| {
+                    let mut s = InputState::new(window, cx)
+                        .placeholder(t!(lang, "prefs.mitm.json.placeholder_path"));
+                    s.set_value(init_path, window, cx);
+                    s
+                });
+                let value_input = cx.new(|cx| {
+                    let mut s = InputState::new(window, cx).placeholder(val_ph);
+                    s.set_value(init_val, window, cx);
+                    s
+                });
+
+                let uid_jpath = u.id.clone();
+                let jid_path = jact.id.clone();
+                let sub_path = cx.subscribe_in(
+                    &path_input,
+                    window,
+                    move |this, input, event: &InputEvent, _window, cx| {
+                        if matches!(event, InputEvent::Change) && !this.mitm.syncing_inputs {
+                            let val = input.read(cx).value().to_string();
+                            if let Some(rule) = this.selected_mitm_rule_mut()
+                                && let Some(ur) =
+                                    rule.url_rules.iter_mut().find(|ur| ur.id == uid_jpath)
+                                && let Some(a) =
+                                    ur.json_rewrites.iter_mut().find(|a| a.id == jid_path)
+                            {
+                                a.path = val;
+                                cx.notify();
+                            }
+                        }
+                    },
+                );
+                let uid_jval = u.id.clone();
+                let jid_val = jact.id.clone();
+                let sub_val = cx.subscribe_in(
+                    &value_input,
+                    window,
+                    move |this, input, event: &InputEvent, _window, cx| {
+                        if matches!(event, InputEvent::Change) && !this.mitm.syncing_inputs {
+                            let val = input.read(cx).value().to_string();
+                            if let Some(rule) = this.selected_mitm_rule_mut()
+                                && let Some(ur) =
+                                    rule.url_rules.iter_mut().find(|ur| ur.id == uid_jval)
+                                && let Some(a) =
+                                    ur.json_rewrites.iter_mut().find(|a| a.id == jid_val)
+                            {
+                                a.value = val;
+                                cx.notify();
+                            }
+                        }
+                    },
+                );
+
+                self.mitm.json_inputs.insert(
+                    key,
+                    JsonActionInputs {
+                        path: path_input,
+                        value: value_input,
+                        _subs: vec![sub_path, sub_val],
+                    },
+                );
+            }
         }
+
         self.mitm.syncing_inputs = prev;
     }
 
-    fn add_mitm_rewrite_action(
+    pub(super) fn add_url_rule_to_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(rule) = self.selected_mitm_rule_mut() {
+            rule.url_rules.push(UrlRuleDraft {
+                id: format!("url-{}", Uuid::new_v4()),
+                enabled: true,
+                scheme: UrlScheme::Any,
+                host: String::new(),
+                path: String::new(),
+                action: UrlRuleAction::Rewrite,
+                header_rewrites: Vec::new(),
+                json_rewrites: Vec::new(),
+                expanded: true,
+                active_tab: UrlRewriteSubTab::ReqHeader,
+            });
+            self.sync_selected_mitm_url_inputs(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn remove_url_rule_from_selected(
         &mut self,
-        target: HeaderRewriteTarget,
+        url_rule_id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(rule) = self.selected_mitm_rule_mut() {
-            rule.header_rewrites.push(HeaderRewriteAction {
+            if rule.url_rules.len() <= 1 {
+                return;
+            }
+            rule.url_rules.retain(|u| u.id != url_rule_id);
+            self.sync_selected_mitm_url_inputs(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn move_url_rule_in_selected(
+        &mut self,
+        url_rule_id: &str,
+        delta: isize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(rule) = self.selected_mitm_rule_mut()
+            && let Some(idx) = rule.url_rules.iter().position(|u| u.id == url_rule_id)
+        {
+            let target = idx as isize + delta;
+            if target >= 0 && (target as usize) < rule.url_rules.len() {
+                rule.url_rules.swap(idx, target as usize);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn add_header_rewrite_to_url_rule(
+        &mut self,
+        url_rule_id: &str,
+        target: HeaderRewriteTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(rule) = self.selected_mitm_rule_mut()
+            && let Some(ur) = rule.url_rules.iter_mut().find(|u| u.id == url_rule_id)
+        {
+            ur.header_rewrites.push(HeaderRewriteAction {
                 id: format!("rw-{}", Uuid::new_v4()),
                 enabled: true,
                 target,
@@ -397,20 +824,62 @@ impl PrefsView {
                 name: String::new(),
                 value: String::new(),
             });
-            self.sync_selected_mitm_rewrite_inputs(window, cx);
+            self.sync_selected_mitm_url_inputs(window, cx);
             cx.notify();
         }
     }
 
-    fn remove_mitm_rewrite_action(
+    pub(super) fn remove_header_rewrite_action(
         &mut self,
-        action_id: String,
+        url_rule_id: &str,
+        action_id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(rule) = self.selected_mitm_rule_mut() {
-            rule.header_rewrites.retain(|a| a.id != action_id);
-            self.sync_selected_mitm_rewrite_inputs(window, cx);
+        if let Some(rule) = self.selected_mitm_rule_mut()
+            && let Some(ur) = rule.url_rules.iter_mut().find(|u| u.id == url_rule_id)
+        {
+            ur.header_rewrites.retain(|a| a.id != action_id);
+            self.sync_selected_mitm_url_inputs(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn add_json_rewrite_to_url_rule(
+        &mut self,
+        url_rule_id: &str,
+        target: HeaderRewriteTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(rule) = self.selected_mitm_rule_mut()
+            && let Some(ur) = rule.url_rules.iter_mut().find(|u| u.id == url_rule_id)
+        {
+            ur.json_rewrites.push(JsonBodyRewriteAction {
+                id: format!("jr-{}", Uuid::new_v4()),
+                enabled: true,
+                target,
+                op: JsonRewriteOp::Edit,
+                path: String::new(),
+                value: String::new(),
+            });
+            self.sync_selected_mitm_url_inputs(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn remove_json_rewrite_action(
+        &mut self,
+        url_rule_id: &str,
+        action_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(rule) = self.selected_mitm_rule_mut()
+            && let Some(ur) = rule.url_rules.iter_mut().find(|u| u.id == url_rule_id)
+        {
+            ur.json_rewrites.retain(|a| a.id != action_id);
+            self.sync_selected_mitm_url_inputs(window, cx);
             cx.notify();
         }
     }
@@ -432,16 +901,15 @@ impl PrefsView {
                 .rule_name_input
                 .update(cx, |s, cx| s.set_value(rule.name, window, cx));
             self.mitm
-                .rule_hosts_input
-                .update(cx, |s, cx| s.set_value("", window, cx));
-            self.mitm
                 .rule_apps_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
         }
 
         self.mitm.syncing_inputs = prev;
+        self.mitm.url_inputs.clear();
         self.mitm.rewrite_inputs.clear();
-        self.sync_selected_mitm_rewrite_inputs(window, cx);
+        self.mitm.json_inputs.clear();
+        self.sync_selected_mitm_url_inputs(window, cx);
     }
 
     fn select_mitm_rule(&mut self, rule_id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -460,14 +928,16 @@ impl PrefsView {
         let num = self.mitm.rules.len() + 1;
         let id = format!("mitm-{}", Uuid::new_v4());
         let name = tf!(lang, "prefs.mitm.new_rule_name", num = num);
-        // Insert before a trailing catch-all (`*` or empty hosts) rule if one exists so new rules take effect immediately.
+        // Insert before a trailing catch-all (`*` host + `/*` path + empty apps) card if present.
         let insert_idx = self
             .mitm
             .rules
             .last()
             .filter(|last| {
-                (last.hosts.is_empty() || (last.hosts.len() == 1 && last.hosts[0].trim() == "*"))
-                    && last.apps.is_empty()
+                last.apps.is_empty()
+                    && last.url_rules.len() == 1
+                    && last.url_rules[0].host.trim() == "*"
+                    && matches!(last.url_rules[0].path.trim(), "*" | "/*")
             })
             .map(|_| self.mitm.rules.len() - 1)
             .unwrap_or(self.mitm.rules.len());
@@ -478,9 +948,19 @@ impl PrefsView {
                 name,
                 enabled: true,
                 apps: Vec::new(),
-                hosts: vec!["*.example.com".to_string()],
                 action: MitmRuleAction::Decrypt,
-                header_rewrites: Vec::new(),
+                url_rules: vec![UrlRuleDraft {
+                    id: format!("url-{}", Uuid::new_v4()),
+                    enabled: true,
+                    scheme: UrlScheme::Any,
+                    host: "*.example.com".to_string(),
+                    path: "/*".to_string(),
+                    action: UrlRuleAction::Rewrite,
+                    header_rewrites: Vec::new(),
+                    json_rewrites: Vec::new(),
+                    expanded: true,
+                    active_tab: UrlRewriteSubTab::ReqHeader,
+                }],
             },
         );
         self.mitm.selected_rule_id = Some(id);
@@ -558,7 +1038,19 @@ impl PrefsView {
                     ));
                 }
             }
-            for host_tok in &rule.hosts {
+            for u in &rule.url_rules {
+                let host_tok = u.host.trim();
+                if host_tok.is_empty() {
+                    if u.enabled {
+                        return Err(tf!(
+                            lang,
+                            "prefs.mitm.err.rule_url_host_empty",
+                            num = idx + 1,
+                            label = label
+                        ));
+                    }
+                    continue;
+                }
                 if let Some(kind) = classify_host_token(host_tok)
                     && !kind.is_valid()
                 {
@@ -572,13 +1064,31 @@ impl PrefsView {
                         reason = reason
                     ));
                 }
-            }
-            for action in &rule.header_rewrites {
-                if !action.enabled {
+                if !u.enabled || u.action == UrlRuleAction::Block {
                     continue;
                 }
-                if let Err(err) = validate_header_action(action) {
-                    return Err(format_header_validation_error(idx + 1, &label, err, lang));
+                for action in &u.header_rewrites {
+                    if !action.enabled {
+                        continue;
+                    }
+                    if let Err(err) = validate_header_action(action) {
+                        return Err(format_header_validation_error(idx + 1, &label, err, lang));
+                    }
+                }
+                for jact in &u.json_rewrites {
+                    if !jact.enabled {
+                        continue;
+                    }
+                    if let Err(err) = validate_json_action(jact) {
+                        let detail = format_inline_json_error(err, lang);
+                        return Err(tf!(
+                            lang,
+                            "prefs.mitm.err.rule_json_invalid",
+                            num = idx + 1,
+                            label = label,
+                            detail = detail
+                        ));
+                    }
                 }
             }
             rules.push(rule.to_model(lang));
@@ -612,7 +1122,8 @@ impl PrefsView {
             .value()
             .trim()
             .to_string();
-        let (is_plain_http, effective_host) = parse_test_scheme_and_host(&raw_input);
+        let (is_plain_http, effective_host, path_and_query) =
+            parse_test_scheme_host_path(&raw_input);
         let stripped_host = effective_host
             .strip_prefix('[')
             .and_then(|s| s.strip_suffix(']'))
@@ -631,16 +1142,22 @@ impl PrefsView {
             remote_ip,
             enforce_app_filter: !raw_app.is_empty(),
         };
+        let scheme = if is_plain_http { "http" } else { "https" };
         let mitm = evaluate_mitm(&cfg, &flow, 0);
-        let rewrite = evaluate_header_rewrite(&cfg, &flow, 0);
-        let cert_cn = (!is_plain_http && mitm.decrypt)
+        let ca_trusted = self.is_mitm_ca_trusted();
+        let policy = if !is_plain_http && (!mitm.decrypt || !ca_trusted) {
+            HttpRequestPolicy::default()
+        } else {
+            evaluate_request_policy(&cfg, &flow, scheme, &path_and_query, 0)
+        };
+        let cert_cn = (!is_plain_http && mitm.decrypt && ca_trusted)
             .then(|| compute_wildcard_cert_plan(&effective_host).common_name);
 
         MitmRuleSimulation {
             is_plain_http,
             mitm,
             cert_cn,
-            rewrite,
+            policy,
         }
     }
 
@@ -658,6 +1175,11 @@ impl PrefsView {
         let is_rules = self.mitm.sub_tab == MitmSubTab::Rules;
         let ca_trusted = self.is_mitm_ca_trusted();
         let sim_result = self.mitm.show_tester.then(|| self.simulate_mitm_match(cx));
+        let status_hover_text = if self.mitm.enabled {
+            t!(lang, "prefs.mitm.status.mitm_on_hover")
+        } else {
+            t!(lang, "prefs.mitm.status.mitm_off_hover")
+        };
 
         div()
             .flex_1()
@@ -665,7 +1187,7 @@ impl PrefsView {
             .flex()
             .flex_col()
             .overflow_hidden()
-            // Sub-header strip: Segmented Switch (Decryption Rules | Root CA) + Master Toggle + Tester
+            // Sub-header strip: Segmented Switch (Rules | Root CA) + Master Status (with HoverCard) + Tester
             .child(
                 div()
                     .flex_shrink_0()
@@ -769,36 +1291,53 @@ impl PrefsView {
                             .items_center()
                             .gap_2p5()
                             .child(
-                                div()
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded(px(7.))
-                                    .bg(if self.mitm.enabled {
-                                        green.opacity(0.14)
-                                    } else {
-                                        soft_pill_bg(is_dark)
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if self.mitm.enabled {
-                                        green
-                                    } else {
-                                        theme.muted_foreground
-                                    })
-                                    .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(
-                                        if self.mitm.enabled {
-                                            green
-                                        } else {
-                                            theme.muted_foreground.opacity(0.6)
-                                        },
-                                    ))
-                                    .child(if self.mitm.enabled {
-                                        t!(lang, "prefs.mitm.status.enabled_in_tray")
-                                    } else {
-                                        t!(lang, "prefs.mitm.status.off_in_tray")
+                                HoverCard::new("mitm-master-status-hover")
+                                    .anchor(Anchor::TopRight)
+                                    .open_delay(Duration::from_millis(120))
+                                    .close_delay(Duration::from_millis(260))
+                                    .trigger(
+                                        div()
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded(px(7.))
+                                            .bg(if self.mitm.enabled {
+                                                green.opacity(0.14)
+                                            } else {
+                                                soft_pill_bg(is_dark)
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if self.mitm.enabled {
+                                                green
+                                            } else {
+                                                theme.muted_foreground
+                                            })
+                                            .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(
+                                                if self.mitm.enabled {
+                                                    green
+                                                } else {
+                                                    theme.muted_foreground.opacity(0.6)
+                                                },
+                                            ))
+                                            .child(if self.mitm.enabled {
+                                                t!(lang, "prefs.mitm.status.enabled_in_tray")
+                                            } else {
+                                                t!(lang, "prefs.mitm.status.off_in_tray")
+                                            }),
+                                    )
+                                    .content({
+                                        let fg = theme.foreground;
+                                        move |_, _, _| {
+                                            div()
+                                                .w(px(290.))
+                                                .p_2p5()
+                                                .text_xs()
+                                                .text_color(fg)
+                                                .child(status_hover_text)
+                                        }
                                     }),
                             )
                             .child(
@@ -837,7 +1376,7 @@ impl PrefsView {
                             ),
                     ),
             )
-            // Collapsible Unified Rule Tester Bar (Decryption + Header Rewrite)
+            // Collapsible Unified URL Rule Tester Bar (Decryption + Block + Header & JSON Rewrite)
             .when_some(sim_result.as_ref(), |el, sim| {
                 el.child(self.render_mitm_tester_bar(sim, ca_trusted, lang, theme))
             })
@@ -870,8 +1409,8 @@ impl PrefsView {
         let red = danger_color(is_dark);
 
         let matched_name = if let (Some(idx), Some(name)) = (
-            sim.rewrite.matched_rule_index,
-            sim.rewrite.matched_rule_name.as_deref(),
+            sim.policy.matched_rule_index,
+            sim.policy.matched_rule_name.as_deref(),
         ) {
             format!("#{} {name}", idx + 1)
         } else if sim.is_plain_http {
@@ -898,13 +1437,34 @@ impl PrefsView {
             name = matched_name
         );
 
-        let can_rewrite = if sim.is_plain_http {
-            !sim.rewrite.is_empty()
+        let effective_active = if sim.is_plain_http {
+            !sim.policy.is_empty()
         } else {
-            sim.mitm.decrypt && ca_trusted && !sim.rewrite.is_empty()
+            sim.mitm.decrypt && ca_trusted && !sim.policy.is_empty()
         };
+        let is_blocked = effective_active && sim.policy.blocked;
 
-        let status_badge = if sim.is_plain_http {
+        let status_badge = if is_blocked {
+            div()
+                .flex_shrink_0()
+                .px_2()
+                .py_0p5()
+                .rounded_full()
+                .bg(red.opacity(0.16))
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_size(px(11.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(red)
+                .child(Icon::new(LucideIcon::Ban).size(px(10.5)))
+                .child(if sim.is_plain_http {
+                    t!(lang, "prefs.mitm.tester.plain_http_block")
+                } else {
+                    t!(lang, "prefs.mitm.tester.https_decrypt_block")
+                })
+                .into_any_element()
+        } else if sim.is_plain_http {
             div()
                 .flex_shrink_0()
                 .px_2()
@@ -914,7 +1474,7 @@ impl PrefsView {
                 .text_size(px(11.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.primary)
-                .child(if can_rewrite {
+                .child(if effective_active {
                     t!(lang, "prefs.mitm.tester.plain_http_rewrite")
                 } else {
                     t!(lang, "prefs.mitm.tester.plain_http_passthrough")
@@ -934,7 +1494,7 @@ impl PrefsView {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(amber)
                 .child(Icon::new(LucideIcon::LockOpen).size(px(10.5)))
-                .child(if can_rewrite {
+                .child(if effective_active {
                     t!(lang, "prefs.mitm.tester.https_decrypt_rewrite")
                 } else {
                     t!(lang, "prefs.mitm.tester.https_decrypt")
@@ -965,10 +1525,10 @@ impl PrefsView {
         };
 
         let mut op_badges: Vec<AnyElement> = Vec::new();
-        if can_rewrite {
+        if effective_active && !is_blocked {
             for (prefix, ops) in [
-                ("Req", &sim.rewrite.request_ops),
-                ("Resp", &sim.rewrite.response_ops),
+                ("Req Hdr", &sim.policy.request_ops),
+                ("Resp Hdr", &sim.policy.response_ops),
             ] {
                 for op in ops {
                     let (tag, color) = match op.op {
@@ -986,6 +1546,36 @@ impl PrefsView {
                             op.value.as_str()
                         };
                         format!("{prefix} · {tag} {}: {val_preview}", op.name)
+                    };
+                    op_badges.push(
+                        div()
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(5.))
+                            .bg(color.opacity(0.12))
+                            .font_family("Menlo")
+                            .text_size(px(10.5))
+                            .text_color(color)
+                            .child(desc)
+                            .into_any_element(),
+                    );
+                }
+            }
+            for (prefix, ops) in [
+                ("Req JSON", &sim.policy.request_json_ops),
+                ("Resp JSON", &sim.policy.response_json_ops),
+            ] {
+                for op in ops {
+                    let (tag, color) = match op.op {
+                        JsonRewriteOp::Edit => ("EDIT", amber),
+                        JsonRewriteOp::Add => ("ADD", green),
+                        JsonRewriteOp::Delete => ("DEL", red),
+                    };
+                    let desc = if op.op == JsonRewriteOp::Delete {
+                        format!("{prefix} · {tag} {}", op.path)
+                    } else {
+                        format!("{prefix} · {tag} {} = {}", op.path, op.value)
                     };
                     op_badges.push(
                         div()
@@ -1029,13 +1619,13 @@ impl PrefsView {
                     )
                     .child(
                         div()
-                            .w(px(128.))
+                            .w(px(120.))
                             .flex_shrink_0()
                             .child(Input::new(&self.mitm.test_app_input).small()),
                     )
                     .child(
                         div()
-                            .w(px(210.))
+                            .w(px(240.))
                             .flex_shrink_0()
                             .font_family("Menlo")
                             .child(Input::new(&self.mitm.test_host_input).small()),
@@ -1079,22 +1669,30 @@ impl PrefsView {
                             }),
                     ),
             )
-            .when(!op_badges.is_empty(), |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(theme.muted_foreground)
-                                .child(t!(lang, "prefs.mitm.tester.rewrites_prefix")),
-                        )
-                        .children(op_badges),
-                )
-            })
+            .when_some(
+                effective_active
+                    .then_some(sim.policy.matched_url_rule_pattern.as_deref())
+                    .flatten(),
+                |el, url_pat| {
+                    let matched_url_text =
+                        tf!(lang, "prefs.mitm.tester.matched_url", url = url_pat);
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .font_family("Menlo")
+                                    .text_size(px(10.5))
+                                    .text_color(theme.muted_foreground)
+                                    .child(matched_url_text),
+                            )
+                            .children(op_badges),
+                    )
+                },
+            )
     }
 
     pub(super) fn load_mitm_from_config(
@@ -1114,10 +1712,10 @@ impl PrefsView {
     }
 }
 
-fn parse_test_scheme_and_host(raw: &str) -> (bool, String) {
+fn parse_test_scheme_host_path(raw: &str) -> (bool, String, String) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return (false, "www.google.com".to_string());
+        return (false, "www.google.com".to_string(), "/".to_string());
     }
     let lower = trimmed.to_ascii_lowercase();
     let (is_plain_http, after_scheme) = if lower.starts_with("http://") {
@@ -1131,15 +1729,13 @@ fn parse_test_scheme_and_host(raw: &str) -> (bool, String) {
     } else {
         (false, trimmed)
     };
-    let authority = after_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .trim();
-    let host = if let Some(rest) = authority.strip_prefix('[') {
-        rest.split_once(']')
-            .map(|(ipv6, _)| ipv6)
-            .unwrap_or(authority)
+    let (authority, rest) = match after_scheme.find(['/', '?', '#']) {
+        Some(pos) => (&after_scheme[..pos], &after_scheme[pos..]),
+        None => (after_scheme, ""),
+    };
+    let authority = authority.trim();
+    let host = if let Some(r) = authority.strip_prefix('[') {
+        r.split_once(']').map(|(ipv6, _)| ipv6).unwrap_or(authority)
     } else if let Some((h, p)) = authority.rsplit_once(':')
         && !h.contains(':')
         && p.parse::<u16>().is_ok()
@@ -1148,12 +1744,20 @@ fn parse_test_scheme_and_host(raw: &str) -> (bool, String) {
     } else {
         authority
     };
-    let effective = if host.is_empty() {
+    let effective_host = if host.is_empty() {
         "www.google.com".to_string()
     } else {
         host.to_string()
     };
-    (is_plain_http, effective)
+    let without_frag = rest.split('#').next().unwrap_or("");
+    let path_and_query = if without_frag.is_empty() {
+        "/".to_string()
+    } else if without_frag.starts_with('?') {
+        format!("/{without_frag}")
+    } else {
+        without_frag.to_string()
+    };
+    (is_plain_http, effective_host, path_and_query)
 }
 
 pub(super) fn rewrite_value_placeholder(op: HeaderRewriteOp, lang: AppLanguage) -> &'static str {
@@ -1162,6 +1766,14 @@ pub(super) fn rewrite_value_placeholder(op: HeaderRewriteOp, lang: AppLanguage) 
         HeaderRewriteOp::Replace => t!(lang, "prefs.mitm.rewrite.placeholder_replace"),
         HeaderRewriteOp::Append => t!(lang, "prefs.mitm.rewrite.placeholder_append"),
         HeaderRewriteOp::Remove => "",
+    }
+}
+
+pub(super) fn json_value_placeholder(op: JsonRewriteOp, lang: AppLanguage) -> &'static str {
+    match op {
+        JsonRewriteOp::Edit => t!(lang, "prefs.mitm.json.placeholder_value_edit"),
+        JsonRewriteOp::Add => t!(lang, "prefs.mitm.json.placeholder_value_add"),
+        JsonRewriteOp::Delete => "",
     }
 }
 
@@ -1183,6 +1795,17 @@ pub(super) fn format_inline_header_error(err: HeaderValidationError, lang: AppLa
     }
 }
 
+pub(super) fn format_inline_json_error(err: JsonPathError, lang: AppLanguage) -> String {
+    match err {
+        JsonPathError::EmptyPath => t!(lang, "prefs.mitm.err.json_path_empty").to_string(),
+        other => tf!(
+            lang,
+            "prefs.mitm.err.json_path_invalid",
+            detail = other.to_string()
+        ),
+    }
+}
+
 fn format_header_validation_error(
     rule_num: usize,
     rule_label: &str,
@@ -1197,4 +1820,47 @@ fn format_header_validation_error(
         label = rule_label,
         detail = detail
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use proxytap_mitm::{UrlRuleAction, UrlScheme};
+
+    use super::{UrlRewriteSubTab, UrlRuleDraft};
+
+    fn sample_url(scheme: UrlScheme, host: &str, path: &str) -> UrlRuleDraft {
+        UrlRuleDraft {
+            id: "u1".to_string(),
+            enabled: true,
+            scheme,
+            host: host.to_string(),
+            path: path.to_string(),
+            action: UrlRuleAction::Rewrite,
+            header_rewrites: Vec::new(),
+            json_rewrites: Vec::new(),
+            expanded: true,
+            active_tab: UrlRewriteSubTab::ReqHeader,
+        }
+    }
+
+    #[test]
+    fn formatted_url_keeps_blank_draft_empty_instead_of_fake_wildcard() {
+        assert_eq!(sample_url(UrlScheme::Any, "", "").formatted_url(), "*://");
+        assert_eq!(
+            sample_url(UrlScheme::Https, "", "").formatted_url(),
+            "https://"
+        );
+        assert_eq!(
+            sample_url(UrlScheme::Any, "*", "*").formatted_url(),
+            "*://*/*"
+        );
+        assert_eq!(
+            sample_url(UrlScheme::Https, "api.example.com", "").formatted_url(),
+            "https://api.example.com/"
+        );
+        assert_eq!(
+            sample_url(UrlScheme::Https, "api.example.com", "/v1/*").formatted_url(),
+            "https://api.example.com/v1/*"
+        );
+    }
 }

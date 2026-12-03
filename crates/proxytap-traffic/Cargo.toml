@@ -5,6 +5,7 @@ version.workspace = true
 
 [dependencies]
 flate2 = { workspace = true }
+ruzstd = { workspace = true }
 serde = { workspace = true }
 sha2 = { workspace = true }
 x509-parser = { workspace = true }

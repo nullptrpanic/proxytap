@@ -14,7 +14,7 @@ use proxytap_mitm::{MitmConfig, MitmRuleAction};
 use proxytap_transparent::TransparentProxyBackend;
 
 use super::sysproxy_coord::{SysProxyBackend, record_sysproxy_apply_outcome};
-use super::transparent_coord::TransparentFollowUp;
+use super::transparent_coord::{TransparentFollowUp, bump_transparent_epoch};
 use super::{ControllerError, TrayAppController};
 use crate::config::{Config, ProxyMode};
 
@@ -22,6 +22,7 @@ use crate::config::{Config, ProxyMode};
 pub(super) struct CachedPac {
     pub(super) listen_addr: String,
     pub(super) http_port: u16,
+    pub(super) pac_embeds_mitm: bool,
     pub(super) mitm_hash: u64,
     pub(super) pac_script: String,
     pub(super) proxy_domains: Vec<String>,
@@ -44,6 +45,7 @@ pub(super) fn hash_mitm_config(mitm: &MitmConfig) -> u64 {
         };
         act_tag.hash(&mut hasher);
         r.header_rewrites.hash(&mut hasher);
+        r.url_rules.hash(&mut hasher);
     }
     hasher.finish()
 }
@@ -69,9 +71,10 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         let gfwlist_text = decode_gfwlist(&self.store.read_gfwlist_b64()).unwrap_or_default();
         let user_rules = self.store.read_user_rules_lossy();
         let detailed = compile_rules_detailed(&gfwlist_text, &user_rules);
+        let mitm_for_pac = (!cfg.transparent.enabled).then_some(&cfg.mitm);
         let pac_js = generate_pac_with_mitm(
             &detailed.compiled,
-            Some(&cfg.mitm),
+            mitm_for_pac,
             &cfg.http.listen_addr,
             cfg.http.port,
         );
@@ -159,14 +162,13 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         updated_timestamp: Option<String>,
     ) -> Result<(usize, TransparentFollowUp), ControllerError> {
         let cfg_snap = self.config();
-        let fresh = self.compile_pac_fresh(
-            &cfg_snap.http.listen_addr,
-            cfg_snap.http.port,
-            &cfg_snap.mitm,
-        );
+        let mitm_for_pac = (!cfg_snap.transparent.enabled).then_some(&cfg_snap.mitm);
+        let fresh =
+            self.compile_pac_fresh(&cfg_snap.http.listen_addr, cfg_snap.http.port, mitm_for_pac);
         let pac_js = fresh.pac_script.clone();
         let rule_count = fresh.rule_count;
 
+        let mut tp_epoch = 0;
         let (updated_cfg, _) = self.save_and_commit(
             |cfg| {
                 if let Some(ts) = updated_timestamp {
@@ -177,6 +179,9 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             },
             |guard, _| {
                 guard.cached_pac = Some(fresh);
+                if guard.config.transparent.enabled {
+                    tp_epoch = bump_transparent_epoch(guard);
+                }
             },
         )?;
 
@@ -197,12 +202,22 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             }
         }
 
-        // Transparent proxy is decoupled from PAC domain lists, so PAC updates do not need NE IPC.
-        Ok((rule_count, TransparentFollowUp::None))
+        // Sync updated PAC domain lists to Transparent Proxy when running in PAC mode.
+        let tp_follow_up = if updated_cfg.enabled
+            && updated_cfg.transparent.enabled
+            && updated_cfg.mode == ProxyMode::Pac
+            && !self.is_shutting_down()
+        {
+            TransparentFollowUp::Sync { epoch: tp_epoch }
+        } else {
+            TransparentFollowUp::None
+        };
+        Ok((rule_count, tp_follow_up))
     }
 
     pub(super) fn hot_reload_pac_for_mitm_locked(&self, cfg: &Config) {
-        let fresh = self.compile_pac_fresh(&cfg.http.listen_addr, cfg.http.port, &cfg.mitm);
+        let mitm_for_pac = (!cfg.transparent.enabled).then_some(&cfg.mitm);
+        let fresh = self.compile_pac_fresh(&cfg.http.listen_addr, cfg.http.port, mitm_for_pac);
         let pac_js = fresh.pac_script.clone();
         if let Ok(mut guard) = self.state.lock() {
             guard.cached_pac = Some(fresh);
@@ -226,16 +241,19 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
     }
 
     pub(super) fn get_or_compile_pac(&self, cfg: &Config) -> CachedPac {
-        let mitm_hash = hash_mitm_config(&cfg.mitm);
+        let embeds_mitm = !cfg.transparent.enabled;
+        let mitm_for_pac = embeds_mitm.then_some(&cfg.mitm);
+        let mitm_hash = mitm_for_pac.map_or(0, hash_mitm_config);
         if let Ok(guard) = self.state.lock()
             && let Some(cached) = &guard.cached_pac
             && cached.listen_addr == cfg.http.listen_addr
             && cached.http_port == cfg.http.port
+            && cached.pac_embeds_mitm == embeds_mitm
             && cached.mitm_hash == mitm_hash
         {
             return cached.clone();
         }
-        let compiled = self.compile_pac_fresh(&cfg.http.listen_addr, cfg.http.port, &cfg.mitm);
+        let compiled = self.compile_pac_fresh(&cfg.http.listen_addr, cfg.http.port, mitm_for_pac);
         if let Ok(mut guard) = self.state.lock() {
             guard.cached_pac = Some(compiled.clone());
         }
@@ -246,17 +264,18 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         &self,
         listen_addr: &str,
         http_port: u16,
-        mitm: &MitmConfig,
+        mitm: Option<&MitmConfig>,
     ) -> CachedPac {
         let gfwlist_text = decode_gfwlist(&self.store.read_gfwlist_b64()).unwrap_or_default();
         let user_rules = self.store.read_user_rules_lossy();
         let compiled = compile_rules(&gfwlist_text, &user_rules);
-        let pac_script = generate_pac_with_mitm(&compiled, Some(mitm), listen_addr, http_port);
+        let pac_script = generate_pac_with_mitm(&compiled, mitm, listen_addr, http_port);
         let rule_count = compiled.rule_count();
-        let mitm_hash = hash_mitm_config(mitm);
+        let mitm_hash = mitm.map_or(0, hash_mitm_config);
         CachedPac {
             listen_addr: listen_addr.to_string(),
             http_port,
+            pac_embeds_mitm: mitm.is_some(),
             mitm_hash,
             pac_script,
             proxy_domains: compiled.proxy_domains.into_iter().collect(),

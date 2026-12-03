@@ -4,7 +4,7 @@ use proxytap_traffic::{HeaderRewriteRecord, TrafficRewriteOp};
 use proxytap_tray::AppLanguage;
 
 use super::kv_panel::{diagnose_traffic_error, match_header_rewrite_annotations};
-use super::{HttpConnFilter, scroll_offset_is_at_latest};
+use super::{HttpConnFilter, scroll_offset_is_at_latest, table_scroll_is_at_latest};
 
 #[test]
 fn scroll_offset_is_at_latest_pauses_when_scrolled_away_from_edge() {
@@ -13,6 +13,16 @@ fn scroll_offset_is_at_latest_pauses_when_scrolled_away_from_edge() {
     assert!(!scroll_offset_is_at_latest(48.0, 500.0, true));
     assert!(scroll_offset_is_at_latest(498.0, 500.0, false));
     assert!(!scroll_offset_is_at_latest(300.0, 500.0, false));
+}
+
+#[test]
+fn empty_table_is_always_at_latest_even_with_stale_scroll_offsets() {
+    // Regression: clearing a scrolled DataTable leaves stale offset/max_offset in gpui
+    // because uniform_list is skipped on 0 rows; polling must not freeze live updates.
+    assert!(table_scroll_is_at_latest(0, 500.0, 1000.0, true));
+    assert!(table_scroll_is_at_latest(0, 0.0, 1000.0, false));
+    assert!(!table_scroll_is_at_latest(10, 500.0, 1000.0, true));
+    assert!(!table_scroll_is_at_latest(10, 0.0, 1000.0, false));
 }
 
 #[test]

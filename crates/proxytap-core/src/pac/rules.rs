@@ -203,17 +203,25 @@ fn extract_domain(rule: &str) -> Option<String> {
     }
 
     let mut s = rule;
-    if let Some(rest) = s.strip_prefix("||") {
+    let domain_anchored = if let Some(rest) = s.strip_prefix("||") {
         s = rest;
+        true
     } else if let Some(rest) = s.strip_prefix('|') {
         s = rest;
-    }
+        false
+    } else {
+        false
+    };
 
-    if let Some(rest) = s.strip_prefix("https://") {
+    let had_scheme = if let Some(rest) = s.strip_prefix("https://") {
         s = rest;
+        true
     } else if let Some(rest) = s.strip_prefix("http://") {
         s = rest;
-    }
+        true
+    } else {
+        false
+    };
 
     // Strip leading dots (e.g. `.example.com`)
     s = s.trim_start_matches('.');
@@ -233,11 +241,19 @@ fn extract_domain(rule: &str) -> Option<String> {
     };
 
     let normalized = host.trim_end_matches('.').to_ascii_lowercase();
-    if is_valid_domain(&normalized) {
+    if is_valid_domain(&normalized)
+        || (domain_anchored && !had_scheme && is_valid_single_label_tld(&normalized))
+    {
         Some(normalized)
     } else {
         None
     }
+}
+
+/// Accepts explicit AutoProxy `||<tld>` brand-TLD domain anchors (e.g. `||google`, `||goog`,
+/// `||gle` in official GFWList) without admitting unanchored plain keywords.
+fn is_valid_single_label_tld(label: &str) -> bool {
+    (2..=63).contains(&label.len()) && label.bytes().all(|b| b.is_ascii_lowercase())
 }
 
 fn is_valid_domain(host: &str) -> bool {

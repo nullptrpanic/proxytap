@@ -335,6 +335,7 @@ pub fn render_http_status_badge(
         ex.status,
         ex.active,
         ex.incomplete,
+        ex.rewrite.as_ref().is_some_and(|r| r.blocked),
         ex.error.as_deref(),
         lang,
         is_dark,
@@ -356,6 +357,7 @@ pub fn render_http_summary_status_badge(
         ex.status,
         ex.active,
         ex.incomplete,
+        ex.blocked,
         ex.error.as_deref(),
         lang,
         is_dark,
@@ -371,11 +373,23 @@ fn render_http_status_badge_fields(
     status: Option<u16>,
     active: bool,
     incomplete: bool,
+    blocked: bool,
     error: Option<&str>,
     lang: AppLanguage,
     is_dark: bool,
     muted_fg: Hsla,
 ) -> AnyElement {
+    if blocked {
+        let red = danger_color(is_dark);
+        return render_status_pill(
+            dot_id,
+            t!(lang, "traffic.status.blocked").to_string(),
+            false,
+            red,
+            red.opacity(0.18),
+        )
+        .into_any_element();
+    }
     if kind == HttpKind::Sse {
         let code = status.unwrap_or(200);
         if (incomplete || error.is_some()) && !active {
@@ -1404,6 +1418,22 @@ impl TableDelegate for HttpDomainTableDelegate {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.primary)
                                     .child(format!("✎ {}", ex.rewrite_count)),
+                            )
+                        })
+                        .when(ex.body_rewrite_warning, |el| {
+                            let amber = warning_color(is_dark);
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(amber.opacity(0.16))
+                                    .font_family("Menlo")
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(amber)
+                                    .child("⚠"),
                             )
                         })
                         .into_any_element()

@@ -164,6 +164,7 @@ async fn serve_http2_mitm_handles_large_24kb_headers_and_upstream_goaway_gracefu
             apps: Vec::new(),
             hosts: vec!["*.larkoffice.com".to_string()],
             action: MitmRuleAction::Decrypt,
+            url_rules: Vec::new(),
             header_rewrites: vec![
                 make_op(HeaderRewriteOp::Replace, "x-lgw-os-type", "0"),
                 make_op(HeaderRewriteOp::Replace, "x-not-present", "nope"),
@@ -349,6 +350,7 @@ async fn serve_http1_tunnel_propagates_upstream_connection_close_and_revokes_htt
             apps: Vec::new(),
             hosts: vec!["*".to_string()],
             action: MitmRuleAction::Decrypt,
+            url_rules: Vec::new(),
             header_rewrites: vec![make_op(HeaderRewriteOp::Set, "x-injected", "yes")],
         }],
         ..MitmConfig::default()
@@ -587,6 +589,7 @@ async fn serve_http2_mitm_rejects_misdirected_host_or_port_with_421_without_forw
             apps: Vec::new(),
             hosts: vec!["*".to_string()],
             action: MitmRuleAction::Decrypt,
+            url_rules: Vec::new(),
             header_rewrites: Vec::new(),
         }],
         ..MitmConfig::default()
@@ -719,6 +722,7 @@ async fn revoking_https_mitm_immediately_stops_plaintext_capture_on_h1_h2_and_in
             apps: Vec::new(),
             hosts: vec!["*".to_string()],
             action: MitmRuleAction::Decrypt,
+            url_rules: Vec::new(),
             header_rewrites: Vec::new(),
         }],
         ..MitmConfig::default()
@@ -1124,4 +1128,958 @@ async fn serve_http2_tunnel_captures_plaintext_h2c_without_mitm_runtime() {
     assert_eq!(ex.protocol, "HTTP/2");
     assert_eq!(ex.path, "/grpc.Health/Check");
     assert_eq!(ex.status, Some(200));
+}
+
+#[tokio::test]
+async fn url_block_drops_h1_with_zero_bytes_and_isolates_h2_blocked_stream_from_siblings() {
+    use proxytap_mitm::{
+        MitmCaManager, MitmConfig, MitmRule, MitmRuleAction, UrlRewriteRule, UrlRuleAction,
+        UrlScheme,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ca = Arc::new(MitmCaManager::new(tmp.path().to_path_buf()));
+    let cfg = MitmConfig {
+        enabled: true,
+        rules: vec![MitmRule {
+            id: "blk".to_string(),
+            name: "Block Track".to_string(),
+            enabled: true,
+            action: MitmRuleAction::Decrypt,
+            url_rules: vec![UrlRewriteRule {
+                id: "u1".to_string(),
+                enabled: true,
+                scheme: UrlScheme::Any,
+                host: "api.example.test".to_string(),
+                path: "/track/*".to_string(),
+                action: UrlRuleAction::Block,
+                header_rewrites: Vec::new(),
+                json_rewrites: Vec::new(),
+            }],
+            ..Default::default()
+        }],
+        ..MitmConfig::default()
+    };
+    let mitm = MitmRuntime::new(ca, cfg, "tok".to_string());
+
+    let hub = proxytap_traffic::TrafficHub::new(proxytap_traffic::TrafficConfig::default());
+    let rep = hub.reporter();
+
+    // 1. HTTP/1.1 Block: client gets immediate EOF with 0 response bytes; upstream gets 0 requests.
+    let h1_upstream_hits = Arc::new(AtomicUsize::new(0));
+    let conn_h1 = rep.next_conn_id();
+    rep.emit(TrafficEvent::ConnOpened {
+        conn_id: conn_h1,
+        started_at_ms: now_unix_ms(),
+        dest_host: "api.example.test".to_string(),
+        dest_ip: None,
+        dest_port: 443,
+        route: proxytap_traffic::TrafficRoute::Direct,
+        source: proxytap_traffic::TrafficSource::SystemProxy,
+        process: None,
+    });
+    let (mut h1_client, h1_proxy_c) = tokio::io::duplex(16 * 1024);
+    let (h1_proxy_u, h1_server) = tokio::io::duplex(16 * 1024);
+    let hits_for_h1 = Arc::clone(&h1_upstream_hits);
+    let h1_srv = tokio::spawn(async move {
+        let svc = service_fn(move |_req: Request<Incoming>| {
+            let hits = Arc::clone(&hits_for_h1);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from("LEAK"))))
+            }
+        });
+        let _ = hyper::server::conn::http1::Builder::new()
+            .serve_connection(TokioIo::new(h1_server), svc)
+            .await;
+    });
+    let h1_relay = tokio::spawn(serve_http1_tunnel_with_rewrites(
+        h1_proxy_c,
+        h1_proxy_u,
+        "https",
+        "api.example.test".to_string(),
+        443,
+        None,
+        Vec::new(),
+        false,
+        Some(Arc::clone(&mitm)),
+        Some((conn_h1, rep.clone())),
+        None,
+        CancellationToken::new(),
+    ));
+    h1_client
+        .write_all(b"GET /track/beacon?uid=1 HTTP/1.1\r\nHost: api.example.test\r\n\r\n")
+        .await
+        .unwrap();
+    let mut h1_resp = Vec::new();
+    h1_client.read_to_end(&mut h1_resp).await.unwrap();
+    assert!(
+        h1_resp.is_empty(),
+        "blocked H1 request must drop with 0 bytes, got: {:?}",
+        String::from_utf8_lossy(&h1_resp)
+    );
+    assert_eq!(h1_upstream_hits.load(Ordering::SeqCst), 0);
+    assert!(h1_relay.await.unwrap().is_ok());
+    drop(h1_srv);
+
+    // 2. HTTP/2 Block: `/track/event` resets ONLY its stream; sibling `/ok` succeeds on SAME H2 conn.
+    let h2_blocked_hits = Arc::new(AtomicUsize::new(0));
+    let conn_h2 = rep.next_conn_id();
+    rep.emit(TrafficEvent::ConnOpened {
+        conn_id: conn_h2,
+        started_at_ms: now_unix_ms(),
+        dest_host: "api.example.test".to_string(),
+        dest_ip: None,
+        dest_port: 443,
+        route: proxytap_traffic::TrafficRoute::Direct,
+        source: proxytap_traffic::TrafficSource::SystemProxy,
+        process: None,
+    });
+    let (h2_client, h2_proxy_c) = tokio::io::duplex(64 * 1024);
+    let (h2_proxy_u, h2_server) = tokio::io::duplex(64 * 1024);
+    let hits_for_h2 = Arc::clone(&h2_blocked_hits);
+    let h2_srv = tokio::spawn(async move {
+        let svc = service_fn(move |req: Request<Incoming>| {
+            let hits = Arc::clone(&hits_for_h2);
+            async move {
+                if req.uri().path().starts_with("/track/") {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from("H2-OK"))))
+            }
+        });
+        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+            .serve_connection(TokioIo::new(h2_server), svc)
+            .await;
+    });
+    let h2_relay = tokio::spawn(serve_http2_tunnel_with_rewrites(
+        h2_proxy_c,
+        h2_proxy_u,
+        "https",
+        "api.example.test".to_string(),
+        443,
+        None,
+        Vec::new(),
+        false,
+        Some(Arc::clone(&mitm)),
+        Some((conn_h2, rep.clone())),
+        CancellationToken::new(),
+    ));
+    let (mut h2_sender, h2_conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .handshake::<_, Full<Bytes>>(TokioIo::new(h2_client))
+        .await
+        .unwrap();
+    let h2_client_task = tokio::spawn(h2_conn);
+
+    let blocked_req = Request::builder()
+        .method("POST")
+        .uri("https://api.example.test/track/event")
+        .body(Full::new(Bytes::from("{}")))
+        .unwrap();
+    let blocked_res = h2_sender.send_request(blocked_req).await;
+    assert!(
+        blocked_res.is_err(),
+        "blocked H2 stream must reset with error"
+    );
+    assert_eq!(h2_blocked_hits.load(Ordering::SeqCst), 0);
+
+    // Sibling stream on the SAME H2 connection must still succeed with 200 OK!
+    let ok_req = Request::builder()
+        .method("GET")
+        .uri("https://api.example.test/ok")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let ok_resp = h2_sender
+        .send_request(ok_req)
+        .await
+        .expect("sibling H2 stream must remain alive after blocked stream reset");
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let ok_body = ok_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(ok_body.as_ref(), b"H2-OK");
+
+    drop(h2_sender);
+    let _ = h2_client_task.await;
+    let _ = h2_relay.await;
+    let _ = h2_srv.await;
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let snap = hub.snapshot();
+    let blocked_entries: Vec<_> = snap.http_exchanges.iter().filter(|e| e.blocked).collect();
+    assert_eq!(
+        blocked_entries.len(),
+        2,
+        "both H1 and H2 blocked exchanges must be recorded with blocked=true: {:?}",
+        snap.http_exchanges
+    );
+    let detail = hub.http_exchange(blocked_entries[0].id).unwrap();
+    assert_eq!(
+        detail
+            .rewrite
+            .as_ref()
+            .and_then(|r| r.matched_rule_url.as_deref()),
+        Some("*://api.example.test/track/*")
+    );
+}
+
+#[tokio::test]
+async fn json_body_rewrite_handles_zstd_request_gzip_response_type_coercion_and_4mib_overflow() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use proxytap_mitm::{
+        JsonBodyRewriteAction, JsonRewriteOp, MitmCaManager, MitmConfig, MitmRule, MitmRuleAction,
+        UrlRewriteRule, UrlRuleAction, UrlScheme,
+    };
+    use proxytap_traffic::JsonBodyRewriteStatus;
+    use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+    use std::io::Write as _;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::sync::mpsc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ca = Arc::new(MitmCaManager::new(tmp.path().to_path_buf()));
+    let cfg = MitmConfig {
+        enabled: true,
+        rules: vec![MitmRule {
+            id: "json-rule".to_string(),
+            name: "JSON Suite".to_string(),
+            enabled: true,
+            action: MitmRuleAction::Decrypt,
+            url_rules: vec![UrlRewriteRule {
+                id: "u-json".to_string(),
+                enabled: true,
+                scheme: UrlScheme::Https,
+                host: "json.example.test".to_string(),
+                path: "/api/*".to_string(),
+                action: UrlRuleAction::Rewrite,
+                header_rewrites: Vec::new(),
+                json_rewrites: vec![
+                    // Request JSON rewrites
+                    JsonBodyRewriteAction {
+                        id: "jq1".to_string(),
+                        enabled: true,
+                        target: HeaderRewriteTarget::Request,
+                        op: JsonRewriteOp::Edit,
+                        path: "user.id".to_string(),
+                        // Original is string "42" -> coerced to string "999"
+                        value: "999".to_string(),
+                    },
+                    JsonBodyRewriteAction {
+                        id: "jq2".to_string(),
+                        enabled: true,
+                        target: HeaderRewriteTarget::Request,
+                        op: JsonRewriteOp::Edit,
+                        path: "user.age".to_string(),
+                        // Original is number 18 -> non-numeric "oops" must be rejected!
+                        value: "oops".to_string(),
+                    },
+                    // Response JSON rewrites
+                    JsonBodyRewriteAction {
+                        id: "jr1".to_string(),
+                        enabled: true,
+                        target: HeaderRewriteTarget::Response,
+                        op: JsonRewriteOp::Edit,
+                        path: "location.[1].city".to_string(),
+                        value: "Hangzhou".to_string(),
+                    },
+                    JsonBodyRewriteAction {
+                        id: "jr2".to_string(),
+                        enabled: true,
+                        target: HeaderRewriteTarget::Response,
+                        op: JsonRewriteOp::Add,
+                        path: "debug".to_string(),
+                        value: "true".to_string(),
+                    },
+                    JsonBodyRewriteAction {
+                        id: "jr3".to_string(),
+                        enabled: true,
+                        target: HeaderRewriteTarget::Response,
+                        op: JsonRewriteOp::Delete,
+                        path: "secret".to_string(),
+                        value: String::new(),
+                    },
+                ],
+            }],
+            ..Default::default()
+        }],
+        ..MitmConfig::default()
+    };
+    let mitm = MitmRuntime::new(ca, cfg, "tok".to_string());
+    let hub = proxytap_traffic::TrafficHub::new(proxytap_traffic::TrafficConfig::default());
+    let rep = hub.reporter();
+    let conn_id = rep.next_conn_id();
+    rep.emit(TrafficEvent::ConnOpened {
+        conn_id,
+        started_at_ms: now_unix_ms(),
+        dest_host: "json.example.test".to_string(),
+        dest_ip: None,
+        dest_port: 443,
+        route: proxytap_traffic::TrafficRoute::Direct,
+        source: proxytap_traffic::TrafficSource::SystemProxy,
+        process: None,
+    });
+
+    let (client_side, proxy_client_side) = tokio::io::duplex(256 * 1024);
+    let (proxy_upstream_side, server_side) = tokio::io::duplex(256 * 1024);
+
+    // Build a >4 MiB valid JSON payload to test seamless streaming overflow passthrough!
+    let huge_val = "x".repeat(4 * 1024 * 1024 + 4096);
+    let huge_json = format!(r#"{{"blob":"{huge_val}","secret":"keep"}}"#);
+    let huge_json_expected = huge_json.clone();
+
+    let upstream_received_req =
+        Arc::new(tokio::sync::Mutex::new(None::<(Option<String>, Vec<u8>)>));
+    let upstream_received_clone = Arc::clone(&upstream_received_req);
+    let upstream_task = tokio::spawn(async move {
+        let svc = service_fn(move |req: Request<Incoming>| {
+            let received = Arc::clone(&upstream_received_clone);
+            let huge = huge_json.clone();
+            async move {
+                if req.uri().path() == "/api/huge" {
+                    // Stream huge JSON in multiple chunks without Content-Length so we exercise
+                    // mid-stream `PrefixedHyperBody` overflow fallback!
+                    let (tx, rx) = mpsc::channel::<Bytes>(8);
+                    tokio::spawn(async move {
+                        let bytes = Bytes::from(huge);
+                        for chunk in bytes.chunks(128 * 1024) {
+                            if tx.send(Bytes::copy_from_slice(chunk)).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    struct StreamBody {
+                        rx: mpsc::Receiver<Bytes>,
+                    }
+                    impl hyper::body::Body for StreamBody {
+                        type Data = Bytes;
+                        type Error = hyper::Error;
+                        fn poll_frame(
+                            mut self: Pin<&mut Self>,
+                            cx: &mut Context<'_>,
+                        ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>>
+                        {
+                            match self.rx.poll_recv(cx) {
+                                Poll::Ready(Some(b)) => {
+                                    Poll::Ready(Some(Ok(hyper::body::Frame::data(b))))
+                                }
+                                Poll::Ready(None) => Poll::Ready(None),
+                                Poll::Pending => Poll::Pending,
+                            }
+                        }
+                    }
+                    let resp = Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(StreamBody { rx }.boxed())
+                        .unwrap();
+                    return Ok::<_, std::convert::Infallible>(resp);
+                }
+
+                let ce = req
+                    .headers()
+                    .get("content-encoding")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let body = req.into_body().collect().await.unwrap().to_bytes().to_vec();
+                *received.lock().await = Some((ce, body));
+
+                // Respond with gzip-compressed JSON.
+                let plain =
+                    br#"{"location":[{"city":"Beijing"},{"city":"Shanghai"}],"secret":"top"}"#;
+                let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(plain).unwrap();
+                let gz = enc.finish().unwrap();
+                let resp = Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json; charset=utf-8")
+                    .header("content-encoding", "gzip")
+                    .body(
+                        Full::new(Bytes::from(gz))
+                            .map_err(|never| match never {})
+                            .boxed(),
+                    )
+                    .unwrap();
+                Ok::<_, std::convert::Infallible>(resp)
+            }
+        });
+        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+            .serve_connection(TokioIo::new(server_side), svc)
+            .await;
+    });
+
+    let relay_task = tokio::spawn(serve_http2_tunnel_with_rewrites(
+        proxy_client_side,
+        proxy_upstream_side,
+        "https",
+        "json.example.test".to_string(),
+        443,
+        None,
+        Vec::new(),
+        false,
+        Some(Arc::clone(&mitm)),
+        Some((conn_id, rep.clone())),
+        CancellationToken::new(),
+    ));
+
+    let (mut sender, client_conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .handshake::<_, Full<Bytes>>(TokioIo::new(client_side))
+        .await
+        .unwrap();
+    let client_task = tokio::spawn(client_conn);
+
+    // 1. Send zstd-compressed JSON request; receive gzip-compressed JSON response rewritten in place.
+    let req_plain = br#"{"user":{"id":"42","age":18}}"#;
+    let req_zstd = compress_to_vec(&req_plain[..], CompressionLevel::Fastest);
+    let req = Request::builder()
+        .method("POST")
+        .uri("https://json.example.test/api/profile")
+        .header("content-type", "application/json")
+        .header("content-encoding", "zstd")
+        .body(Full::new(Bytes::from(req_zstd)))
+        .unwrap();
+    let resp = sender.send_request(req).await.expect("send profile req");
+    assert_eq!(resp.status(), StatusCode::OK);
+    // Rewritten response must have Content-Encoding removed!
+    assert!(resp.headers().get("content-encoding").is_none());
+    let resp_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let resp_json: serde_json::Value = serde_json::from_slice(&resp_bytes).unwrap();
+    assert_eq!(resp_json["location"][1]["city"], "Hangzhou");
+    assert_eq!(resp_json["debug"], true);
+    assert!(resp_json.get("secret").is_none());
+
+    // Verify upstream received rewritten decompressed JSON request (user.id coerced to string "999",
+    // user.age kept as original number 18 because "oops" was rejected).
+    let (up_ce, up_body) = upstream_received_req.lock().await.clone().unwrap();
+    assert!(
+        up_ce.is_none(),
+        "rewritten zstd request must clear Content-Encoding"
+    );
+    let up_json: serde_json::Value = serde_json::from_slice(&up_body).unwrap();
+    assert_eq!(up_json["user"]["id"], serde_json::json!("999"));
+    assert_eq!(up_json["user"]["age"], serde_json::json!(18));
+
+    // 2. Request >4 MiB streamed JSON -> must seamlessly passthrough ALL bytes intact without error!
+    let huge_req = Request::builder()
+        .method("GET")
+        .uri("https://json.example.test/api/huge")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let huge_resp = sender.send_request(huge_req).await.expect("send huge req");
+    assert_eq!(huge_resp.status(), StatusCode::OK);
+    let huge_bytes = huge_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(huge_bytes.len(), huge_json_expected.len());
+    assert_eq!(huge_bytes.as_ref(), huge_json_expected.as_bytes());
+
+    drop(sender);
+    let _ = client_task.await;
+    let _ = relay_task.await;
+    let _ = upstream_task.await;
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let snap = hub.snapshot();
+    let profile_sum = snap
+        .http_exchanges
+        .iter()
+        .find(|e| e.path == "/api/profile")
+        .expect("profile exchange recorded");
+    assert!(
+        profile_sum.body_rewrite_warning,
+        "rejected age coercion must flag warning"
+    );
+    assert_eq!(profile_sum.rewrite_count, 4); // 1 req applied + 3 resp applied
+    let profile_detail = hub.http_exchange(profile_sum.id).unwrap();
+    let rw = profile_detail.rewrite.as_ref().unwrap();
+    assert_eq!(rw.request_body_changes.len(), 2);
+    assert_eq!(
+        rw.request_body_changes[0].status,
+        JsonBodyRewriteStatus::Applied
+    );
+    assert_eq!(
+        rw.request_body_changes[1].status,
+        JsonBodyRewriteStatus::Rejected
+    );
+    assert_eq!(rw.response_body_changes.len(), 3);
+
+    let huge_sum = snap
+        .http_exchanges
+        .iter()
+        .find(|e| e.path == "/api/huge")
+        .expect("huge exchange recorded");
+    assert!(
+        huge_sum.body_rewrite_warning,
+        "overflow skip must flag warning"
+    );
+    let huge_detail = hub.http_exchange(huge_sum.id).unwrap();
+    assert_eq!(
+        huge_detail
+            .rewrite
+            .as_ref()
+            .and_then(|r| r.response_body_skip_reason.as_deref()),
+        Some(super::body_rewrite::SKIP_REASON_BODY_TOO_LARGE)
+    );
+}
+
+#[tokio::test]
+async fn h1_https_misdirected_host_returns_421_and_mid_body_revocation_suppresses_rewrite_and_telemetry()
+ {
+    use proxytap_mitm::{
+        HeaderRewriteAction, HeaderRewriteOp, HeaderRewriteTarget, JsonBodyRewriteAction,
+        JsonRewriteOp, MitmCaManager, MitmConfig, MitmRule, MitmRuleAction, UrlRewriteRule,
+        UrlRuleAction, UrlScheme,
+    };
+    use proxytap_traffic::{TrafficConfig, TrafficHub, TrafficRoute, TrafficSource};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Arc::new(MitmCaManager::new(dir.path().to_path_buf()));
+    let _ = ca.ensure_ca().unwrap();
+
+    let cfg = MitmConfig {
+        enabled: true,
+        rules: vec![MitmRule {
+            id: "c1".to_string(),
+            name: "API JSON".to_string(),
+            enabled: true,
+            action: MitmRuleAction::Decrypt,
+            url_rules: vec![UrlRewriteRule {
+                id: "u1".to_string(),
+                enabled: true,
+                scheme: UrlScheme::Https,
+                host: "api.example.com".to_string(),
+                path: "/*".to_string(),
+                action: UrlRuleAction::Rewrite,
+                header_rewrites: vec![
+                    HeaderRewriteAction {
+                        id: "h-req".to_string(),
+                        enabled: true,
+                        target: HeaderRewriteTarget::Request,
+                        op: HeaderRewriteOp::Set,
+                        name: "X-Injected-Req".to_string(),
+                        value: "1".to_string(),
+                    },
+                    HeaderRewriteAction {
+                        id: "h-resp".to_string(),
+                        enabled: true,
+                        target: HeaderRewriteTarget::Response,
+                        op: HeaderRewriteOp::Set,
+                        name: "X-Injected-Resp".to_string(),
+                        value: "1".to_string(),
+                    },
+                ],
+                json_rewrites: vec![
+                    JsonBodyRewriteAction {
+                        id: "j-req".to_string(),
+                        enabled: true,
+                        target: HeaderRewriteTarget::Request,
+                        op: JsonRewriteOp::Edit,
+                        path: "name".to_string(),
+                        value: "rewritten".to_string(),
+                    },
+                    JsonBodyRewriteAction {
+                        id: "j-resp".to_string(),
+                        enabled: true,
+                        target: HeaderRewriteTarget::Response,
+                        op: JsonRewriteOp::Edit,
+                        path: "val".to_string(),
+                        value: "rewritten".to_string(),
+                    },
+                ],
+            }],
+            ..Default::default()
+        }],
+        rules_initialized: true,
+    };
+
+    // Part A: Spoofed `Host: spoof.apple.com` on HTTPS H1 tunnel to `api.example.com:443`
+    // MUST return 421 Misdirected Request without ever touching upstream!
+    {
+        let mitm = MitmRuntime::new(Arc::clone(&ca), cfg.clone(), "tok".to_string());
+        let (c_client, c_proxy) = tokio::io::duplex(64 * 1024);
+        let (u_proxy, mut u_server) = tokio::io::duplex(64 * 1024);
+        let up_hits = Arc::new(AtomicU64::new(0));
+        let up_hits_srv = Arc::clone(&up_hits);
+        let up_task = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            if let Ok(n) = u_server.read(&mut buf).await
+                && n > 0
+            {
+                up_hits_srv.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let relay_task = tokio::spawn(serve_http1_tunnel_with_rewrites(
+            c_proxy,
+            u_proxy,
+            "https",
+            "api.example.com".to_string(),
+            443,
+            None,
+            Vec::new(),
+            false,
+            Some(mitm),
+            None,
+            None,
+            CancellationToken::new(),
+        ));
+        let mut client = c_client;
+        client
+            .write_all(
+                b"GET /secret HTTP/1.1\r\nHost: spoof.apple.com\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut resp_buf = Vec::new();
+        client.read_to_end(&mut resp_buf).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp_buf);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 421"),
+            "expected 421 Misdirected Request, got: {resp_str}"
+        );
+        drop(client);
+        let _ = relay_task.await;
+        up_task.abort();
+        assert_eq!(up_hits.load(Ordering::SeqCst), 0);
+    }
+
+    // Part B: Mid-request-body MITM revocation suppresses request JSON/header rewrite AND telemetry!
+    {
+        let mitm = MitmRuntime::new(Arc::clone(&ca), cfg.clone(), "tok".to_string());
+        let hub = TrafficHub::new(TrafficConfig::default());
+        hub.set_recording(true);
+        let reporter = hub.reporter();
+        let conn_id = reporter.next_conn_id();
+        reporter.emit(proxytap_traffic::TrafficEvent::ConnOpened {
+            conn_id,
+            started_at_ms: 1,
+            dest_host: "api.example.com".to_string(),
+            dest_ip: None,
+            dest_port: 443,
+            route: TrafficRoute::Direct,
+            source: TrafficSource::SystemProxy,
+            process: None,
+        });
+        let (c_client, c_proxy) = tokio::io::duplex(64 * 1024);
+        let (u_proxy, u_server) = tokio::io::duplex(64 * 1024);
+        let captured = Arc::new(tokio::sync::Mutex::new((String::new(), false)));
+        let cap_srv = Arc::clone(&captured);
+        let up_task = tokio::spawn(async move {
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(
+                    TokioIo::new(u_server),
+                    service_fn(move |req: Request<Incoming>| {
+                        let cap_srv = Arc::clone(&cap_srv);
+                        async move {
+                            let has_injected = req.headers().contains_key("x-injected-req");
+                            let bytes = req.collect().await.unwrap().to_bytes();
+                            *cap_srv.lock().await =
+                                (String::from_utf8_lossy(&bytes).into_owned(), has_injected);
+                            Ok::<_, hyper::Error>(hyper::Response::new(Full::new(
+                                Bytes::from_static(b"{\"val\":\"orig\"}"),
+                            )))
+                        }
+                    }),
+                )
+                .await;
+        });
+        let relay_task = tokio::spawn(serve_http1_tunnel_with_rewrites(
+            c_proxy,
+            u_proxy,
+            "https",
+            "api.example.com".to_string(),
+            443,
+            None,
+            Vec::new(),
+            false,
+            Some(Arc::clone(&mitm)),
+            Some((conn_id, reporter)),
+            None,
+            CancellationToken::new(),
+        ));
+
+        let mut client = c_client;
+        // Send chunk 1 of JSON body, pause, revoke MITM, then send chunk 2!
+        client
+            .write_all(
+                b"POST /update HTTP/1.1\r\nHost: api.example.com\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n8\r\n{\"name\":\r\n",
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let mut disabled_cfg = cfg.clone();
+        disabled_cfg.enabled = false;
+        mitm.update_config(disabled_cfg);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        client
+            .write_all(b"6\r\n\"old\"}\r\n0\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp_buf = Vec::new();
+        client.read_to_end(&mut resp_buf).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp_buf);
+        assert!(resp_str.contains("{\"val\":\"orig\"}"), "resp: {resp_str}");
+        assert!(!resp_str.to_ascii_lowercase().contains("x-injected-resp"));
+        drop(client);
+        let _ = relay_task.await;
+        let _ = up_task.await;
+
+        let (up_body, has_injected_req) = captured.lock().await.clone();
+        assert_eq!(
+            up_body, r#"{"name":"old"}"#,
+            "revoked mid-body must not rewrite"
+        );
+        assert!(
+            !has_injected_req,
+            "revoked mid-body must not inject req header"
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            hub.snapshot().http_exchanges.is_empty(),
+            "revoked mid-request-body must emit ZERO plaintext HTTP telemetry"
+        );
+    }
+}
+
+#[tokio::test]
+async fn json_body_rewrite_preserves_huge_numbers_skips_206_strips_etag_and_streams_non_json_text_early()
+ {
+    use proxytap_mitm::{
+        JsonBodyRewriteAction, JsonRewriteOp, MitmCaManager, MitmConfig, MitmRule, MitmRuleAction,
+        UrlRewriteRule, UrlRuleAction, UrlScheme,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Arc::new(MitmCaManager::new(dir.path().to_path_buf()));
+    let _ = ca.ensure_ca().unwrap();
+
+    let cfg = MitmConfig {
+        enabled: true,
+        rules: vec![MitmRule {
+            id: "c1".to_string(),
+            name: "JSON".to_string(),
+            enabled: true,
+            action: MitmRuleAction::Decrypt,
+            url_rules: vec![UrlRewriteRule {
+                id: "u1".to_string(),
+                enabled: true,
+                scheme: UrlScheme::Http,
+                host: "api.local".to_string(),
+                path: "/*".to_string(),
+                action: UrlRuleAction::Rewrite,
+                header_rewrites: Vec::new(),
+                json_rewrites: vec![
+                    JsonBodyRewriteAction {
+                        id: "j-req".to_string(),
+                        enabled: true,
+                        target: proxytap_mitm::HeaderRewriteTarget::Request,
+                        op: JsonRewriteOp::Edit,
+                        path: "name".to_string(),
+                        value: "patched".to_string(),
+                    },
+                    JsonBodyRewriteAction {
+                        id: "j-resp".to_string(),
+                        enabled: true,
+                        target: proxytap_mitm::HeaderRewriteTarget::Response,
+                        op: JsonRewriteOp::Edit,
+                        path: "name".to_string(),
+                        value: "patched".to_string(),
+                    },
+                ],
+            }],
+            ..Default::default()
+        }],
+        rules_initialized: true,
+    };
+    let mitm = MitmRuntime::new(ca, cfg, "tok".to_string());
+
+    // 1. Huge integer + high-precision decimal preserved in BOTH request and response, ETag &
+    //    Content-Digest stripped on modified response, and 206 Partial Content skipped!
+    {
+        let (c_client, c_proxy) = tokio::io::duplex(64 * 1024);
+        let (u_proxy, u_server) = tokio::io::duplex(64 * 1024);
+        let seen_req = Arc::new(tokio::sync::Mutex::new(String::new()));
+        let seen_req_srv = Arc::clone(&seen_req);
+        let up_task = tokio::spawn(async move {
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(
+                    TokioIo::new(u_server),
+                    service_fn(move |req: Request<Incoming>| {
+                        let seen_req_srv = Arc::clone(&seen_req_srv);
+                        async move {
+                            let path = req.uri().path().to_string();
+                            let bytes = req.collect().await.unwrap().to_bytes();
+                            if path == "/precision" {
+                                *seen_req_srv.lock().await =
+                                    String::from_utf8_lossy(&bytes).into_owned();
+                                let resp = hyper::Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/json")
+                                    .header("etag", "\"orig-etag\"")
+                                    .header("content-digest", "sha-256=:abc:")
+                                    .body(Full::new(Bytes::from_static(
+                                        br#"{"id":18446744073709551617,"dec":0.12345678901234567890123456789,"name":"orig"}"#,
+                                    )))
+                                    .unwrap();
+                                Ok::<_, hyper::Error>(resp)
+                            } else {
+                                let resp = hyper::Response::builder()
+                                    .status(206)
+                                    .header("content-type", "application/json")
+                                    .header("content-range", "bytes 0-14/100")
+                                    .body(Full::new(Bytes::from_static(br#"{"name":"orig"}"#)))
+                                    .unwrap();
+                                Ok::<_, hyper::Error>(resp)
+                            }
+                        }
+                    }),
+                )
+                .await;
+        });
+
+        let relay_task = tokio::spawn(serve_http1_tunnel_with_rewrites(
+            c_proxy,
+            u_proxy,
+            "http",
+            "api.local".to_string(),
+            80,
+            None,
+            Vec::new(),
+            false,
+            Some(Arc::clone(&mitm)),
+            None,
+            None,
+            CancellationToken::new(),
+        ));
+
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(c_client))
+            .await
+            .unwrap();
+        let conn_task = tokio::spawn(conn);
+
+        let req_payload =
+            r#"{"id":18446744073709551617,"dec":0.12345678901234567890123456789,"name":"orig"}"#;
+        let resp = sender
+            .send_request(
+                Request::builder()
+                    .method("POST")
+                    .uri("/precision")
+                    .header("host", "api.local")
+                    .header("content-type", "application/json")
+                    .body(Full::new(Bytes::from(req_payload)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(!resp.headers().contains_key("etag"));
+        assert!(!resp.headers().contains_key("content-digest"));
+        let resp_body =
+            String::from_utf8_lossy(&resp.collect().await.unwrap().to_bytes()).into_owned();
+        assert!(
+            resp_body.contains("18446744073709551617"),
+            "resp: {resp_body}"
+        );
+        assert!(
+            resp_body.contains("0.12345678901234567890123456789"),
+            "resp: {resp_body}"
+        );
+        assert!(
+            resp_body.contains("\"name\":\"patched\""),
+            "resp: {resp_body}"
+        );
+
+        let req_seen = seen_req.lock().await.clone();
+        assert!(req_seen.contains("18446744073709551617"), "req: {req_seen}");
+        assert!(
+            req_seen.contains("0.12345678901234567890123456789"),
+            "req: {req_seen}"
+        );
+        assert!(req_seen.contains("\"name\":\"patched\""), "req: {req_seen}");
+
+        // 206 Partial Content must NOT be rewritten.
+        let r206 = sender
+            .send_request(
+                Request::builder()
+                    .method("GET")
+                    .uri("/partial")
+                    .header("host", "api.local")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r206.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            r206.headers().get("content-range").unwrap(),
+            "bytes 0-14/100"
+        );
+        let b206 = r206.collect().await.unwrap().to_bytes();
+        assert_eq!(&b206[..], br#"{"name":"orig"}"#);
+
+        drop(sender);
+        let _ = conn_task.await;
+        let _ = relay_task.await;
+        let _ = up_task.await;
+    }
+
+    // 2. Uncompressed chunked `text/plain` stream delivers first chunk immediately WITHOUT waiting
+    //    for EOF (early-stream non-JSON sniff bail-out).
+    {
+        let (c_client, c_proxy) = tokio::io::duplex(64 * 1024);
+        let (u_proxy, mut u_server) = tokio::io::duplex(64 * 1024);
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let up_task = tokio::spawn(async move {
+            let mut req_buf = [0u8; 512];
+            let _ = u_server.read(&mut req_buf).await;
+            u_server
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\na\r\nhello log\n\r\n",
+                )
+                .await
+                .unwrap();
+            let _ = release_rx.await;
+            let _ = u_server.write_all(b"0\r\n\r\n").await;
+        });
+        let relay_task = tokio::spawn(serve_http1_tunnel_with_rewrites(
+            c_proxy,
+            u_proxy,
+            "http",
+            "api.local".to_string(),
+            80,
+            None,
+            Vec::new(),
+            false,
+            Some(mitm),
+            None,
+            None,
+            CancellationToken::new(),
+        ));
+
+        let mut client = c_client;
+        client
+            .write_all(b"GET /logs HTTP/1.1\r\nHost: api.local\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut received = Vec::new();
+        let mut chunk = [0u8; 256];
+        let got_first = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let n = client.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                received.extend_from_slice(&chunk[..n]);
+                if String::from_utf8_lossy(&received).contains("hello log\n") {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(
+            got_first.is_ok(),
+            "text/plain stream must flush first non-JSON chunk immediately without waiting for EOF"
+        );
+        let _ = release_tx.send(());
+        drop(client);
+        let _ = relay_task.await;
+        let _ = up_task.await;
+    }
 }

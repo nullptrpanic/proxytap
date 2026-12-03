@@ -6,8 +6,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use proxytap_mitm::net_match::pac_domain_should_proxy;
 use proxytap_mitm::{
-    HeaderRewritePlan, MitmCaManager, MitmConfig, MitmFlowContext, compute_wildcard_cert_plan,
-    evaluate_header_rewrite, evaluate_mitm,
+    BlockedConnectMatch, HeaderRewritePlan, HttpRequestPolicy, MitmCaManager, MitmConfig,
+    MitmFlowContext, compute_wildcard_cert_plan, evaluate_connect_host_block,
+    evaluate_connect_pre_dial_block, evaluate_header_rewrite, evaluate_mitm,
+    evaluate_request_policy, evaluate_request_policy_pre_resolve, might_match_https_after_sni,
 };
 use rustls::client::{
     ClientSessionStore, Resumption, Tls12ClientSessionValue, Tls13ClientSessionValue,
@@ -102,6 +104,12 @@ impl BoundedTtlClientSessionStore {
     fn clear(&self) {
         if let Ok(mut guard) = self.servers.lock() {
             guard.clear();
+        }
+    }
+
+    fn remove_server(&self, server_name: &ServerName<'_>) {
+        if let Ok(mut guard) = self.servers.lock() {
+            guard.remove(&server_name.to_owned());
         }
     }
 
@@ -348,6 +356,12 @@ impl MitmRuntime {
         self.upstream_session_store.clear();
     }
 
+    /// Evicts any cached TLS 1.3 tickets, TLS 1.2 session, and `kx_hint` for a single upstream
+    /// host after a handshake failure so subsequent retries always run a clean full handshake.
+    pub(crate) fn clear_upstream_session_for(&self, server_name: &ServerName<'_>) {
+        self.upstream_session_store.remove_server(server_name);
+    }
+
     pub fn set_ca_trusted(&self, trusted: bool) {
         self.ca_trusted.store(trusted, Ordering::Release);
         self.upstream_session_store.clear();
@@ -370,6 +384,7 @@ impl MitmRuntime {
         if let Ok(mut guard) = self.pac_policy.write() {
             *guard = policy;
         }
+        self.upstream_session_store.clear();
     }
 
     pub fn should_decrypt(&self, flow: &MitmFlowContext) -> bool {
@@ -382,29 +397,107 @@ impl MitmRuntime {
         evaluate_mitm(&cfg, flow, 0).decrypt
     }
 
-    /// Atomically checks HTTPS MITM decryption authorization and computes the Header Rewrite plan
-    /// from the same `MitmConfig` snapshot so disabling MITM or switching a rule to `Bypass`
-    /// immediately revokes header rewriting on already-open HTTPS connections.
-    pub fn evaluate_https_rewrite(&self, flow: &MitmFlowContext) -> (bool, HeaderRewritePlan) {
+    /// Atomically checks HTTPS MITM decryption authorization, captures the linearizable
+    /// `policy_epoch` BEFORE reading `ca_trusted`/`config`, and computes the full URL request
+    /// policy (Block, Header rewrites, JSON Body rewrites) from that exact snapshot.
+    ///
+    /// Reading `policy_epoch` first guarantees that any concurrent revocation bumps the epoch
+    /// strictly past the returned value, preventing `LiveAuthGate` from caching stale `true`.
+    pub fn evaluate_https_request_policy(
+        &self,
+        flow: &MitmFlowContext,
+        path_and_query: &str,
+    ) -> (bool, u64, HttpRequestPolicy) {
+        let epoch = self.policy_epoch();
         if !self.is_ca_trusted() {
-            return (false, HeaderRewritePlan::default());
+            return (false, epoch, HttpRequestPolicy::default());
         }
         let Ok(cfg) = self.config.read() else {
-            return (false, HeaderRewritePlan::default());
+            return (false, epoch, HttpRequestPolicy::default());
         };
         let authorized = evaluate_mitm(&cfg, flow, 0).decrypt;
         if !authorized {
-            return (false, HeaderRewritePlan::default());
+            return (false, epoch, HttpRequestPolicy::default());
         }
-        let plan = evaluate_header_rewrite(&cfg, flow, 0);
-        (true, plan)
+        let plan = evaluate_request_policy(&cfg, flow, "https", path_and_query, 0);
+        (true, epoch, plan)
+    }
+
+    pub fn evaluate_https_rewrite(&self, flow: &MitmFlowContext) -> (bool, HeaderRewritePlan) {
+        let (ok, _epoch, plan) = self.evaluate_https_request_policy(flow, "/");
+        (ok, plan)
+    }
+
+    pub fn evaluate_connect_host_block(
+        &self,
+        flow: &MitmFlowContext,
+    ) -> Option<BlockedConnectMatch> {
+        if !self.is_ca_trusted() {
+            return None;
+        }
+        let Ok(cfg) = self.config.read() else {
+            return None;
+        };
+        evaluate_connect_host_block(&cfg, flow, 0)
+    }
+
+    pub fn evaluate_connect_pre_dial_block(
+        &self,
+        flow: &MitmFlowContext,
+        port: u16,
+    ) -> Option<BlockedConnectMatch> {
+        let Ok(cfg) = self.config.read() else {
+            return None;
+        };
+        if port != 80 && !self.is_ca_trusted() {
+            return None;
+        }
+        evaluate_connect_pre_dial_block(&cfg, flow, port, 0)
+    }
+
+    pub fn might_match_https_after_sni(&self, flow: &MitmFlowContext) -> bool {
+        if !self.is_ca_trusted() {
+            return false;
+        }
+        let Ok(cfg) = self.config.read() else {
+            return false;
+        };
+        might_match_https_after_sni(&cfg, flow, 0)
+    }
+
+    pub fn has_enabled_http_actions(&self) -> bool {
+        self.config
+            .read()
+            .map(|c| c.has_enabled_http_actions())
+            .unwrap_or(false)
     }
 
     pub fn has_enabled_header_rewrites(&self) -> bool {
-        self.config
-            .read()
-            .map(|c| c.has_enabled_header_rewrites())
-            .unwrap_or(false)
+        self.has_enabled_http_actions()
+    }
+
+    pub fn plan_http_request_policy(
+        &self,
+        flow: &MitmFlowContext,
+        scheme: &str,
+        path_and_query: &str,
+    ) -> HttpRequestPolicy {
+        let Ok(cfg) = self.config.read() else {
+            return HttpRequestPolicy::default();
+        };
+        evaluate_request_policy(&cfg, flow, scheme, path_and_query, 0)
+    }
+
+    pub fn plan_http_request_policy_pre_resolve(
+        &self,
+        flow: &MitmFlowContext,
+        scheme: &str,
+        path_and_query: &str,
+    ) -> (HttpRequestPolicy, bool) {
+        let Ok(cfg) = self.config.read() else {
+            return (HttpRequestPolicy::default(), false);
+        };
+        evaluate_request_policy_pre_resolve(&cfg, flow, scheme, path_and_query, 0)
     }
 
     pub fn plan_header_rewrite(&self, flow: &MitmFlowContext) -> HeaderRewritePlan {

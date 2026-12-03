@@ -228,6 +228,13 @@ pub struct TransparentRuntimeSnapshot {
     pub ss_server_port: u16,
     #[serde(default)]
     pub rules: Vec<TransparentRule>,
+    /// Compiled PAC proxy domains (GFWList + user rules) enforced by default fallback when
+    /// `mode == TransparentMode::Pac` so Transparent Proxy and System Proxy share identical routing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pac_proxy_domains: Vec<String>,
+    /// Compiled PAC direct override domains (`@@||...`) taking precedence over `pac_proxy_domains`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pac_direct_domains: Vec<String>,
     #[serde(default)]
     pub mitm: MitmConfig,
     /// Per-process secret token authenticated by the local HTTP/MITM proxy when the

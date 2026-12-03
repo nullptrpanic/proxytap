@@ -569,14 +569,16 @@ impl TrafficView {
 
     fn is_tcp_table_at_latest(&self, cx: &App) -> bool {
         let tbl = self.tcp_table.read(cx);
+        let row_count = tbl.delegate().rows_count(cx);
         let base = &tbl.vertical_scroll_handle.0.borrow().base_handle;
-        is_scroll_at_latest(base, self.tcp_time_sort == TimeSort::Desc)
+        is_table_scroll_at_latest(row_count, base, self.tcp_time_sort == TimeSort::Desc)
     }
 
     fn is_http_dom_table_at_latest(&self, cx: &App) -> bool {
         let tbl = self.http_dom_table.read(cx);
+        let row_count = tbl.delegate().rows_count(cx);
         let base = &tbl.vertical_scroll_handle.0.borrow().base_handle;
-        is_scroll_at_latest(base, self.http_time_sort == TimeSort::Desc)
+        is_table_scroll_at_latest(row_count, base, self.http_time_sort == TimeSort::Desc)
     }
 
     fn is_active_table_at_latest(&self, cx: &App) -> bool {
@@ -596,6 +598,9 @@ impl TrafficView {
                     TimeSort::Asc => count - 1,
                 };
                 t.scroll_to_row(row, cx);
+            } else {
+                t.vertical_scroll_handle = UniformListScrollHandle::new();
+                cx.notify();
             }
         });
     }
@@ -610,6 +615,9 @@ impl TrafficView {
                     TimeSort::Asc => count - 1,
                 };
                 t.scroll_to_row(row, cx);
+            } else {
+                t.vertical_scroll_handle = UniformListScrollHandle::new();
+                cx.notify();
             }
         });
     }
@@ -1191,6 +1199,10 @@ impl TrafficView {
         let expanded = self.expanded_tcp_groups.clone();
         self.tcp_table.update(cx, |table, cx| {
             table.delegate_mut().set_groups(&tcp_groups, &expanded);
+            if table.delegate().rows_count(cx) == 0 {
+                table.vertical_scroll_handle = UniformListScrollHandle::new();
+                table.clear_selection(cx);
+            }
             cx.notify();
         });
 
@@ -1201,6 +1213,10 @@ impl TrafficView {
             table
                 .delegate_mut()
                 .set_exchanges(&http_exchanges, &collapsed, now_ms, http_sort);
+            if table.delegate().rows_count(cx) == 0 {
+                table.vertical_scroll_handle = UniformListScrollHandle::new();
+                table.clear_selection(cx);
+            }
             cx.notify();
         });
 
@@ -1639,6 +1655,18 @@ impl Render for TrafficView {
                                         this.last_editor_text.clear();
                                         this.editor_has_folds = false;
                                         this.has_pending_live_updates = false;
+                                        this.tcp_table.update(cx, |t, cx| {
+                                            t.vertical_scroll_handle =
+                                                UniformListScrollHandle::new();
+                                            t.clear_selection(cx);
+                                        });
+                                        this.http_dom_table.update(cx, |t, cx| {
+                                            t.vertical_scroll_handle =
+                                                UniformListScrollHandle::new();
+                                            t.clear_selection(cx);
+                                        });
+                                        this.sse_scroll_handle = ScrollHandle::new();
+                                        this.ws_scroll_handle = ScrollHandle::new();
                                         this.detail_editor.update(cx, |ed, cx| {
                                             ed.unfold_all(cx);
                                             ed.set_value("", window, cx);
@@ -2085,6 +2113,22 @@ impl Render for TrafficView {
     }
 }
 
+fn table_scroll_is_at_latest(
+    row_count: usize,
+    scrolled_y: f32,
+    max_y: f32,
+    newest_first: bool,
+) -> bool {
+    // When a DataTable has 0 rows, gpui-component skips rendering the uniform_list,
+    // leaving stale offset / max_offset values in the scroll handle. An empty table
+    // must always be treated as "at latest" so live polling never freezes after clear
+    // or an empty filter.
+    if row_count == 0 {
+        return true;
+    }
+    scroll_offset_is_at_latest(scrolled_y, max_y, newest_first)
+}
+
 fn scroll_offset_is_at_latest(scrolled_y: f32, max_y: f32, newest_first: bool) -> bool {
     if max_y <= 0.0 {
         return true;
@@ -2100,4 +2144,10 @@ fn is_scroll_at_latest(handle: &ScrollHandle, newest_first: bool) -> bool {
     let scrolled_y: f32 = (-handle.offset().y).into();
     let max_y: f32 = handle.max_offset().y.into();
     scroll_offset_is_at_latest(scrolled_y, max_y, newest_first)
+}
+
+fn is_table_scroll_at_latest(row_count: usize, handle: &ScrollHandle, newest_first: bool) -> bool {
+    let scrolled_y: f32 = (-handle.offset().y).into();
+    let max_y: f32 = handle.max_offset().y.into();
+    table_scroll_is_at_latest(row_count, scrolled_y, max_y, newest_first)
 }

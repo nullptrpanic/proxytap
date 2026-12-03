@@ -28,6 +28,13 @@ fn bundled_gfwlist_decodes_and_compiles_thousands_of_domains() {
         rules.proxy_domains.len()
     );
     assert!(rules.proxy_domains.contains("google.com"));
+    assert!(
+        rules.proxy_domains.contains("google"),
+        "official ||google brand-TLD rule must compile so antigravity.google routes via proxy"
+    );
+    assert!(rules.proxy_domains.contains("openai.com"));
+    assert!(rules.proxy_domains.contains("chatgpt.com"));
+    assert!(!rules.proxy_domains.contains("feishu.cn"));
 }
 
 #[test]
@@ -324,6 +331,7 @@ fn generate_pac_with_mitm_routes_mitm_hosts_through_local_proxy_in_jxa() {
                 apps: vec!["*".to_string()],
                 hosts: vec!["skip.baidu.com".to_string()],
                 action: MitmRuleAction::Bypass,
+                url_rules: Vec::new(),
                 header_rewrites: Vec::new(),
             },
             MitmRule {
@@ -337,6 +345,7 @@ fn generate_pac_with_mitm_routes_mitm_hosts_through_local_proxy_in_jxa() {
                     "127.0.0.1".to_string(),
                 ],
                 action: MitmRuleAction::Decrypt,
+                url_rules: Vec::new(),
                 header_rewrites: Vec::new(),
             },
         ],
@@ -397,6 +406,7 @@ fn generate_pac_routes_plain_http_rewrites_when_mitm_is_off_in_jxa() {
                 apps: Vec::new(),
                 hosts: vec!["*.apple.com".to_string()],
                 action: MitmRuleAction::Bypass,
+                url_rules: Vec::new(),
                 header_rewrites: Vec::new(),
             },
             MitmRule {
@@ -406,6 +416,7 @@ fn generate_pac_routes_plain_http_rewrites_when_mitm_is_off_in_jxa() {
                 apps: Vec::new(),
                 hosts: vec!["*".to_string()],
                 action: MitmRuleAction::Decrypt,
+                url_rules: Vec::new(),
                 header_rewrites: vec![HeaderRewriteAction {
                     id: "rw1".to_string(),
                     enabled: true,
@@ -467,6 +478,7 @@ fn generate_pac_with_mitm_supports_ipv6_exact_cidr_and_range_in_jxa() {
                 apps: Vec::new(),
                 hosts: vec!["2001:db8::99".to_string()],
                 action: MitmRuleAction::Bypass,
+                url_rules: Vec::new(),
                 header_rewrites: Vec::new(),
             },
             MitmRule {
@@ -476,6 +488,7 @@ fn generate_pac_with_mitm_supports_ipv6_exact_cidr_and_range_in_jxa() {
                 apps: Vec::new(),
                 hosts: vec!["2001:db8::/32".to_string(), "fd00::10-fd00::20".to_string()],
                 action: MitmRuleAction::Decrypt,
+                url_rules: Vec::new(),
                 header_rewrites: Vec::new(),
             },
         ],
@@ -618,6 +631,7 @@ fn generate_pac_with_mitm_matches_rust_on_ipv4_mapped_ipv6_trailing_dots_and_mul
                 ".".to_string(),
             ],
             action: proxytap_mitm::MitmRuleAction::Decrypt,
+            url_rules: Vec::new(),
             header_rewrites: Vec::new(),
         }],
         rules_initialized: true,
@@ -665,4 +679,94 @@ fn generate_pac_with_mitm_matches_rust_on_ipv4_mapped_ipv6_trailing_dots_and_mul
             "PAC JS / Rust mismatch for host '{host}' (rust_decrypt={rust_decrypt})"
         );
     }
+}
+
+#[test]
+fn generate_pac_with_url_rules_supports_bypass_https_with_active_http_rewrite_in_jxa() {
+    use proxytap_mitm::{
+        HeaderRewriteAction, HeaderRewriteOp, HeaderRewriteTarget, MitmConfig, MitmRule,
+        MitmRuleAction, UrlRewriteRule, UrlRuleAction, UrlScheme,
+    };
+
+    let compiled = compile_rules("", "");
+    let mitm = MitmConfig {
+        enabled: true,
+        rules: vec![
+            MitmRule {
+                id: "bypass-with-http".to_string(),
+                name: "Apple Bypass + HTTP".to_string(),
+                enabled: true,
+                action: MitmRuleAction::Bypass,
+                url_rules: vec![UrlRewriteRule {
+                    id: "u1".to_string(),
+                    enabled: true,
+                    scheme: UrlScheme::Any,
+                    host: "*.apple.com".to_string(),
+                    path: "/config*".to_string(),
+                    action: UrlRuleAction::Rewrite,
+                    header_rewrites: vec![HeaderRewriteAction {
+                        id: "h1".to_string(),
+                        enabled: true,
+                        target: HeaderRewriteTarget::Request,
+                        op: HeaderRewriteOp::Set,
+                        name: "X-Test".to_string(),
+                        value: "1".to_string(),
+                    }],
+                    json_rewrites: Vec::new(),
+                }],
+                ..Default::default()
+            },
+            MitmRule {
+                id: "http-only-block".to_string(),
+                name: "HTTP Only Block".to_string(),
+                enabled: true,
+                action: MitmRuleAction::Decrypt,
+                url_rules: vec![UrlRewriteRule {
+                    id: "u2".to_string(),
+                    enabled: true,
+                    scheme: UrlScheme::Http,
+                    host: "ads.example.org".to_string(),
+                    path: "/*".to_string(),
+                    action: UrlRuleAction::Block,
+                    header_rewrites: Vec::new(),
+                    json_rewrites: Vec::new(),
+                }],
+                ..Default::default()
+            },
+        ],
+        rules_initialized: true,
+    };
+    let pac = generate_pac_with_mitm(&compiled, Some(&mitm), "127.0.0.1", 1087);
+    let script = format!(
+        "{pac}\nJSON.stringify([\
+            FindProxyForURL('https://swscan.apple.com/config', 'swscan.apple.com'),\
+            FindProxyForURL('http://swscan.apple.com/config', 'swscan.apple.com'),\
+            FindProxyForURL('http://swscan.apple.com/download/huge.pkg', 'swscan.apple.com'),\
+            FindProxyForURL('http://swscan.apple.com/Config', 'swscan.apple.com'),\
+            FindProxyForURL('https://ads.example.org/', 'ads.example.org'),\
+            FindProxyForURL('http://ads.example.org/banner', 'ads.example.org')\
+        ]);\n"
+    );
+    let output = Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", &script])
+        .output()
+        .expect("osascript runs on macOS");
+    assert!(
+        output.status.success(),
+        "osascript failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let results: Vec<String> =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim()).unwrap();
+    assert_eq!(
+        results,
+        vec![
+            "DIRECT",                       // Bypass card skips https://swscan.apple.com
+            "PROXY 127.0.0.1:1087; DIRECT", // Active http:// /config* path routed through proxy
+            "DIRECT",                       // Unmatched /download path on same host stays DIRECT!
+            "DIRECT",                       // Case-sensitive /Config does NOT match /config*
+            "DIRECT",                       // http-only Block rule does NOT force HTTPS MITM
+            "PROXY 127.0.0.1:1087; DIRECT", // http://ads.example.org routed to proxy for Block
+        ]
+    );
 }

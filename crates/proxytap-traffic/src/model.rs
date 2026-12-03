@@ -294,32 +294,116 @@ pub struct HeaderRewriteRecord {
     pub old_value: Option<String>,
 }
 
-/// Summary of all header rewrites actually applied to an HTTP exchange.
+/// Operation type recorded when ProxyTap rewrites a JSON body field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JsonBodyRewriteOp {
+    Add,
+    Edit,
+    Delete,
+}
+
+/// Outcome status of a single JSON body rewrite rule attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JsonBodyRewriteStatus {
+    Applied,
+    Rejected,
+}
+
+/// Record of a single JSON body field mutation (or type-mismatch rejection) performed on a
+/// request or response JSON payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JsonBodyRewriteRecord {
+    pub path: String,
+    pub op: JsonBodyRewriteOp,
+    pub status: JsonBodyRewriteStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Summary of all URL policy actions (Block, Header rewrites, JSON Body rewrites, or >4 MiB skip
+/// notices) applied to an HTTP exchange.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HttpRewriteSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_rule_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_rule_url: Option<String>,
+    #[serde(default)]
+    pub blocked: bool,
     #[serde(default)]
     pub request_changes: Vec<HeaderRewriteRecord>,
     #[serde(default)]
     pub response_changes: Vec<HeaderRewriteRecord>,
+    #[serde(default)]
+    pub request_body_changes: Vec<JsonBodyRewriteRecord>,
+    #[serde(default)]
+    pub response_body_changes: Vec<JsonBodyRewriteRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_body_skip_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_body_skip_reason: Option<String>,
 }
 
 impl HttpRewriteSummary {
+    pub fn applied_body_changes(&self) -> usize {
+        self.request_body_changes
+            .iter()
+            .chain(self.response_body_changes.iter())
+            .filter(|r| r.status == JsonBodyRewriteStatus::Applied)
+            .count()
+    }
+
+    pub fn has_body_warning(&self) -> bool {
+        self.request_body_skip_reason.is_some()
+            || self.response_body_skip_reason.is_some()
+            || self
+                .request_body_changes
+                .iter()
+                .chain(self.response_body_changes.iter())
+                .any(|r| r.status == JsonBodyRewriteStatus::Rejected)
+    }
+
     pub fn total_changes(&self) -> usize {
-        self.request_changes.len() + self.response_changes.len()
+        self.request_changes.len() + self.response_changes.len() + self.applied_body_changes()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.request_changes.is_empty() && self.response_changes.is_empty()
+        !self.blocked
+            && self.request_changes.is_empty()
+            && self.response_changes.is_empty()
+            && self.request_body_changes.is_empty()
+            && self.response_body_changes.is_empty()
+            && self.request_body_skip_reason.is_none()
+            && self.response_body_skip_reason.is_none()
     }
 
     pub fn merge(&mut self, other: Self) {
         if self.matched_rule_name.is_none() {
             self.matched_rule_name = other.matched_rule_name;
         }
+        if self.matched_rule_url.is_none() {
+            self.matched_rule_url = other.matched_rule_url;
+        }
+        self.blocked |= other.blocked;
         self.request_changes.extend(other.request_changes);
         self.response_changes.extend(other.response_changes);
+        self.request_body_changes.extend(other.request_body_changes);
+        self.response_body_changes
+            .extend(other.response_body_changes);
+        if self.request_body_skip_reason.is_none() {
+            self.request_body_skip_reason = other.request_body_skip_reason;
+        }
+        if self.response_body_skip_reason.is_none() {
+            self.response_body_skip_reason = other.response_body_skip_reason;
+        }
     }
 }
 
@@ -355,6 +439,10 @@ pub struct HttpExchangeMeta {
     pub route: TrafficRoute,
     pub source: TrafficSource,
     pub process: Option<ProcessInfo>,
+    /// True when intentionally blocked/dropped by a user URL Block rule (persists even if
+    /// detailed rewrite strings are shed under global payload budget pressure).
+    #[serde(default)]
+    pub blocked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -374,8 +462,11 @@ impl HttpExchangeMeta {
     }
 
     /// Returns `true` for transport/TLS/CONNECT/proxy errors or aborted/incomplete exchanges
-    /// (excluding normal HTTP 4xx/5xx responses returned cleanly by an upstream server).
+    /// (excluding normal HTTP 4xx/5xx responses and intentional URL Block drops).
     pub fn has_network_error(&self) -> bool {
+        if self.blocked {
+            return false;
+        }
         self.error.is_some()
             || (self.incomplete && !self.active)
             || (self.status.is_none() && !self.active)
@@ -394,12 +485,17 @@ pub struct HttpExchangeSnapshot {
     pub meta: HttpExchangeMeta,
     pub resp_wire_bytes: u64,
     pub request_headers: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_content_encoding: Option<String>,
+    /// Decompressed request body when `request_content_encoding` is gzip/deflate/br/zstd, else raw bytes.
     pub request_body: Vec<u8>,
     pub request_body_truncated: bool,
+    #[serde(default)]
+    pub request_decompressed: bool,
     pub response_headers: Vec<(String, String)>,
     #[serde(default)]
     pub headers_truncated: bool,
-    /// Decompressed response body when `content_encoding` is gzip/deflate/br, else raw bytes.
+    /// Decompressed response body when `content_encoding` is gzip/deflate/br/zstd, else raw bytes.
     pub response_body: Vec<u8>,
     pub response_body_truncated: bool,
     pub response_decompressed: bool,
@@ -435,6 +531,8 @@ pub struct HttpExchangeSummary {
     pub ws_frame_count: usize,
     #[serde(default)]
     pub rewrite_count: usize,
+    #[serde(default)]
+    pub body_rewrite_warning: bool,
 }
 
 impl std::ops::Deref for HttpExchangeSummary {
@@ -481,14 +579,22 @@ pub struct CurlCommand {
 
 impl HttpExchangeSnapshot {
     pub fn to_summary(&self) -> HttpExchangeSummary {
+        let mut meta = self.meta.clone();
+        if self.rewrite.as_ref().is_some_and(|r| r.blocked) {
+            meta.blocked = true;
+        }
         HttpExchangeSummary {
-            meta: self.meta.clone(),
+            meta,
             sse_event_count: self.sse_events.len(),
             ws_frame_count: self.ws_frames.len(),
             rewrite_count: self
                 .rewrite
                 .as_ref()
                 .map_or(0, HttpRewriteSummary::total_changes),
+            body_rewrite_warning: self
+                .rewrite
+                .as_ref()
+                .is_some_and(HttpRewriteSummary::has_body_warning),
         }
     }
 
@@ -517,6 +623,7 @@ impl HttpExchangeSnapshot {
             if k.starts_with(':')
                 || k.eq_ignore_ascii_case("content-length")
                 || k.eq_ignore_ascii_case("transfer-encoding")
+                || (self.request_decompressed && k.eq_ignore_ascii_case("content-encoding"))
             {
                 continue;
             }
@@ -658,7 +765,7 @@ pub enum TrafficEvent {
     HttpDirectAction {
         conn_id: u64,
         action: crate::http_action::HttpAction,
-        rewrite: Option<HttpRewriteSummary>,
+        rewrite: Option<Box<HttpRewriteSummary>>,
     },
     ConnClosed {
         conn_id: u64,
@@ -698,6 +805,7 @@ mod tests {
             route: TrafficRoute::Proxy,
             source: TrafficSource::SystemProxy,
             process: None,
+            blocked: false,
             error: None,
         }
     }
@@ -711,8 +819,10 @@ mod tests {
             meta,
             resp_wire_bytes: 0,
             request_headers,
+            request_content_encoding: None,
             request_body,
             request_body_truncated: false,
+            request_decompressed: false,
             response_headers: Vec::new(),
             headers_truncated: false,
             response_body: Vec::new(),
@@ -780,6 +890,7 @@ mod tests {
             sse_event_count: 0,
             ws_frame_count: 0,
             rewrite_count: 0,
+            body_rewrite_warning: false,
         };
         assert!(!base.has_network_error());
         assert!(!base.has_error());

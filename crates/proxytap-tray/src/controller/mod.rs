@@ -162,18 +162,20 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             && let Ok(text) = decode_gfwlist(&store.read_gfwlist_b64())
         {
             let compiled = compile_rules(&text, &store.read_user_rules_lossy());
+            let mitm_for_pac = (!config.transparent.enabled).then_some(&config.mitm);
             let pac_script = generate_pac_with_mitm(
                 &compiled,
-                Some(&config.mitm),
+                mitm_for_pac,
                 &config.http.listen_addr,
                 config.http.port,
             );
             let rule_count = compiled.rule_count();
-            let mitm_hash = hash_mitm_config(&config.mitm);
+            let mitm_hash = mitm_for_pac.map_or(0, hash_mitm_config);
             config.pac.rule_count = rule_count;
             cached_pac = Some(CachedPac {
                 listen_addr: config.http.listen_addr.clone(),
                 http_port: config.http.port,
+                pac_embeds_mitm: mitm_for_pac.is_some(),
                 mitm_hash,
                 pac_script,
                 proxy_domains: compiled.proxy_domains.into_iter().collect(),
@@ -393,7 +395,9 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                         cfg.transparent.enabled = false;
                         Ok(())
                     },
-                    |_, _| {},
+                    |guard, _| {
+                        guard.cached_pac = None;
+                    },
                 );
             }
         }

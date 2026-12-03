@@ -496,6 +496,9 @@ impl LogsView {
 
     fn is_table_at_latest(&self, cx: &App) -> bool {
         let tbl = self.table_state.read(cx);
+        if tbl.delegate().rows_count(cx) == 0 {
+            return true;
+        }
         let base = &tbl.vertical_scroll_handle.0.borrow().base_handle;
         let scrolled_y: f32 = (-base.offset().y).into();
         let max_y: f32 = base.max_offset().y.into();
@@ -732,6 +735,7 @@ impl LogsView {
                     });
                     this.table_state.update(cx, |table, cx| {
                         table.delegate_mut().set_rows(Vec::new());
+                        table.vertical_scroll_handle = UniformListScrollHandle::new();
                         table.clear_selection(cx);
                         cx.notify();
                     });

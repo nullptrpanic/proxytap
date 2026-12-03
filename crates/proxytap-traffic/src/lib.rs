@@ -1,5 +1,5 @@
 mod budget;
-mod decompress;
+pub mod decompress;
 mod http_action;
 mod hub;
 pub mod model;

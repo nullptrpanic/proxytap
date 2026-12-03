@@ -87,7 +87,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
     }
 
     fn build_mitm_pac_policy(&self, cfg: &Config) -> MitmPacRoutePolicy {
-        if cfg.mode == ProxyMode::Pac && cfg.uses_system_proxy() {
+        if cfg.mode == ProxyMode::Pac && cfg.uses_system_proxy() && !cfg.transparent.enabled {
             let cached = self.get_or_compile_pac(cfg);
             MitmPacRoutePolicy::PacSplit {
                 proxy_domains: cached.proxy_domains.into_iter().collect(),

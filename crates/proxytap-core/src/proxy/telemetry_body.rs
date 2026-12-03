@@ -13,14 +13,44 @@ use proxytap_mitm::{
     HeaderRewriteAction, HeaderRewriteOp, MitmFlowContext, validate_header_action,
 };
 use proxytap_traffic::{
-    HeaderRewriteRecord, HttpAction, HttpKind, HttpRewriteSummary, SseStreamParser, TrafficEvent,
-    TrafficReporter, TrafficRewriteOp, now_unix_ms,
+    HeaderRewriteRecord, HttpAction, HttpKind, HttpRewriteSummary, JsonBodyRewriteRecord,
+    SseStreamParser, TrafficEvent, TrafficReporter, TrafficRewriteOp, now_unix_ms,
 };
 
 use super::runtime::MitmRuntime;
 
 pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
 pub type ProxyResponse = Response<ProxyBody>;
+
+/// Service error returned from Hyper `service_fn` when a URL rule blocks a request.
+/// - On HTTP/1.1, Hyper drops the TCP connection immediately without sending an HTTP response.
+/// - On HTTP/2, Hyper sends `RST_STREAM` for the blocked stream only, leaving sibling streams intact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayServiceError {
+    BlockedByRule,
+}
+
+impl std::fmt::Display for RelayServiceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BlockedByRule => f.write_str("blocked by URL rule"),
+        }
+    }
+}
+
+impl std::error::Error for RelayServiceError {}
+
+/// Returns `true` when `err` originated from `RelayServiceError::BlockedByRule`.
+pub fn is_blocked_service_error(err: &hyper::Error) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if e.downcast_ref::<RelayServiceError>().is_some() {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
 
 const MAX_SSE_EVENT_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_HTTP1_HEADER_BUF_SIZE: usize = 512 * 1024;
@@ -369,11 +399,12 @@ pub fn classify_response_kind(status: StatusCode, headers: &HeaderMap) -> HttpKi
 
 pub(crate) fn has_content_encoding(headers: &HeaderMap) -> bool {
     headers
-        .get(hyper::header::CONTENT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
+        .get_all(hyper::header::CONTENT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| {
             let trimmed = v.trim();
-            !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("identity")
+            !trimmed.is_empty() && !proxytap_traffic::decompress::is_identity_encoding(trimmed)
         })
 }
 
@@ -387,12 +418,16 @@ pub struct LiveAuthGate {
 }
 
 impl LiveAuthGate {
-    pub fn new(mitm: Arc<MitmRuntime>, flow: MitmFlowContext, initial_authorized: bool) -> Self {
-        let epoch = mitm.policy_epoch();
+    pub fn with_epoch(
+        mitm: Arc<MitmRuntime>,
+        flow: MitmFlowContext,
+        initial_authorized: bool,
+        initial_epoch: u64,
+    ) -> Self {
         Self {
             mitm,
             flow,
-            last_epoch: AtomicU64::new(epoch),
+            last_epoch: AtomicU64::new(initial_epoch),
             authorized: AtomicBool::new(initial_authorized),
         }
     }
@@ -414,10 +449,10 @@ impl LiveAuthGate {
 /// zero payload copies after the 2 MiB capture window.
 const MAX_TELEMETRY_BODY_CAPTURE_BYTES: usize = 2 * 1024 * 1024 + 1;
 
-/// Streaming body wrapper that forwards every `hyper::body::Incoming` frame untouched while
-/// emitting bounded, non-blocking `TrafficEvent::HttpDirectAction` chunks and live SSE events.
-pub struct TelemetryBody {
-    inner: Incoming,
+/// Streaming body wrapper that forwards every frame untouched while emitting bounded,
+/// non-blocking `TrafficEvent::HttpDirectAction` chunks and live SSE events.
+pub struct TelemetryBody<B: Body<Data = Bytes, Error = hyper::Error> + Unpin = Incoming> {
+    inner: B,
     conn_id: u64,
     exchange_id: u64,
     reporter: TrafficReporter,
@@ -432,9 +467,12 @@ pub struct TelemetryBody {
     finished: bool,
 }
 
-impl TelemetryBody {
+impl<B> TelemetryBody<B>
+where
+    B: Body<Data = Bytes, Error = hyper::Error> + Unpin + Send + Sync + 'static,
+{
     pub fn request(
-        inner: Incoming,
+        inner: B,
         conn_id: u64,
         exchange_id: u64,
         reporter: TrafficReporter,
@@ -465,7 +503,7 @@ impl TelemetryBody {
 
     #[allow(clippy::too_many_arguments)]
     pub fn response(
-        inner: Incoming,
+        inner: B,
         conn_id: u64,
         exchange_id: u64,
         reporter: TrafficReporter,
@@ -516,12 +554,30 @@ impl TelemetryBody {
         }
         .boxed()
     }
+}
 
+impl<B: Body<Data = Bytes, Error = hyper::Error> + Unpin> TelemetryBody<B> {
     fn emit_finish(&mut self, aborted: bool) {
-        if !self.is_response || self.finished {
+        if self.finished {
             return;
         }
         self.finished = true;
+        if !self.is_response {
+            if !aborted
+                && !self.body_gap
+                && self.reporter.is_recording()
+                && self.auth_gate.as_ref().is_none_or(|g| g.is_authorized())
+            {
+                let _ = self.reporter.try_emit(TrafficEvent::HttpDirectAction {
+                    conn_id: self.conn_id,
+                    action: HttpAction::RequestFinished {
+                        exchange_id: self.exchange_id,
+                    },
+                    rewrite: None,
+                });
+            }
+            return;
+        }
         let now = now_unix_ms();
         let req_gap = self.shared_gap.load(Ordering::Acquire);
         let (sse_events, sse_truncated) = match self.sse.as_mut() {
@@ -551,7 +607,7 @@ impl TelemetryBody {
     }
 }
 
-impl Body for TelemetryBody {
+impl<B: Body<Data = Bytes, Error = hyper::Error> + Unpin> Body for TelemetryBody<B> {
     type Data = Bytes;
     type Error = hyper::Error;
 
@@ -653,7 +709,7 @@ impl Body for TelemetryBody {
     }
 }
 
-impl Drop for TelemetryBody {
+impl<B: Body<Data = Bytes, Error = hyper::Error> + Unpin> Drop for TelemetryBody<B> {
     fn drop(&mut self) {
         let aborted = !self.inner.is_end_stream();
         self.emit_finish(aborted);
@@ -738,7 +794,10 @@ pub(crate) fn emit_request_started_action(
     header_bytes: u64,
     started_at_ms: i64,
     matched_rule_name: Option<String>,
+    matched_rule_url: Option<String>,
     request_changes: Vec<HeaderRewriteRecord>,
+    request_body_changes: Vec<JsonBodyRewriteRecord>,
+    request_body_skip_reason: Option<String>,
 ) -> bool {
     let Some((conn_id, reporter)) = telemetry else {
         return false;
@@ -746,11 +805,18 @@ pub(crate) fn emit_request_started_action(
     if !reporter.is_recording() {
         return false;
     }
-    let rewrite = (!request_changes.is_empty()).then_some(HttpRewriteSummary {
+    let summary = HttpRewriteSummary {
         matched_rule_name,
+        matched_rule_url,
+        blocked: false,
         request_changes,
         response_changes: Vec::new(),
-    });
+        request_body_changes,
+        response_body_changes: Vec::new(),
+        request_body_skip_reason,
+        response_body_skip_reason: None,
+    };
+    let rewrite = (!summary.is_empty()).then(|| Box::new(summary));
     reporter.try_emit(TrafficEvent::HttpDirectAction {
         conn_id: *conn_id,
         action: HttpAction::RequestStarted {
@@ -770,6 +836,68 @@ pub(crate) fn emit_request_started_action(
     })
 }
 
+/// Emits a complete blocked request lifecycle (`RequestStarted` with `blocked = true` +
+/// `ResponseFinished`) without touching upstream.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_blocked_request_action(
+    telemetry: Option<&(u64, TrafficReporter)>,
+    exchange_id: u64,
+    method: &str,
+    scheme: &str,
+    host: &str,
+    port: u16,
+    path: String,
+    protocol: &str,
+    headers: Vec<(String, String)>,
+    header_bytes: u64,
+    matched_rule_name: Option<String>,
+    matched_rule_url: Option<String>,
+) {
+    let Some((conn_id, reporter)) = telemetry else {
+        return;
+    };
+    if !reporter.is_recording() {
+        return;
+    }
+    let now = now_unix_ms();
+    let started = reporter.try_emit(TrafficEvent::HttpDirectAction {
+        conn_id: *conn_id,
+        action: HttpAction::RequestStarted {
+            exchange_id,
+            stream_id: None,
+            method: method.to_string(),
+            scheme: scheme.to_string(),
+            host: host.to_string(),
+            port,
+            path,
+            protocol: protocol.to_string(),
+            headers,
+            header_bytes,
+            timestamp_ms: now,
+        },
+        rewrite: Some(Box::new(HttpRewriteSummary {
+            matched_rule_name,
+            matched_rule_url,
+            blocked: true,
+            ..Default::default()
+        })),
+    });
+    if started {
+        reporter.emit_lifecycle(TrafficEvent::HttpDirectAction {
+            conn_id: *conn_id,
+            action: HttpAction::ResponseFinished {
+                exchange_id,
+                timestamp_ms: now,
+                sse_events: Vec::new(),
+                sse_truncated: false,
+                aborted: true,
+                error: None,
+            },
+            rewrite: None,
+        });
+    }
+}
+
 /// Shared helper emitting `HttpAction::ResponseStarted` with optional post-rewrite summary.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_response_started_action(
@@ -780,16 +908,26 @@ pub(crate) fn emit_response_started_action(
     headers: &HeaderMap,
     kind: HttpKind,
     matched_rule_name: Option<String>,
+    matched_rule_url: Option<String>,
     response_changes: Vec<HeaderRewriteRecord>,
+    response_body_changes: Vec<JsonBodyRewriteRecord>,
+    response_body_skip_reason: Option<String>,
 ) {
     let Some((conn_id, reporter)) = telemetry else {
         return;
     };
-    let rewrite = (!response_changes.is_empty()).then_some(HttpRewriteSummary {
+    let summary = HttpRewriteSummary {
         matched_rule_name,
+        matched_rule_url,
+        blocked: false,
         request_changes: Vec::new(),
         response_changes,
-    });
+        request_body_changes: Vec::new(),
+        response_body_changes,
+        request_body_skip_reason: None,
+        response_body_skip_reason,
+    };
+    let rewrite = (!summary.is_empty()).then(|| Box::new(summary));
     reporter.emit_lifecycle(TrafficEvent::HttpDirectAction {
         conn_id: *conn_id,
         action: HttpAction::ResponseStarted {

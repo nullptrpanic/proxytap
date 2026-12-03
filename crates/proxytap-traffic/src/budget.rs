@@ -1,6 +1,7 @@
 use crate::http_action::HttpAction;
 use crate::model::{
-    HeaderRewriteRecord, HttpExchangeSnapshot, HttpRewriteSummary, SseEvent, TrafficEvent,
+    HeaderRewriteRecord, HttpExchangeSnapshot, HttpRewriteSummary, JsonBodyRewriteRecord, SseEvent,
+    TrafficEvent,
 };
 use crate::sse::truncate_utf8;
 
@@ -44,6 +45,15 @@ pub(crate) fn rewrite_record_bytes(rec: &HeaderRewriteRecord) -> usize {
         .saturating_add(rec.old_value.as_ref().map_or(0, String::len))
 }
 
+pub(crate) fn json_rewrite_record_bytes(rec: &JsonBodyRewriteRecord) -> usize {
+    rec.path
+        .len()
+        .saturating_add(rec.value_type.as_ref().map_or(0, String::len))
+        .saturating_add(rec.old_value.as_ref().map_or(0, String::len))
+        .saturating_add(rec.new_value.as_ref().map_or(0, String::len))
+        .saturating_add(rec.reason.as_ref().map_or(0, String::len))
+}
+
 pub(crate) fn rewrite_summary_bytes_with_overhead(
     rewrite: Option<&HttpRewriteSummary>,
     per_record_overhead: usize,
@@ -53,11 +63,29 @@ pub(crate) fn rewrite_summary_bytes_with_overhead(
     };
     let rec_bytes =
         |rec: &HeaderRewriteRecord| rewrite_record_bytes(rec).saturating_add(per_record_overhead);
+    let json_rec_bytes = |rec: &JsonBodyRewriteRecord| {
+        json_rewrite_record_bytes(rec).saturating_add(per_record_overhead)
+    };
     r.matched_rule_name
         .as_ref()
         .map_or(0, String::len)
+        .saturating_add(r.matched_rule_url.as_ref().map_or(0, String::len))
+        .saturating_add(r.request_body_skip_reason.as_ref().map_or(0, String::len))
+        .saturating_add(r.response_body_skip_reason.as_ref().map_or(0, String::len))
         .saturating_add(r.request_changes.iter().map(rec_bytes).sum::<usize>())
         .saturating_add(r.response_changes.iter().map(rec_bytes).sum::<usize>())
+        .saturating_add(
+            r.request_body_changes
+                .iter()
+                .map(json_rec_bytes)
+                .sum::<usize>(),
+        )
+        .saturating_add(
+            r.response_body_changes
+                .iter()
+                .map(json_rec_bytes)
+                .sum::<usize>(),
+        )
 }
 
 pub(crate) fn rewrite_summary_bytes(rewrite: Option<&HttpRewriteSummary>) -> usize {
@@ -67,6 +95,7 @@ pub(crate) fn rewrite_summary_bytes(rewrite: Option<&HttpRewriteSummary>) -> usi
 pub(crate) fn meta_header_bytes(ex: &HttpExchangeSnapshot) -> usize {
     ex.content_type.as_ref().map_or(0, String::len)
         + ex.content_encoding.as_ref().map_or(0, String::len)
+        + ex.request_content_encoding.as_ref().map_or(0, String::len)
 }
 
 fn estimate_header_pairs_bytes(headers: &[(String, String)]) -> usize {
@@ -118,7 +147,7 @@ pub(crate) fn estimate_event_bytes(event: &TrafficEvent) -> usize {
         TrafficEvent::HttpDirectAction {
             action, rewrite, ..
         } => {
-            let rw = estimate_rewrite_bytes(rewrite.as_ref());
+            let rw = estimate_rewrite_bytes(rewrite.as_deref());
             let act = match action {
                 HttpAction::RequestStarted {
                     method,
@@ -136,6 +165,7 @@ pub(crate) fn estimate_event_bytes(event: &TrafficEvent) -> usize {
                     .saturating_add(protocol.len())
                     .saturating_add(estimate_header_pairs_bytes(headers)),
                 HttpAction::RequestBodyChunk { data, .. } => 128usize.saturating_add(data.len()),
+                HttpAction::RequestFinished { .. } => 64,
                 HttpAction::ResponseStarted {
                     status_text,
                     protocol,
@@ -212,7 +242,7 @@ pub(crate) fn cap_event_before_enqueue(
         action, rewrite, ..
     } = event
     {
-        if let Some(rw) = rewrite.as_mut() {
+        if let Some(rw) = rewrite.as_deref_mut() {
             cap_rewrite_summary(rw, rewrite_pre_cap);
         }
         match action {
@@ -229,8 +259,26 @@ pub(crate) fn cap_event_before_enqueue(
                 *host = h;
                 let (p, _) = cap_retained_string(std::mem::take(path), MAX_RETAINED_PATH_BYTES);
                 *path = p;
-                let (capped, _) = cap_retained_headers(std::mem::take(headers), header_pre_cap);
-                *headers = capped;
+                let orig = std::mem::take(headers);
+                let total_hdr_bytes: usize = orig.iter().map(|(k, v)| k.len() + v.len()).sum();
+                if total_hdr_bytes > header_pre_cap {
+                    // Hoist `content-encoding` ahead of truncation so request body decompression
+                    // still succeeds even when oversized request headers are capped.
+                    let mut prioritized = Vec::with_capacity(orig.len().min(64));
+                    let mut rest = Vec::new();
+                    for (k, v) in orig {
+                        if k.eq_ignore_ascii_case("content-encoding") {
+                            prioritized.push((k, v));
+                        } else {
+                            rest.push((k, v));
+                        }
+                    }
+                    prioritized.extend(rest);
+                    let (capped, _) = cap_retained_headers(prioritized, header_pre_cap);
+                    *headers = capped;
+                } else {
+                    *headers = orig;
+                }
             }
             HttpAction::ResponseStarted {
                 status_text,
@@ -322,13 +370,22 @@ pub(crate) fn cap_retained_headers(
 
 pub(crate) fn cap_rewrite_summary(summary: &mut HttpRewriteSummary, cap: usize) -> bool {
     let mut truncated = false;
-    if let Some(name) = summary.matched_rule_name.as_mut()
-        && name.len() > cap
-    {
-        *name = truncate_utf8(name, cap).to_string();
-        truncated = true;
-    }
-    let mut used = summary.matched_rule_name.as_ref().map_or(0, String::len);
+    let mut used = 0usize;
+    let mut cap_opt_str = |opt: &mut Option<String>| {
+        if let Some(s) = opt.as_mut() {
+            let rem = cap.saturating_sub(used);
+            if s.len() > rem {
+                *s = truncate_utf8(s, rem).to_string();
+                truncated = true;
+            }
+            used += s.len();
+        }
+    };
+    cap_opt_str(&mut summary.matched_rule_name);
+    cap_opt_str(&mut summary.matched_rule_url);
+    cap_opt_str(&mut summary.request_body_skip_reason);
+    cap_opt_str(&mut summary.response_body_skip_reason);
+
     for list in [&mut summary.request_changes, &mut summary.response_changes] {
         let mut kept = Vec::with_capacity(list.len());
         for mut rec in std::mem::take(list) {
@@ -353,6 +410,38 @@ pub(crate) fn cap_rewrite_summary(summary: &mut HttpRewriteSummary, cap: usize) 
                     truncated = true;
                 }
                 used += old.len();
+            }
+            kept.push(rec);
+        }
+        *list = kept;
+    }
+
+    for list in [
+        &mut summary.request_body_changes,
+        &mut summary.response_body_changes,
+    ] {
+        let mut kept = Vec::with_capacity(list.len());
+        for mut rec in std::mem::take(list) {
+            let remaining = cap.saturating_sub(used);
+            if remaining == 0 || rec.path.len() > remaining {
+                truncated = true;
+                break;
+            }
+            used += rec.path.len();
+            for field in [
+                &mut rec.value_type,
+                &mut rec.old_value,
+                &mut rec.new_value,
+                &mut rec.reason,
+            ] {
+                if let Some(s) = field.as_mut() {
+                    let rem = cap.saturating_sub(used);
+                    if s.len() > rem {
+                        *s = truncate_utf8(s, rem).to_string();
+                        truncated = true;
+                    }
+                    used += s.len();
+                }
             }
             kept.push(rec);
         }
@@ -428,6 +517,9 @@ pub(crate) fn shed_exchange_headers_and_rewrite(ex: &mut HttpExchangeSnapshot) -
     }
     if ex.content_encoding.is_some() {
         ex.content_encoding = None;
+    }
+    if ex.request_content_encoding.is_some() {
+        ex.request_content_encoding = None;
     }
     if ex.rewrite.is_some() {
         ex.rewrite = None;

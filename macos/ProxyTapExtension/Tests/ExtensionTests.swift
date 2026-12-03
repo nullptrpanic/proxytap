@@ -208,7 +208,9 @@ func runRuleEngineTests() {
                 action: .proxy,
                 proxyId: "does-not-exist"
             )
-        ]
+        ],
+        pacProxyDomains: ["google.com", "google", "openai.com", "chatgpt.com"],
+        pacDirectDomains: ["dl.google.com"]
     )
     engine.update(snapshot: snap)
 
@@ -264,17 +266,32 @@ func runRuleEngineTests() {
         "Dangling proxy_id falls back to dynamic local HTTP proxy"
     )
 
-    // Default fallback is completely decoupled from system proxy mode (PAC/Global/Manual)
-    // and always routes unmatched traffic to the configured default proxy (local port 2087).
+    // Default fallback follows unified PAC routing in PAC mode: GFWList/user-rule domains go via
+    // proxy, while non-PAC domestic domains and direct overrides stay direct.
     assertEqual(
         engine.evaluateFull(FlowInput(pid: 123, appIdentities: ["curl"], hostname: "www.google.com", remoteIP: "142.250.1.1", remotePort: 443)),
         .proxy(ResolvedProxy(host: "127.0.0.1", port: 2087, username: nil, password: nil, isLocalBuiltin: true)),
-        "Unmatched domain uses default proxy"
+        "PAC proxy domain uses default proxy"
     )
     assertEqual(
-        engine.evaluateFull(FlowInput(pid: 123, appIdentities: ["curl"], hostname: "baidu.com", remoteIP: "110.242.68.66", remotePort: 443)),
+        engine.evaluateFull(FlowInput(pid: 123, appIdentities: ["ChatGPT"], hostname: "chat.openai.com", remoteIP: "104.18.1.1", remotePort: 443)),
         .proxy(ResolvedProxy(host: "127.0.0.1", port: 2087, username: nil, password: nil, isLocalBuiltin: true)),
-        "Unmatched domain in PAC mode still uses default proxy (decoupled)"
+        "PAC openai.com routes via proxy"
+    )
+    assertEqual(
+        engine.evaluateFull(FlowInput(pid: 123, appIdentities: ["Google Chrome"], hostname: "antigravity.google", remoteIP: "142.250.1.1", remotePort: 443)),
+        .proxy(ResolvedProxy(host: "127.0.0.1", port: 2087, username: nil, password: nil, isLocalBuiltin: true)),
+        "PAC brand TLD google routes antigravity.google via proxy"
+    )
+    assertEqual(
+        engine.evaluateFull(FlowInput(pid: 123, appIdentities: ["curl"], hostname: "dl.google.com", remoteIP: "142.250.1.1", remotePort: 443)),
+        .direct,
+        "PAC direct override beats parent proxy domain"
+    )
+    assertEqual(
+        engine.evaluateFull(FlowInput(pid: 123, appIdentities: ["Lark"], hostname: "msg16-frontier-hl.feishu.cn", remoteIP: "114.80.10.138", remotePort: 443)),
+        .direct,
+        "Unmatched domestic domain in PAC mode stays direct"
     )
 
     // Pre-peek fast path settles direct IP range rules without peeking
@@ -430,9 +447,17 @@ struct SharedTransparentFixture: Decodable {
             case remoteIP = "remote_ip"
         }
     }
+    let pacProxyDomains: [String]?
+    let pacDirectDomains: [String]?
     let proxies: [ProxyServerConfig]
     let rules: [RuleConfig]
     let cases: [Case]
+
+    enum CodingKeys: String, CodingKey {
+        case proxies, rules, cases
+        case pacProxyDomains = "pac_proxy_domains"
+        case pacDirectDomains = "pac_direct_domains"
+    }
 }
 
 func runSharedTransparentRuleParityTests() {
@@ -456,7 +481,9 @@ func runSharedTransparentRuleParityTests() {
             hostPid: 4242,
             ssServerHost: "9.9.9.9",
             ssServerPort: 8388,
-            rules: fixture.rules
+            rules: fixture.rules,
+            pacProxyDomains: fixture.pacProxyDomains ?? [],
+            pacDirectDomains: fixture.pacDirectDomains ?? []
         ))
         let decision = engine.evaluateFull(FlowInput(
             pid: 123,
@@ -858,6 +885,136 @@ func runSettingsCoordinatorAndAuditTokenTests() {
     }
 }
 
+func runUrlRulesMitmParityTests() {
+    // 1. Default Rust v2 `url_rules` JSON snapshot (no `hosts` / `header_rewrites` keys emitted):
+    //    Card 1: Apple Bypass (`*.apple.com`, `*.icloud.com`), with one active HTTP JSON rewrite on `swscan.apple.com`
+    //    Card 2: Targeted Decrypt (`api.example.com`, `scheme: "https"`, JSON rewrite)
+    //    Card 3: Plain HTTP Block (`ads.example.org`, `scheme: "http"`, `action: "block"`)
+    //    Card 4: Catch-all Decrypt (`*`) is NOT present — verifies targeted Decrypt NEVER turns into `*`!
+    let v2Json = """
+    {
+      "cmd": "update_config",
+      "proxy_active": true,
+      "mode": "pac",
+      "local_http_host": "127.0.0.1",
+      "local_http_port": 1087,
+      "default_action": "direct",
+      "host_pid": 9999,
+      "rules": [],
+      "mitm": {
+        "enabled": true,
+        "rules": [
+          {
+            "id": "mitm-apple-pinning",
+            "name": "Apple",
+            "enabled": true,
+            "apps": [],
+            "action": "bypass",
+            "url_rules": [
+              {
+                "id": "a1",
+                "enabled": true,
+                "scheme": "http",
+                "host": "swscan.apple.com",
+                "path": "/config*",
+                "action": "rewrite",
+                "header_rewrites": [],
+                "json_rewrites": [
+                  { "id": "j1", "enabled": true, "target": "response", "op": "edit", "path": "test.flag", "value": "true" }
+                ]
+              },
+              {
+                "id": "a2",
+                "enabled": true,
+                "scheme": "http",
+                "host": "*.apple.com",
+                "path": "*",
+                "action": "rewrite",
+                "header_rewrites": [],
+                "json_rewrites": []
+              }
+            ]
+          },
+          {
+            "id": "targeted-api",
+            "name": "Targeted API",
+            "enabled": true,
+            "apps": [],
+            "action": "decrypt",
+            "url_rules": [
+              {
+                "id": "u-api",
+                "enabled": true,
+                "scheme": "https",
+                "host": "api.example.com",
+                "path": "/v1/*",
+                "action": "rewrite",
+                "header_rewrites": [],
+                "json_rewrites": [
+                  { "id": "j2", "enabled": true, "target": "response", "op": "edit", "path": "location.[0]", "value": "shanghai" }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "http-block",
+            "name": "HTTP Block",
+            "enabled": true,
+            "apps": [],
+            "action": "decrypt",
+            "url_rules": [
+              {
+                "id": "u-blk",
+                "enabled": true,
+                "scheme": "http",
+                "host": "ads.example.org",
+                "path": "/*",
+                "action": "block",
+                "header_rewrites": [],
+                "json_rewrites": []
+              }
+            ]
+          }
+        ]
+      },
+      "mitm_internal_token": "tok-v2"
+    }
+    """
+    let snap = try! JSONDecoder().decode(RuntimeSnapshot.self, from: Data(v2Json.utf8))
+    let engine = RuleEngine()
+    engine.update(snapshot: snap)
+
+    // Apple HTTPS is bypassed (must NOT swallow non-Apple targeted Decrypt!).
+    let appleHttps = FlowInput(pid: 123, appIdentities: ["curl"], hostname: "id.apple.com", remoteIP: "17.1.1.1", remotePort: 443)
+    assertTrue(!engine.shouldMitmDecrypt(appleHttps), "Apple HTTPS bypassed by url_rules")
+    assertTrue(!engine.shouldHttpRewrite(appleHttps), "Apple non-rewritten HTTP stays untouched")
+
+    // Bypass card still allows active HTTP JSON rewrite on swscan.apple.com!
+    let swscanHttp = FlowInput(pid: 123, appIdentities: ["curl"], hostname: "swscan.apple.com", remoteIP: "17.1.1.2", remotePort: 80)
+    assertTrue(!engine.shouldMitmDecrypt(swscanHttp), "Bypass card never decrypts swscan.apple.com HTTPS")
+    assertTrue(engine.shouldHttpRewrite(swscanHttp), "Bypass card activates plain HTTP JSON rewrite on swscan.apple.com")
+    assertEqual(engine.evaluatePrePeek(swscanHttp), .needsPeek, "Active HTTP JSON rewrite peaks direct flow")
+
+    // Targeted Decrypt card decrypts ONLY api.example.com HTTPS, NOT unrelated domains!
+    let apiHttps = FlowInput(pid: 123, appIdentities: ["curl"], hostname: "api.example.com", remoteIP: "93.184.216.34", remotePort: 443)
+    let otherHttps = FlowInput(pid: 123, appIdentities: ["curl"], hostname: "pinned.bank.com", remoteIP: "93.184.216.35", remotePort: 443)
+    assertTrue(engine.shouldMitmDecrypt(apiHttps), "Targeted Decrypt card decrypts api.example.com")
+    assertTrue(!engine.shouldHttpRewrite(apiHttps), "HTTPS-only rule does not trigger plain HTTP rewrite")
+    assertTrue(!engine.shouldMitmDecrypt(otherHttps), "Targeted Decrypt card MUST NOT widen to unrelated hosts")
+    assertEqual(engine.evaluatePrePeek(otherHttps), .direct, "Unrelated Direct host stays fast-path direct")
+
+    // HTTP-only Block rule triggers HTTP interception, NOT HTTPS MITM!
+    let adsFlow = FlowInput(pid: 123, appIdentities: ["curl"], hostname: "ads.example.org", remoteIP: "93.184.216.36", remotePort: 80)
+    assertTrue(!engine.shouldMitmDecrypt(adsFlow), "HTTP-only Block rule must not decrypt HTTPS")
+    assertTrue(engine.shouldHttpRewrite(adsFlow), "HTTP-only Block rule triggers HTTP interception")
+    assertEqual(engine.evaluatePrePeek(adsFlow), .needsPeek, "HTTP Block flow peeks to hairpin for drop")
+
+    // Invalid JSON path rules must NOT trigger interception.
+    assertTrue(!JsonBodyRewriteActionConfig(enabled: true, path: "bad..path").isActiveCandidate, "Invalid JSON path rejected")
+    assertTrue(!JsonBodyRewriteActionConfig(enabled: true, path: "").isActiveCandidate, "Empty JSON path rejected")
+    assertTrue(JsonBodyRewriteActionConfig(enabled: true, path: "[2].\"test\"").isActiveCandidate, "Valid quoted JSON path accepted")
+}
+
 @main
 struct ExtensionTestRunner {
     static func main() {
@@ -866,6 +1023,7 @@ struct ExtensionTestRunner {
         runSharedTransparentRuleParityTests()
         runRelayPolicyTests()
         runHttpRewriteExtensionTests()
+        runUrlRulesMitmParityTests()
         runSettingsCoordinatorAndAuditTokenTests()
         print("ALL SWIFT EXTENSION TESTS PASSED")
     }

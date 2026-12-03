@@ -24,17 +24,19 @@ use crate::dns_resolve::RemoteDnsCache;
 use crate::process::resolve_local_tcp_process;
 use crate::traffic_tap::{ConnTelemetryGuard, MeteredTapStream};
 
+use super::body_rewrite::{MAX_JSON_REWRITE_BODY_BYTES, maybe_rewrite_json_body};
 use super::connect::{
     SELF_LOOP_DIAL_ERR, UpstreamDialMode, is_loopback_host, is_self_proxy_host,
     literal_or_loopback_ip, parse_authority_with_default,
 };
-use super::dial::connect_upstream_tcp;
+use super::dial::{connect_direct_candidates, connect_upstream_tcp, resolve_direct_candidates};
 use super::runtime::MitmRuntime;
 use super::telemetry_body::{
     ExchangeFinishGuard, MAX_HTTP1_HEADER_BUF_SIZE, MAX_HTTP1_HEADERS, ProxyBody, ProxyResponse,
-    TelemetryBody, apply_header_rewrites, build_host_flow_context, classify_response_kind,
-    emit_request_started_action, emit_response_started_action, empty_status_response,
-    estimate_header_bytes, has_content_encoding, headers_to_pairs, is_upgrade_request,
+    RelayServiceError, TelemetryBody, apply_header_rewrites, build_host_flow_context,
+    classify_response_kind, emit_blocked_request_action, emit_request_started_action,
+    emit_response_started_action, empty_status_response, estimate_header_bytes,
+    has_content_encoding, headers_to_pairs, is_blocked_service_error, is_upgrade_request,
     strip_hop_by_hop_headers_preserving_upgrade,
 };
 use super::tls_mitm::LOCAL_PROCESS_RESOLVE_SEM;
@@ -171,26 +173,24 @@ where
         let req_cancel = conn_cancel.clone();
         async move {
             let exchange_id = next_ex_id.fetch_add(1, Ordering::Relaxed);
-            Ok::<_, std::convert::Infallible>(
-                forward_single_plain_http_request(
-                    req,
-                    exchange_id,
-                    peer_addr,
-                    local_addr,
-                    ss_context,
-                    ss_balancer,
-                    mitm_runtime,
-                    traffic_reporter,
-                    dns_cache,
-                    proc_tracker,
-                    req_cancel,
-                )
-                .await,
+            forward_single_plain_http_request(
+                req,
+                exchange_id,
+                peer_addr,
+                local_addr,
+                ss_context,
+                ss_balancer,
+                mitm_runtime,
+                traffic_reporter,
+                dns_cache,
+                proc_tracker,
+                req_cancel,
             )
+            .await
         }
     });
 
-    hyper::server::conn::http1::Builder::new()
+    match hyper::server::conn::http1::Builder::new()
         .preserve_header_case(true)
         .title_case_headers(true)
         .auto_date_header(false)
@@ -199,7 +199,11 @@ where
         .serve_connection(TokioIo::new(client_stream), svc)
         .with_upgrades()
         .await
-        .map_err(|e| e.to_string())
+    {
+        Ok(()) => Ok(()),
+        Err(e) if is_blocked_service_error(&e) => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 fn extract_hyper_http_target(req: &Request<Incoming>) -> Option<(String, u16, String)> {
@@ -247,9 +251,9 @@ async fn forward_single_plain_http_request(
     dns_cache: Arc<RemoteDnsCache>,
     proc_tracker: Arc<Mutex<PlainClientProcess>>,
     conn_cancel: CancellationToken,
-) -> ProxyResponse {
+) -> Result<ProxyResponse, RelayServiceError> {
     if req.method() == hyper::Method::CONNECT {
-        return empty_status_response(StatusCode::METHOD_NOT_ALLOWED);
+        return Ok(empty_status_response(StatusCode::METHOD_NOT_ALLOWED));
     }
     // Fail closed before dialing: non-CONNECT proxy entry only forwards plaintext `http://`.
     // Rejecting `https://` (or any other explicit scheme) prevents leaking HTTPS headers/bodies
@@ -257,17 +261,24 @@ async fn forward_single_plain_http_request(
     if let Some(scheme) = req.uri().scheme_str()
         && !scheme.eq_ignore_ascii_case("http")
     {
-        return empty_status_response(StatusCode::NOT_IMPLEMENTED);
+        return Ok(empty_status_response(StatusCode::NOT_IMPLEMENTED));
     }
     let Some((host, port, authority_str)) = extract_hyper_http_target(&req) else {
-        return empty_status_response(StatusCode::BAD_REQUEST);
+        return Ok(empty_status_response(StatusCode::BAD_REQUEST));
     };
 
     // Guard against connecting back to ProxyTap's own HTTP proxy listener (including LAN IP when
     // listening on `0.0.0.0`, `[::]`, or a specific local interface address).
     if is_self_proxy_host(&host, port, local_addr) {
-        return empty_status_response(StatusCode::FORBIDDEN);
+        return Ok(empty_status_response(StatusCode::FORBIDDEN));
     }
+
+    let origin_path = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| "/".to_string());
+    let req_method = req.method().clone();
 
     let dial_direct = mitm_runtime.as_ref().map_or_else(
         || is_loopback_host(&host),
@@ -283,19 +294,162 @@ async fn forward_single_plain_http_request(
     } else {
         TrafficRoute::Proxy
     };
-    let (upstream, resolved_ip) = match connect_upstream_tcp(
-        Arc::clone(&ss_context),
-        &ss_balancer,
-        &host,
-        port,
-        &dial_mode,
-        local_addr,
-    )
-    .await
-    {
+
+    // Evaluate hostname/IP-literal URL rules BEFORE dialing upstream so blocked requests never
+    // touch the upstream server. If an earlier enabled IP/CIDR rule could override or block once
+    // DNS resolves locally, resolve DNS first and evaluate against the exact target IP before
+    // initiating any TCP SYN.
+    let can_resolve_ip_locally =
+        matches!(dial_mode, UpstreamDialMode::Direct) || ss_balancer.is_empty();
+    let (pre_dial_plan, needs_ip_resolution) = mitm_runtime
+        .as_ref()
+        .map(|rt| {
+            let literal_ip = literal_or_loopback_ip(&host);
+            let flow = build_host_flow_context(&host, literal_ip.as_deref(), &[], false);
+            rt.plan_http_request_policy_pre_resolve(&flow, "http", &origin_path)
+        })
+        .unwrap_or_default();
+    if pre_dial_plan.blocked && !(needs_ip_resolution && can_resolve_ip_locally) {
+        if traffic_reporter.is_recording() {
+            let req_conn_id = traffic_reporter.next_conn_id();
+            let now = now_unix_ms();
+            let process = proc_tracker.lock().ok().and_then(|g| match &*g {
+                PlainClientProcess::Resolved(p) => Some(p.clone()),
+                _ => None,
+            });
+            traffic_reporter.emit(TrafficEvent::ConnOpened {
+                conn_id: req_conn_id,
+                started_at_ms: now,
+                dest_host: host.clone(),
+                dest_ip: literal_or_loopback_ip(&host),
+                dest_port: port,
+                route,
+                source: TrafficSource::SystemProxy,
+                process,
+            });
+            let tel = (req_conn_id, traffic_reporter.clone());
+            emit_blocked_request_action(
+                Some(&tel),
+                exchange_id,
+                req_method.as_str(),
+                "http",
+                &host,
+                port,
+                origin_path,
+                "HTTP/1.1",
+                headers_to_pairs(req.headers()),
+                estimate_header_bytes(req.headers()),
+                pre_dial_plan.matched_rule_name,
+                pre_dial_plan.matched_url_rule_pattern,
+            );
+            traffic_reporter.emit_lifecycle(TrafficEvent::ConnClosed {
+                conn_id: req_conn_id,
+                ended_at_ms: now,
+                error: None,
+            });
+        }
+        return Err(RelayServiceError::BlockedByRule);
+    }
+
+    let connect_result = if needs_ip_resolution && can_resolve_ip_locally {
+        match resolve_direct_candidates(&host, port, local_addr).await {
+            Ok(candidates) if !candidates.is_empty() => {
+                let mut allowed_addrs = Vec::with_capacity(candidates.len());
+                let mut first_blocked: Option<(Option<String>, Option<String>, String)> = None;
+                if let Some(rt) = mitm_runtime.as_ref() {
+                    for sock in candidates {
+                        let ip_str = sock.ip().to_string();
+                        let flow = build_host_flow_context(&host, Some(&ip_str), &[], false);
+                        let pol = rt.plan_http_request_policy(&flow, "http", &origin_path);
+                        if pol.blocked {
+                            if first_blocked.is_none() {
+                                first_blocked = Some((
+                                    pol.matched_rule_name,
+                                    pol.matched_url_rule_pattern,
+                                    ip_str,
+                                ));
+                            }
+                        } else {
+                            allowed_addrs.push(sock);
+                        }
+                    }
+                } else {
+                    allowed_addrs = candidates;
+                }
+                if allowed_addrs.is_empty()
+                    && let Some((rule_name, rule_url, blocked_ip)) = first_blocked
+                {
+                    if traffic_reporter.is_recording() {
+                        let req_conn_id = traffic_reporter.next_conn_id();
+                        let now = now_unix_ms();
+                        let process = proc_tracker.lock().ok().and_then(|g| match &*g {
+                            PlainClientProcess::Resolved(p) => Some(p.clone()),
+                            _ => None,
+                        });
+                        traffic_reporter.emit(TrafficEvent::ConnOpened {
+                            conn_id: req_conn_id,
+                            started_at_ms: now,
+                            dest_host: host.clone(),
+                            dest_ip: Some(blocked_ip),
+                            dest_port: port,
+                            route,
+                            source: TrafficSource::SystemProxy,
+                            process,
+                        });
+                        let tel = (req_conn_id, traffic_reporter.clone());
+                        emit_blocked_request_action(
+                            Some(&tel),
+                            exchange_id,
+                            req_method.as_str(),
+                            "http",
+                            &host,
+                            port,
+                            origin_path,
+                            "HTTP/1.1",
+                            headers_to_pairs(req.headers()),
+                            estimate_header_bytes(req.headers()),
+                            rule_name,
+                            rule_url,
+                        );
+                        traffic_reporter.emit_lifecycle(TrafficEvent::ConnClosed {
+                            conn_id: req_conn_id,
+                            ended_at_ms: now,
+                            error: None,
+                        });
+                    }
+                    return Err(RelayServiceError::BlockedByRule);
+                }
+                connect_direct_candidates(Arc::clone(&ss_context), &host, port, allowed_addrs).await
+            }
+            Ok(_) => {
+                connect_upstream_tcp(
+                    Arc::clone(&ss_context),
+                    &ss_balancer,
+                    &host,
+                    port,
+                    &dial_mode,
+                    local_addr,
+                )
+                .await
+            }
+            Err(err) => Err(err),
+        }
+    } else {
+        connect_upstream_tcp(
+            Arc::clone(&ss_context),
+            &ss_balancer,
+            &host,
+            port,
+            &dial_mode,
+            local_addr,
+        )
+        .await
+    };
+
+    let (upstream, resolved_ip) = match connect_result {
         Ok(pair) => pair,
         Err(err) if err == SELF_LOOP_DIAL_ERR => {
-            return empty_status_response(StatusCode::FORBIDDEN);
+            return Ok(empty_status_response(StatusCode::FORBIDDEN));
         }
         Err(err) => {
             let entry = LoggerEntry::new()
@@ -308,11 +462,6 @@ async fn forward_single_plain_http_request(
             if traffic_reporter.is_recording() {
                 let req_conn_id = traffic_reporter.next_conn_id();
                 let now = now_unix_ms();
-                let origin_path = req
-                    .uri()
-                    .path_and_query()
-                    .map(|pq| pq.as_str().to_string())
-                    .unwrap_or_else(|| "/".to_string());
                 let process = proc_tracker.lock().ok().and_then(|g| match &*g {
                     PlainClientProcess::Resolved(p) => Some(p.clone()),
                     _ => None,
@@ -332,7 +481,7 @@ async fn forward_single_plain_http_request(
                     action: HttpAction::RequestStarted {
                         exchange_id,
                         stream_id: None,
-                        method: req.method().as_str().to_string(),
+                        method: req_method.as_str().to_string(),
                         scheme: "http".to_string(),
                         host: host.clone(),
                         port,
@@ -378,7 +527,7 @@ async fn forward_single_plain_http_request(
                     error: Some(err),
                 });
             }
-            return empty_status_response(StatusCode::BAD_GATEWAY);
+            return Ok(empty_status_response(StatusCode::BAD_GATEWAY));
         }
     };
 
@@ -454,13 +603,34 @@ async fn forward_single_plain_http_request(
     };
 
     // Rewrite absolute-form proxy URI (`http://host:port/path?q`) to origin-form (`/path?q`).
-    let origin_path = req
-        .uri()
-        .path_and_query()
-        .map(|pq| pq.as_str().to_string())
-        .unwrap_or_else(|| "/".to_string());
     if let Ok(origin_uri) = origin_path.parse::<Uri>() {
         *req.uri_mut() = origin_uri;
+    }
+
+    let plan = mitm_runtime
+        .as_ref()
+        .map(|rt| {
+            let flow = build_host_flow_context(&host, resolved_ip.as_deref(), &[], false);
+            rt.plan_http_request_policy(&flow, "http", &origin_path)
+        })
+        .unwrap_or_default();
+    if plan.blocked {
+        emit_blocked_request_action(
+            telemetry.as_ref(),
+            exchange_id,
+            req_method.as_str(),
+            "http",
+            &host,
+            port,
+            origin_path,
+            "HTTP/1.1",
+            headers_to_pairs(req.headers()),
+            estimate_header_bytes(req.headers()),
+            plan.matched_rule_name,
+            plan.matched_url_rule_pattern,
+        );
+        drop(upstream);
+        return Err(RelayServiceError::BlockedByRule);
     }
 
     let is_upgrade = is_upgrade_request(req.headers());
@@ -477,32 +647,44 @@ async fn forward_single_plain_http_request(
         req.headers_mut().insert(hyper::header::HOST, val);
     }
 
-    let plan = mitm_runtime
-        .as_ref()
-        .map(|rt| {
-            let flow = build_host_flow_context(&host, resolved_ip.as_deref(), &[], false);
-            rt.plan_header_rewrite(&flow)
-        })
-        .unwrap_or_default();
-
-    let req_changes = apply_header_rewrites(req.headers_mut(), &plan.request_ops, false, None);
+    let (mut req_parts, req_incoming) = req.into_parts();
+    let (req_body_stream, req_body_changes, req_body_skip_reason) =
+        if !is_upgrade && plan.has_request_json_rewrites() {
+            let rw = maybe_rewrite_json_body(
+                &mut req_parts.headers,
+                req_incoming,
+                &plan.request_json_ops,
+                MAX_JSON_REWRITE_BODY_BYTES,
+                None,
+                false,
+                None,
+            )
+            .await;
+            (rw.body, rw.records, rw.skip_reason)
+        } else {
+            (req_incoming.boxed(), Vec::new(), None)
+        };
+    let req_changes = apply_header_rewrites(&mut req_parts.headers, &plan.request_ops, false, None);
     let started_at_ms = now_unix_ms();
 
     let recorded_started = if telemetry.as_ref().is_some_and(|(_, r)| r.is_recording()) {
         emit_request_started_action(
             telemetry.as_ref(),
             exchange_id,
-            req.method().as_str(),
+            req_method.as_str(),
             "http",
             &host,
             port,
             origin_path,
             "HTTP/1.1",
-            headers_to_pairs(req.headers()),
-            estimate_header_bytes(req.headers()),
+            headers_to_pairs(&req_parts.headers),
+            estimate_header_bytes(&req_parts.headers),
             started_at_ms,
             plan.matched_rule_name.clone(),
+            plan.matched_url_rule_pattern.clone(),
             req_changes,
+            req_body_changes,
+            req_body_skip_reason,
         )
     } else {
         false
@@ -547,7 +729,7 @@ async fn forward_single_plain_http_request(
             if let Some(g) = finish_guard.take() {
                 g.finish_with_status_and_error(502, "Bad Gateway", "HTTP/1.1", err_str);
             }
-            return empty_status_response(StatusCode::BAD_GATEWAY);
+            return Ok(empty_status_response(StatusCode::BAD_GATEWAY));
         }
     };
 
@@ -563,20 +745,19 @@ async fn forward_single_plain_http_request(
     });
 
     let body_gap = Arc::new(AtomicBool::new(false));
-    let out_req = match telemetry.as_ref() {
-        Some((conn_id, reporter)) => req.map(|body| {
-            TelemetryBody::request(
-                body,
-                *conn_id,
-                exchange_id,
-                reporter.clone(),
-                recorded_started,
-                Arc::clone(&body_gap),
-                None,
-            )
-        }),
-        None => req.map(|body| body.boxed()),
+    let out_req_body = match telemetry.as_ref() {
+        Some((conn_id, reporter)) => TelemetryBody::request(
+            req_body_stream,
+            *conn_id,
+            exchange_id,
+            reporter.clone(),
+            recorded_started,
+            Arc::clone(&body_gap),
+            None,
+        ),
+        None => req_body_stream,
     };
+    let out_req = Request::from_parts(req_parts, out_req_body);
 
     match sender.send_request(out_req).await {
         Ok(mut resp) => {
@@ -590,11 +771,31 @@ async fn forward_single_plain_http_request(
             strip_hop_by_hop_headers_preserving_upgrade(resp.headers_mut(), is_101);
             // Let hyper server manage transfer-encoding framing on the proxy <-> client hop.
             resp.headers_mut().remove(hyper::header::TRANSFER_ENCODING);
-            let resp_changes =
-                apply_header_rewrites(resp.headers_mut(), &plan.response_ops, false, None);
 
             let kind = classify_response_kind(resp.status(), resp.headers());
-            let compressed = has_content_encoding(resp.headers());
+            let (mut resp_parts, resp_incoming) = resp.into_parts();
+            let (resp_body_stream, resp_body_changes, resp_body_skip_reason) = if !is_101
+                && kind != HttpKind::Sse
+                && req_method != hyper::Method::HEAD
+                && plan.has_response_json_rewrites()
+            {
+                let rw = maybe_rewrite_json_body(
+                    &mut resp_parts.headers,
+                    resp_incoming,
+                    &plan.response_json_ops,
+                    MAX_JSON_REWRITE_BODY_BYTES,
+                    Some(resp_parts.status),
+                    false,
+                    None,
+                )
+                .await;
+                (rw.body, rw.records, rw.skip_reason)
+            } else {
+                (resp_incoming.boxed(), Vec::new(), None)
+            };
+            let resp_changes =
+                apply_header_rewrites(&mut resp_parts.headers, &plan.response_ops, false, None);
+            let compressed = has_content_encoding(&resp_parts.headers);
 
             if recorded_started {
                 let proto = if kind == HttpKind::WebSocket {
@@ -605,12 +806,15 @@ async fn forward_single_plain_http_request(
                 emit_response_started_action(
                     telemetry.as_ref(),
                     exchange_id,
-                    resp.status(),
+                    resp_parts.status,
                     proto,
-                    resp.headers(),
+                    &resp_parts.headers,
                     kind,
                     plan.matched_rule_name.clone(),
+                    plan.matched_url_rule_pattern.clone(),
                     resp_changes,
+                    resp_body_changes,
+                    resp_body_skip_reason,
                 );
             }
 
@@ -634,16 +838,16 @@ async fn forward_single_plain_http_request(
                     conn_cancel,
                     None,
                 ));
-                return resp.map(|body| body.boxed());
+                return Ok(hyper::Response::from_parts(resp_parts, resp_body_stream));
             }
 
             if let Some(g) = finish_guard.as_mut() {
                 g.disarm();
             }
-            match telemetry.as_ref() {
-                Some((conn_id, reporter)) => resp.map(|body| {
+            let final_resp_body = match telemetry.as_ref() {
+                Some((conn_id, reporter)) => {
                     let inner = TelemetryBody::response(
-                        body,
+                        resp_body_stream,
                         *conn_id,
                         exchange_id,
                         reporter.clone(),
@@ -659,9 +863,10 @@ async fn forward_single_plain_http_request(
                         _guard: conn_guard,
                     }
                     .boxed()
-                }),
-                None => resp.map(|body| body.boxed()),
-            }
+                }
+                None => resp_body_stream,
+            };
+            Ok(hyper::Response::from_parts(resp_parts, final_resp_body))
         }
         Err(err) => {
             let err_str = err.to_string();
@@ -678,7 +883,7 @@ async fn forward_single_plain_http_request(
             if let Some(g) = finish_guard.take() {
                 g.finish_with_status_and_error(502, "Bad Gateway", "HTTP/1.1", err_str);
             }
-            empty_status_response(StatusCode::BAD_GATEWAY)
+            Ok(empty_status_response(StatusCode::BAD_GATEWAY))
         }
     }
 }

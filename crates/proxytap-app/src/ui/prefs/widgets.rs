@@ -143,7 +143,7 @@ pub(super) fn summary_card(
 }
 
 pub(super) fn toolbar_icon_btn(
-    id: &'static str,
+    id: impl Into<ElementId>,
     icon: LucideIcon,
     enabled: bool,
     is_dark: bool,

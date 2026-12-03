@@ -335,6 +335,10 @@ impl TrafficStore {
                     && !summary.is_empty()
                     && let Some(ex) = self.http_exchanges.get_mut(&store_id)
                 {
+                    let summary = *summary;
+                    if summary.blocked {
+                        ex.meta.blocked = true;
+                    }
                     let before = rewrite_summary_bytes(ex.rewrite.as_ref());
                     let other_bytes = exchange_payload_bytes(ex).saturating_sub(before);
                     let rewrite_cap = MAX_RETAINED_REWRITE_BYTES.min(

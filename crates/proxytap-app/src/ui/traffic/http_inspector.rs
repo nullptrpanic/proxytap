@@ -1,11 +1,13 @@
 use std::sync::Arc;
 
 use gpui_kit::component::input::{Copy, Editor, SelectAll};
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use proxytap_i18n::{t, tf};
 use proxytap_traffic::{
-    Direction, HttpExchangeSnapshot, HttpExchangeSummary, HttpKind, now_unix_ms,
+    Direction, HttpExchangeSnapshot, HttpExchangeSummary, HttpKind, JsonBodyRewriteOp,
+    JsonBodyRewriteRecord, JsonBodyRewriteStatus, now_unix_ms,
 };
 use proxytap_tray::AppLanguage;
 
@@ -14,7 +16,10 @@ use crate::platform::{format_byte_size, show_hud_toast, write_clipboard};
 use super::super::syntax::{
     compute_json_fold_ranges, has_nested_fold_candidate, pretty_format_json,
 };
-use super::super::theme::{section_card_bg, segmented_active_bg, segmented_track_bg, soft_border};
+use super::super::theme::{
+    danger_color, elevated_card_bg, section_card_bg, segmented_active_bg, segmented_track_bg,
+    soft_border, success_color, warning_color,
+};
 use super::kv_panel::{
     KvCardSpec, diagnose_traffic_error, format_headers_text, parse_query_params,
     render_error_banner_with_hint, render_primary_outline_btn, render_soft_btn,
@@ -464,7 +469,24 @@ impl TrafficView {
                     cx,
                 );
                 let http_err_banner: Option<(&'static str, String, Option<&'static str>)> =
-                    if let Some(err_msg) = ex.error.as_deref() {
+                    if let Some(rw) = ex.rewrite.as_ref().filter(|r| r.blocked) {
+                        let rule_name = rw
+                            .matched_rule_name
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| t!(lang, "traffic.kv.mitm_rule"));
+                        let rule_url = rw.matched_rule_url.as_deref().unwrap_or("*");
+                        Some((
+                            t!(lang, "traffic.http.blocked_title"),
+                            tf!(
+                                lang,
+                                "traffic.http.blocked_desc",
+                                rule = rule_name,
+                                url = rule_url
+                            ),
+                            None,
+                        ))
+                    } else if let Some(err_msg) = ex.error.as_deref() {
                         let title = if ex.method == "TLS" {
                             t!(lang, "traffic.http.err.tls_failed")
                         } else if ex.method == "CONNECT" {
@@ -576,8 +598,8 @@ impl TrafficView {
                                     .when_some(
                                         ex.rewrite
                                             .as_ref()
-                                            .filter(|rw| !rw.is_empty())
-                                            .map(|rw| rw.total_changes()),
+                                            .map(|rw| rw.total_changes())
+                                            .filter(|&c| c > 0),
                                         |el, count| {
                                             let pill_text =
                                                 tf!(lang, "traffic.rewrite.pill", count = count);
@@ -592,6 +614,24 @@ impl TrafficView {
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(theme.primary)
                                                     .child(pill_text),
+                                            )
+                                        },
+                                    )
+                                    .when(
+                                        ex.rewrite.as_ref().is_some_and(|rw| rw.has_body_warning()),
+                                        |el| {
+                                            let amber = warning_color(is_dark);
+                                            el.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_full()
+                                                    .bg(amber.opacity(0.15))
+                                                    .text_size(px(11.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(amber)
+                                                    .child(t!(lang, "traffic.rewrite.pill_warn")),
                                             )
                                         },
                                     )
@@ -920,19 +960,48 @@ impl TrafficView {
                 theme,
                 cx,
             ),
-            BodySubTab::Body => self.render_selectable_editor(
-                format!("Request Body · {:?}", self.body_format),
-                t!(lang, "traffic.tcp.copy_content").to_string(),
-                self.format_body_bytes(
-                    &ex.request_body,
-                    ex.request_body_truncated,
-                    t!(lang, "traffic.placeholder.no_req_body"),
-                ),
-                t!(lang, "traffic.toast.copied_req_body").to_string(),
-                None,
-                theme,
-                cx,
-            ),
+            BodySubTab::Body => {
+                let enc_note = if ex.request_decompressed {
+                    format!(
+                        " · {} {}",
+                        t!(lang, "traffic.http.decompressed"),
+                        ex.request_content_encoding.as_deref().unwrap_or("")
+                    )
+                } else {
+                    String::new()
+                };
+                let editor = self.render_selectable_editor(
+                    format!("Request Body · {:?}{enc_note}", self.body_format),
+                    t!(lang, "traffic.tcp.copy_content").to_string(),
+                    self.format_body_bytes(
+                        &ex.request_body,
+                        ex.request_body_truncated,
+                        t!(lang, "traffic.placeholder.no_req_body"),
+                    ),
+                    t!(lang, "traffic.toast.copied_req_body").to_string(),
+                    None,
+                    theme,
+                    cx,
+                );
+                let skip_reason = ex
+                    .rewrite
+                    .as_ref()
+                    .and_then(|r| r.request_body_skip_reason.as_deref());
+                let body_changes = ex
+                    .rewrite
+                    .as_ref()
+                    .map(|r| r.request_body_changes.as_slice())
+                    .unwrap_or(&[]);
+                wrap_body_editor_with_rewrite_info(
+                    "req-body",
+                    skip_reason,
+                    body_changes,
+                    editor,
+                    lang,
+                    is_dark,
+                    theme,
+                )
+            }
         };
 
         div()
@@ -1067,7 +1136,7 @@ impl TrafficView {
                     } else {
                         String::new()
                     };
-                    self.render_selectable_editor(
+                    let editor = self.render_selectable_editor(
                         format!("Response Body · {:?}{enc_note}", self.body_format),
                         t!(lang, "traffic.tcp.copy_content").to_string(),
                         self.format_body_bytes(
@@ -1079,6 +1148,24 @@ impl TrafficView {
                         None,
                         theme,
                         cx,
+                    );
+                    let skip_reason = ex
+                        .rewrite
+                        .as_ref()
+                        .and_then(|r| r.response_body_skip_reason.as_deref());
+                    let body_changes = ex
+                        .rewrite
+                        .as_ref()
+                        .map(|r| r.response_body_changes.as_slice())
+                        .unwrap_or(&[]);
+                    wrap_body_editor_with_rewrite_info(
+                        "resp-body",
+                        skip_reason,
+                        body_changes,
+                        editor,
+                        lang,
+                        is_dark,
+                        theme,
                     )
                 }
             }
@@ -1248,7 +1335,9 @@ fn http_overview_rows(
             }
         }
         None if !ex.active => {
-            if ex.method == "TLS" {
+            if ex.rewrite.as_ref().is_some_and(|r| r.blocked) {
+                t!(lang, "traffic.status.blocked").to_string()
+            } else if ex.method == "TLS" {
                 t!(lang, "traffic.http.err.tls_failed").to_string()
             } else if ex.error.is_some() {
                 t!(lang, "traffic.kv.request_failed").to_string()
@@ -1307,18 +1396,51 @@ fn http_overview_rows(
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| t!(lang, "traffic.kv.mitm_rule"));
-        let summary_text = tf!(
-            lang,
-            "traffic.rewrite.summary",
-            rule = rule_label,
-            req = rw.request_changes.len(),
-            resp = rw.response_changes.len(),
-            total = rw.total_changes()
-        );
-        rows.push((
-            t!(lang, "traffic.kv.header_rewrite").to_string(),
-            summary_text,
-        ));
+        if rw.blocked {
+            let url_label = rw.matched_rule_url.as_deref().unwrap_or("*");
+            rows.push((
+                t!(lang, "traffic.kv.policy_rule").to_string(),
+                tf!(
+                    lang,
+                    "traffic.kv.blocked_value",
+                    rule = rule_label,
+                    url = url_label
+                ),
+            ));
+        } else {
+            let req_b = rw
+                .request_body_changes
+                .iter()
+                .filter(|r| r.status == JsonBodyRewriteStatus::Applied)
+                .count();
+            let resp_b = rw
+                .response_body_changes
+                .iter()
+                .filter(|r| r.status == JsonBodyRewriteStatus::Applied)
+                .count();
+            let mut summary_text = tf!(
+                lang,
+                "traffic.rewrite.summary_full",
+                rule = rule_label,
+                req_h = rw.request_changes.len(),
+                resp_h = rw.response_changes.len(),
+                req_b = req_b,
+                resp_b = resp_b,
+                total = rw.total_changes()
+            );
+            if let Some(url) = rw.matched_rule_url.as_deref() {
+                summary_text.push_str(&format!(" · {url}"));
+            }
+            rows.push((t!(lang, "traffic.kv.policy_rule").to_string(), summary_text));
+        }
+    }
+    if let Some(req_enc) = ex.request_content_encoding.as_deref() {
+        let req_enc_val = if ex.request_decompressed {
+            format!("{req_enc} ({})", t!(lang, "traffic.http.decompressed"))
+        } else {
+            req_enc.to_string()
+        };
+        rows.push((t!(lang, "traffic.kv.req_encoding").to_string(), req_enc_val));
     }
     rows.extend(vec![
         (
@@ -1388,4 +1510,219 @@ fn build_raw_http_response(ex: &HttpExchangeSnapshot) -> String {
         out.push_str(&String::from_utf8_lossy(&ex.response_body));
     }
     out
+}
+
+fn format_body_skip_reason(code: &str, lang: AppLanguage) -> String {
+    match code {
+        "body_too_large" => t!(lang, "traffic.rewrite.skip_body_too_large").to_string(),
+        "decompressed_too_large" => {
+            t!(lang, "traffic.rewrite.skip_decompressed_too_large").to_string()
+        }
+        "unsupported_encoding" => t!(lang, "traffic.rewrite.skip_unsupported_encoding").to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn wrap_body_editor_with_rewrite_info(
+    id_prefix: &'static str,
+    skip_reason: Option<&str>,
+    changes: &[JsonBodyRewriteRecord],
+    editor: AnyElement,
+    lang: AppLanguage,
+    is_dark: bool,
+    theme: &gpui_kit::component::Theme,
+) -> AnyElement {
+    if skip_reason.is_none() && changes.is_empty() {
+        return editor;
+    }
+    let amber = warning_color(is_dark);
+    let green = success_color(is_dark);
+    let red = danger_color(is_dark);
+
+    let mut wrapper = div()
+        .flex_1()
+        .min_h(px(0.))
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .gap_2();
+
+    if let Some(code) = skip_reason {
+        let msg = format_body_skip_reason(code, lang);
+        wrapper = wrapper.child(
+            div()
+                .id(SharedString::from(format!("{id_prefix}-skip-banner")))
+                .flex_shrink_0()
+                .px_3()
+                .py_2()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(amber.opacity(0.35))
+                .bg(amber.opacity(0.10))
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_xs()
+                .text_color(amber)
+                .child("⚠")
+                .child(div().flex_1().text_color(theme.foreground).child(msg)),
+        );
+    }
+
+    if !changes.is_empty() {
+        let diff_rows: Vec<AnyElement> = changes
+            .iter()
+            .enumerate()
+            .map(|(i, rec)| {
+                let is_rejected = rec.status == JsonBodyRewriteStatus::Rejected;
+                let (tag, color) = if is_rejected {
+                    (t!(lang, "traffic.rewrite.body_rejected"), amber)
+                } else {
+                    match rec.op {
+                        JsonBodyRewriteOp::Add => ("ADD", green),
+                        JsonBodyRewriteOp::Edit => ("EDIT", theme.primary),
+                        JsonBodyRewriteOp::Delete => ("DEL", red),
+                    }
+                };
+                let detail_str = if is_rejected {
+                    let reason = match rec.reason.as_deref() {
+                        Some("type_mismatch") | None => {
+                            t!(lang, "traffic.rewrite.reason_type_mismatch").to_string()
+                        }
+                        Some(r) => r.to_string(),
+                    };
+                    format!(
+                        "{} ↛ {} ({})",
+                        rec.old_value.as_deref().unwrap_or("—"),
+                        rec.new_value.as_deref().unwrap_or("—"),
+                        reason
+                    )
+                } else {
+                    match rec.op {
+                        JsonBodyRewriteOp::Add => {
+                            if let Some(old_val) = rec.old_value.as_deref() {
+                                format!(
+                                    "{} → {}",
+                                    old_val,
+                                    rec.new_value.as_deref().unwrap_or("null")
+                                )
+                            } else {
+                                format!(
+                                    "{}: {}",
+                                    t!(lang, "traffic.rewrite.body_added"),
+                                    rec.new_value.as_deref().unwrap_or("null")
+                                )
+                            }
+                        }
+                        JsonBodyRewriteOp::Edit => format!(
+                            "{} → {}",
+                            rec.old_value.as_deref().unwrap_or("—"),
+                            rec.new_value.as_deref().unwrap_or("null")
+                        ),
+                        JsonBodyRewriteOp::Delete => format!(
+                            "{} ({} {})",
+                            t!(lang, "traffic.rewrite.body_deleted"),
+                            t!(lang, "traffic.rewrite.was_prefix"),
+                            rec.old_value.as_deref().unwrap_or("—")
+                        ),
+                    }
+                };
+
+                div()
+                    .id((SharedString::from(format!("{id_prefix}-jdiff")), i))
+                    .px_2p5()
+                    .py_1()
+                    .border_t_1()
+                    .border_color(soft_border(is_dark))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(11.))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(4.))
+                            .bg(color.opacity(0.15))
+                            .font_family("Menlo")
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(color)
+                            .child(tag),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family("Menlo")
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .child(rec.path.clone()),
+                    )
+                    .when_some(rec.value_type.as_deref(), |el, vt| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1()
+                                .rounded(px(3.))
+                                .bg(section_card_bg(is_dark))
+                                .font_family("Menlo")
+                                .text_size(px(10.))
+                                .text_color(theme.muted_foreground)
+                                .child(vt.to_string()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .font_family("Menlo")
+                            .text_color(theme.muted_foreground)
+                            .child(detail_str),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        wrapper = wrapper.child(
+            div()
+                .flex_shrink_0()
+                .max_h(px(150.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(soft_border(is_dark))
+                .bg(elevated_card_bg(is_dark))
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .px_2p5()
+                        .py_1()
+                        .bg(section_card_bg(is_dark))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .child(format!(
+                            "{} ({})",
+                            t!(lang, "traffic.rewrite.body_section_title"),
+                            changes.len()
+                        )),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-jdiff-scroll")))
+                        .flex_1()
+                        .min_h(px(0.))
+                        .overflow_y_scrollbar()
+                        .child(div().w_full().flex().flex_col().children(diff_rows)),
+                ),
+        );
+    }
+
+    wrapper.child(editor).into_any_element()
 }

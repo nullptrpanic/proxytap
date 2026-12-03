@@ -103,6 +103,7 @@ async fn live_tls_mitm_decrypts_and_re_signs_with_local_root_ca_and_preserves_al
             apps: Vec::new(),
             hosts: vec!["*".to_string()],
             action: MitmRuleAction::Decrypt,
+            url_rules: Vec::new(),
             header_rewrites: Vec::new(),
         }],
         ..MitmConfig::default()
@@ -247,6 +248,7 @@ async fn live_tls_mitm_alpn_http1_keeps_rewrites_after_delayed_first_byte() {
             apps: Vec::new(),
             hosts: vec!["*".to_string()],
             action: MitmRuleAction::Decrypt,
+            url_rules: Vec::new(),
             header_rewrites: vec![HeaderRewriteAction {
                 id: "h1".to_string(),
                 enabled: true,
@@ -446,6 +448,7 @@ async fn live_traffic_telemetry_records_mitm_https_sse_passthrough_and_plaintext
             apps: Vec::new(),
             hosts: vec!["*".to_string()],
             action: MitmRuleAction::Decrypt,
+            url_rules: Vec::new(),
             header_rewrites: Vec::new(),
         }],
         ..MitmConfig::default()
@@ -810,6 +813,7 @@ async fn mitm_connect_does_not_block_server_speaks_first_protocols() {
             apps: Vec::new(),
             hosts: vec!["*".to_string()],
             action: MitmRuleAction::Decrypt,
+            url_rules: Vec::new(),
             header_rewrites: Vec::new(),
         }],
         ..MitmConfig::default()
@@ -929,6 +933,7 @@ async fn live_header_rewrite_works_for_plain_http_and_connect_http_with_mitm_off
             apps: Vec::new(),
             hosts: vec!["*".to_string()],
             action: MitmRuleAction::Decrypt,
+            url_rules: Vec::new(),
             header_rewrites: vec![
                 HeaderRewriteAction {
                     id: "a1".to_string(),
@@ -1196,6 +1201,7 @@ async fn live_mitm_https_http2_rewrites_headers_and_mitm_off_passes_https_untouc
         apps: Vec::new(),
         hosts: vec!["*".to_string()],
         action: MitmRuleAction::Decrypt,
+        url_rules: Vec::new(),
         header_rewrites: vec![
             HeaderRewriteAction {
                 id: "r1".to_string(),
@@ -1403,6 +1409,7 @@ async fn live_persistent_http2_connection_hot_applies_newly_added_header_rewrite
                 apps: Vec::new(),
                 hosts: vec!["*".to_string()],
                 action: MitmRuleAction::Decrypt,
+                url_rules: Vec::new(),
                 header_rewrites: Vec::new(),
             }],
             ..MitmConfig::default()
@@ -1489,6 +1496,7 @@ async fn live_persistent_http2_connection_hot_applies_newly_added_header_rewrite
             apps: Vec::new(),
             hosts: vec!["*".to_string()],
             action: MitmRuleAction::Decrypt,
+            url_rules: Vec::new(),
             header_rewrites: vec![
                 HeaderRewriteAction {
                     id: "del-lsc".to_string(),
@@ -1647,6 +1655,7 @@ async fn transparent_third_party_upstream_chaining_applies_local_rewrite_first_a
                 apps: Vec::new(),
                 hosts: vec!["10.99.0.0/16".to_string()],
                 action: MitmRuleAction::Decrypt,
+                url_rules: Vec::new(),
                 header_rewrites: vec![HeaderRewriteAction {
                     id: "add-tag".to_string(),
                     enabled: true,
@@ -1783,6 +1792,7 @@ async fn ip_connect_rechecks_client_hello_sni_and_bypasses_mitm_when_sni_rule_is
                     apps: Vec::new(),
                     hosts: vec!["bypass.example.com".to_string()],
                     action: MitmRuleAction::Bypass,
+                    url_rules: Vec::new(),
                     header_rewrites: Vec::new(),
                 },
                 MitmRule {
@@ -1792,6 +1802,7 @@ async fn ip_connect_rechecks_client_hello_sni_and_bypasses_mitm_when_sni_rule_is
                     apps: Vec::new(),
                     hosts: vec!["*".to_string()],
                     action: MitmRuleAction::Decrypt,
+                    url_rules: Vec::new(),
                     header_rewrites: Vec::new(),
                 },
             ],
@@ -2979,6 +2990,7 @@ async fn platform_upstream_verifier_rejects_untrusted_self_signed_and_accepts_ex
             apps: Vec::new(),
             hosts: vec!["*".to_string()],
             action: MitmRuleAction::Decrypt,
+            url_rules: Vec::new(),
             header_rewrites: Vec::new(),
         }],
         ..MitmConfig::default()
@@ -3154,6 +3166,7 @@ async fn transparent_direct_dials_original_remote_ip_while_preserving_logical_ho
             apps: Vec::new(),
             hosts: vec!["split-dns.proxytap.invalid".to_string()],
             action: MitmRuleAction::Decrypt,
+            url_rules: Vec::new(),
             header_rewrites: vec![HeaderRewriteAction {
                 id: "h1".to_string(),
                 enabled: true,
@@ -3246,5 +3259,395 @@ async fn transparent_direct_dials_original_remote_ip_while_preserving_logical_ho
     );
 
     let _ = origin_task.await;
+    proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn ip_connect_with_domain_only_https_block_peeks_sni_and_drops_without_upstream_tls() {
+    use proxytap_mitm::{UrlRewriteRule, UrlRuleAction, UrlScheme};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mitm_ca = Arc::new(MitmCaManager::new(dir.path().to_path_buf()));
+    let _ = mitm_ca.ensure_ca().expect("ensure MITM CA");
+
+    // Origin listener counts whether any upstream TLS bytes arrive from proxy (MUST be 0!).
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    let upstream_received_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let up_bytes = Arc::clone(&upstream_received_bytes);
+    let origin_task = tokio::spawn(async move {
+        if let Ok((mut tcp, _)) = origin_listener.accept().await {
+            let mut buf = [0u8; 64];
+            if let Ok(n) = tcp.read(&mut buf).await {
+                up_bytes.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    });
+
+    // ONLY a single domain-based HTTPS Block rule (NO catch-all `*` Decrypt card!).
+    let mitm_runtime = MitmRuntime::new(
+        mitm_ca,
+        MitmConfig {
+            enabled: true,
+            rules: vec![MitmRule {
+                id: "blk-only".to_string(),
+                name: "Block Ads Domain Only".to_string(),
+                enabled: true,
+                action: MitmRuleAction::Decrypt,
+                url_rules: vec![UrlRewriteRule {
+                    id: "u1".to_string(),
+                    enabled: true,
+                    scheme: UrlScheme::Https,
+                    host: "ads.blocked.example".to_string(),
+                    path: "*".to_string(),
+                    action: UrlRuleAction::Block,
+                    header_rewrites: Vec::new(),
+                    json_rewrites: Vec::new(),
+                }],
+                ..Default::default()
+            }],
+            rules_initialized: true,
+        },
+        "tok".to_string(),
+    );
+
+    let proxy = crate::shadowsocks::ShadowsocksHttpServer::start_with_mitm(
+        "127.0.0.1",
+        0,
+        &crate::shadowsocks::EndpointConfig {
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            cipher: crate::shadowsocks::ShadowsocksCipher::Aes128Gcm,
+            password: "test-password".to_string(),
+        },
+        tokio_util::sync::CancellationToken::new(),
+        Some(mitm_runtime),
+    )
+    .await
+    .expect("start proxy");
+
+    // Client connects by literal IP `127.0.0.1`, then sends TLS ClientHello with SNI `ads.blocked.example`.
+    let mut tcp = TcpStream::connect(proxy.local_addr()).await.unwrap();
+    let req = format!(
+        "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+        origin_addr.port(),
+        origin_addr.port()
+    );
+    tcp.write_all(req.as_bytes()).await.unwrap();
+    let mut connect_resp = [0u8; 64];
+    let n = tcp.read(&mut connect_resp).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&connect_resp[..n]).starts_with("HTTP/1.1 200"),
+        "expected 200 Connection Established before SNI peek"
+    );
+
+    let provider = Arc::new(ring::default_provider());
+    let roots = rustls::RootCertStore::empty();
+    let tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+    let sni: rustls::pki_types::ServerName<'static> =
+        "ads.blocked.example".to_string().try_into().unwrap();
+    let tls_res = connector.connect(sni, tcp).await;
+    assert!(
+        tls_res.is_err(),
+        "IP CONNECT with blocked domain SNI must drop before TLS completes"
+    );
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), origin_task).await;
+    assert_eq!(
+        upstream_received_bytes.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "blocked SNI must never forward ClientHello bytes to upstream"
+    );
+    proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn whole_host_block_inspects_real_h1_h2_and_plain_http_locally_with_zero_upstream_dials() {
+    use http_body_util::Full;
+    use hyper::body::Bytes;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use proxytap_mitm::{UrlRewriteRule, UrlRuleAction, UrlScheme};
+    use proxytap_traffic::{TrafficConfig, TrafficHub};
+    use rustls_pki_types::pem::PemObject;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mitm_ca = Arc::new(MitmCaManager::new(dir.path().to_path_buf()));
+    let ca_info = mitm_ca.ensure_ca().expect("ensure MITM CA");
+    let ca_pem = std::fs::read(&ca_info.cert_path).unwrap();
+    let ca_der = CertificateDer::from_pem_slice(&ca_pem)
+        .unwrap()
+        .into_owned();
+
+    // Probe listener acts as the configured upstream Shadowsocks endpoint: any accidental
+    // upstream dial immediately increments `upstream_dials` (MUST remain 0 throughout!).
+    let probe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let probe_port = probe_listener.local_addr().unwrap().port();
+    let upstream_dials = Arc::new(AtomicUsize::new(0));
+    let dials_bg = Arc::clone(&upstream_dials);
+    let probe_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = probe_listener.accept().await {
+            dials_bg.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let mitm_runtime = MitmRuntime::new(
+        mitm_ca,
+        MitmConfig {
+            enabled: true,
+            rules: vec![MitmRule {
+                id: "blk-sec".to_string(),
+                name: "Block Security".to_string(),
+                enabled: true,
+                action: MitmRuleAction::Decrypt,
+                url_rules: vec![
+                    UrlRewriteRule {
+                        id: "u-https".to_string(),
+                        enabled: true,
+                        scheme: UrlScheme::Any,
+                        host: "blocked-sec.test".to_string(),
+                        path: "*".to_string(),
+                        action: UrlRuleAction::Block,
+                        header_rewrites: Vec::new(),
+                        json_rewrites: Vec::new(),
+                    },
+                    UrlRewriteRule {
+                        id: "u-http".to_string(),
+                        enabled: true,
+                        scheme: UrlScheme::Http,
+                        host: "blocked-plain.test".to_string(),
+                        path: "*".to_string(),
+                        action: UrlRuleAction::Block,
+                        header_rewrites: Vec::new(),
+                        json_rewrites: Vec::new(),
+                    },
+                ],
+                ..Default::default()
+            }],
+            rules_initialized: true,
+        },
+        "tok".to_string(),
+    );
+
+    let hub = TrafficHub::new(TrafficConfig::default());
+    let reporter = hub.reporter();
+    let proxy = crate::shadowsocks::ShadowsocksHttpServer::start_with_mitm_and_traffic(
+        "127.0.0.1",
+        0,
+        &crate::shadowsocks::EndpointConfig {
+            host: "127.0.0.1".to_string(),
+            port: probe_port,
+            cipher: crate::shadowsocks::ShadowsocksCipher::Aes128Gcm,
+            password: "test-password".to_string(),
+        },
+        CancellationToken::new(),
+        Some(mitm_runtime),
+        reporter,
+    )
+    .await
+    .expect("start proxy");
+
+    let build_trusted_tls = |alpns: Vec<Vec<u8>>| {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca_der.clone()).unwrap();
+        let mut cfg =
+            rustls::ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        cfg.alpn_protocols = alpns;
+        tokio_rustls::TlsConnector::from(Arc::new(cfg))
+    };
+
+    // 1. Whole-host `*` HTTPS Block over HTTP/1.1: logs real POST + path + headers, 0 response bytes.
+    {
+        let mut tcp = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        tcp.write_all(
+            b"CONNECT blocked-sec.test:443 HTTP/1.1\r\nHost: blocked-sec.test:443\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp = [0u8; 64];
+        let n = tcp.read(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp[..n]).starts_with("HTTP/1.1 200"));
+
+        let sni: rustls::pki_types::ServerName<'static> =
+            "blocked-sec.test".to_string().try_into().unwrap();
+        let mut tls = build_trusted_tls(vec![b"http/1.1".to_vec()])
+            .connect(sni, tcp)
+            .await
+            .expect("local downstream TLS handshake should succeed for trusted CA");
+        tls.write_all(
+            b"POST /api/report?k=1 HTTP/1.1\r\nHost: blocked-sec.test\r\nX-Lark-Client: v9\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .await
+        .unwrap();
+        let mut out = Vec::new();
+        let _ = tls.read_to_end(&mut out).await;
+        assert!(
+            out.is_empty(),
+            "blocked H1 request must abort with 0 HTTP response bytes, got: {:?}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+
+    // 2. Whole-host `*` HTTPS Block over HTTP/2: logs multiplexed requests and resets both streams.
+    {
+        let mut tcp = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        tcp.write_all(
+            b"CONNECT blocked-sec.test:443 HTTP/1.1\r\nHost: blocked-sec.test:443\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp = [0u8; 64];
+        let n = tcp.read(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp[..n]).starts_with("HTTP/1.1 200"));
+
+        let sni: rustls::pki_types::ServerName<'static> =
+            "blocked-sec.test".to_string().try_into().unwrap();
+        let tls = build_trusted_tls(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
+            .connect(sni, tcp)
+            .await
+            .expect("local downstream H2 TLS handshake should succeed");
+        let (mut sender, h2_conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .handshake::<_, Full<Bytes>>(TokioIo::new(tls))
+            .await
+            .unwrap();
+        let h2_task = tokio::spawn(h2_conn);
+
+        let r1 = hyper::Request::builder()
+            .method("POST")
+            .uri("https://blocked-sec.test/v2/alpha")
+            .header("x-trace", "h2-a")
+            .body(Full::new(Bytes::from("{}")))
+            .unwrap();
+        let r2 = hyper::Request::builder()
+            .method("GET")
+            .uri("https://blocked-sec.test/v2/beta?q=2")
+            .header("x-trace", "h2-b")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let (res1, res2) = tokio::join!(sender.send_request(r1), sender.send_request(r2));
+        assert!(res1.is_err(), "blocked H2 stream 1 must reset");
+        assert!(res2.is_err(), "blocked H2 stream 2 must reset");
+        drop(sender);
+        let _ = tokio::time::timeout(Duration::from_secs(2), h2_task).await;
+    }
+
+    // 3. Pinned / untrusted client aborts TLS handshake -> graceful `CONNECT /` fallback.
+    {
+        let mut tcp = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        tcp.write_all(
+            b"CONNECT blocked-sec.test:443 HTTP/1.1\r\nHost: blocked-sec.test:443\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp = [0u8; 64];
+        let _ = tcp.read(&mut resp).await.unwrap();
+
+        let empty_cfg =
+            rustls::ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth();
+        let sni: rustls::pki_types::ServerName<'static> =
+            "blocked-sec.test".to_string().try_into().unwrap();
+        let res = tokio_rustls::TlsConnector::from(Arc::new(empty_cfg))
+            .connect(sni, tcp)
+            .await;
+        assert!(res.is_err(), "untrusted CA client must fail TLS handshake");
+    }
+
+    // 4. Plaintext HTTP port-80 CONNECT Block -> logs real `GET /track?p=1` locally, 0 response bytes.
+    {
+        let mut tcp = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        tcp.write_all(
+            b"CONNECT blocked-plain.test:80 HTTP/1.1\r\nHost: blocked-plain.test:80\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp = [0u8; 64];
+        let n = tcp.read(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp[..n]).starts_with("HTTP/1.1 200"));
+        tcp.write_all(
+            b"GET /track?p=1 HTTP/1.1\r\nHost: blocked-plain.test\r\nX-Tag: plain\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut out = Vec::new();
+        let _ = tcp.read_to_end(&mut out).await;
+        assert!(out.is_empty(), "blocked plain HTTP must drop with 0 bytes");
+    }
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        upstream_dials.load(Ordering::SeqCst),
+        0,
+        "whole-host Block local inspection must NEVER dial upstream"
+    );
+
+    let snap = hub.snapshot();
+    let blocked: Vec<_> = snap.http_exchanges.iter().filter(|e| e.blocked).collect();
+    assert!(
+        blocked.iter().any(|e| e.method == "POST"
+            && e.path == "/api/report?k=1"
+            && e.host == "blocked-sec.test"),
+        "expected H1 POST /api/report?k=1 in blocked exchanges: {blocked:?}"
+    );
+    assert!(
+        blocked
+            .iter()
+            .any(|e| e.method == "POST" && e.path == "/v2/alpha" && e.protocol == "HTTP/2"),
+        "expected H2 POST /v2/alpha in blocked exchanges: {blocked:?}"
+    );
+    assert!(
+        blocked
+            .iter()
+            .any(|e| e.method == "GET" && e.path == "/v2/beta?q=2" && e.protocol == "HTTP/2"),
+        "expected H2 GET /v2/beta?q=2 in blocked exchanges: {blocked:?}"
+    );
+    assert!(
+        blocked
+            .iter()
+            .any(|e| e.method == "CONNECT" && e.path == "/" && e.host == "blocked-sec.test"),
+        "expected CONNECT / fallback for pinned client in blocked exchanges: {blocked:?}"
+    );
+    assert!(
+        blocked
+            .iter()
+            .any(|e| e.method == "GET" && e.path == "/track?p=1" && e.host == "blocked-plain.test"),
+        "expected plain HTTP GET /track?p=1 in blocked exchanges: {blocked:?}"
+    );
+
+    let h1_id = blocked
+        .iter()
+        .find(|e| e.path == "/api/report?k=1")
+        .unwrap()
+        .id;
+    let h1_detail = hub.http_exchange(h1_id).unwrap();
+    assert!(
+        h1_detail
+            .request_headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("x-lark-client") && v == "v9"),
+        "expected real request headers on blocked exchange: {:?}",
+        h1_detail.request_headers
+    );
+    assert_eq!(
+        h1_detail
+            .rewrite
+            .as_ref()
+            .and_then(|r| r.matched_rule_name.as_deref()),
+        Some("Block Security")
+    );
+
+    probe_task.abort();
     proxy.shutdown().await;
 }

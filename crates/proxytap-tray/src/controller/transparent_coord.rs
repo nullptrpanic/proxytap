@@ -10,7 +10,7 @@ use proxytap_transparent::{
 
 use super::sysproxy_coord::SysProxyBackend;
 use super::{ControllerError, ControllerState, TrayAppController};
-use crate::config::Config;
+use crate::config::{Config, ProxyMode};
 
 pub(super) enum TransparentFollowUp {
     None,
@@ -275,10 +275,16 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             .selected()
             .map(|srv| (Some(srv.host.clone()), srv.port))
             .unwrap_or((None, 0));
+        let (pac_proxy_domains, pac_direct_domains) = if cfg.mode == ProxyMode::Pac {
+            let cached = self.get_or_compile_pac(&cfg);
+            (cached.proxy_domains, cached.direct_domains)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let snapshot = TransparentRuntimeSnapshot {
             cmd: "simulate".to_string(),
             proxy_active: true,
-            mode: TransparentMode::Global,
+            mode: TransparentMode::from(cfg.mode),
             local_http_host,
             local_http_port,
             default_action,
@@ -288,6 +294,8 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             ss_server_host,
             ss_server_port,
             rules,
+            pac_proxy_domains,
+            pac_direct_domains,
             mitm,
             mitm_internal_token: None,
         };
@@ -313,64 +321,138 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                 },
                 |guard, _| {
                     guard.transparent_status = TransparentStatus::Stopped;
+                    guard.cached_pac = None;
                     stop_epoch = bump_transparent_cancel_epoch(guard);
                 },
             )?;
+            {
+                let _tp = self
+                    .transparent_lock
+                    .lock()
+                    .map_err(|_| ControllerError::LockPoisoned)?;
+                let still_should_stop = self
+                    .state
+                    .lock()
+                    .map(|g| {
+                        g.transparent_epoch == stop_epoch
+                            || !g.config.enabled
+                            || !g.config.transparent.enabled
+                    })
+                    .unwrap_or(true);
+                if still_should_stop {
+                    if let Err(err) = self.transparent.stop() {
+                        let entry = LoggerEntry::new().with_error(&err);
+                        warn!(entry = entry, "stop transparent proxy failed");
+                        if let Ok(mut guard) = self.state.lock()
+                            && !guard.config.transparent.enabled
+                        {
+                            guard.transparent_status =
+                                TransparentStatus::Error(transparent_error_to_bridge(&err));
+                        }
+                        return Err(ControllerError::Transparent(err));
+                    }
+                    info!("transparent proxy disabled");
+                }
+            }
+            self.refresh_pac_and_mitm_after_transparent_toggle();
+            return Ok(TransparentStatus::Stopped);
+        }
+
+        let status = {
             let _tp = self
                 .transparent_lock
                 .lock()
                 .map_err(|_| ControllerError::LockPoisoned)?;
-            let still_should_stop = self
-                .state
-                .lock()
-                .map(|g| {
-                    g.transparent_epoch == stop_epoch
-                        || !g.config.enabled
-                        || !g.config.transparent.enabled
-                })
-                .unwrap_or(true);
-            if still_should_stop {
-                if let Err(err) = self.transparent.stop() {
-                    let entry = LoggerEntry::new().with_error(&err);
-                    warn!(entry = entry, "stop transparent proxy failed");
-                    if let Ok(mut guard) = self.state.lock()
-                        && !guard.config.transparent.enabled
-                    {
-                        guard.transparent_status =
-                            TransparentStatus::Error(transparent_error_to_bridge(&err));
-                    }
-                    return Err(ControllerError::Transparent(err));
-                }
-                info!("transparent proxy disabled");
+            if self.is_shutting_down() {
+                return Ok(TransparentStatus::Stopped);
             }
-            return Ok(TransparentStatus::Stopped);
-        }
 
-        let _tp = self
-            .transparent_lock
-            .lock()
-            .map_err(|_| ControllerError::LockPoisoned)?;
-        if self.is_shutting_down() {
-            return Ok(TransparentStatus::Stopped);
-        }
+            let (mut cfg, mut start_epoch, start_cancel_epoch) = {
+                let guard = self
+                    .state
+                    .lock()
+                    .map_err(|_| ControllerError::LockPoisoned)?;
+                (
+                    guard.config.clone(),
+                    guard.transparent_epoch,
+                    guard.transparent_cancel_epoch,
+                )
+            };
 
-        let (mut cfg, mut start_epoch, start_cancel_epoch) = {
-            let guard = self
-                .state
-                .lock()
-                .map_err(|_| ControllerError::LockPoisoned)?;
-            (
-                guard.config.clone(),
-                guard.transparent_epoch,
-                guard.transparent_cancel_epoch,
-            )
-        };
+            if !self.is_local_proxy_ready(&cfg) {
+                // Proxy master switch is off or local engine is not yet ready: verify/install
+                // extension now without starting tunnel, and arm transparent proxy to auto-start
+                // once the local engine is listening.
+                let status = match self.transparent.install_extension() {
+                    Ok(status) => status,
+                    Err(err) => {
+                        let latest = self.transparent.status();
+                        if let Ok(mut guard) = self.state.lock() {
+                            guard.transparent_status = latest;
+                        }
+                        return Err(ControllerError::Transparent(err));
+                    }
+                };
+                if self.is_shutting_down() {
+                    return Ok(TransparentStatus::Stopped);
+                }
+                if is_transparent_approved_or_ready(&status) {
+                    // Atomically commit `armed = true` ONLY if neither cancelled nor became ready
+                    // while `install_extension()` was running (closes check-then-commit window).
+                    let status_for_commit = status.clone();
+                    if self
+                        .save_and_commit_if(
+                            |g| {
+                                !self.is_shutting_down()
+                                    && g.transparent_cancel_epoch == start_cancel_epoch
+                                    && !self.is_local_proxy_ready(&g.config)
+                            },
+                            |cfg| {
+                                cfg.transparent.enabled = true;
+                                Ok(())
+                            },
+                            |guard, _| {
+                                guard.transparent_status = status_for_commit;
+                                guard.cached_pac = None;
+                                bump_transparent_epoch(guard);
+                            },
+                        )?
+                        .is_some()
+                    {
+                        info!("transparent proxy armed (waiting for local proxy engine)");
+                        return Ok(status);
+                    }
 
-        if !self.is_local_proxy_ready(&cfg) {
-            // Proxy master switch is off or local engine is not yet ready: verify/install
-            // extension now without starting tunnel, and arm transparent proxy to auto-start
-            // once the local engine is listening.
-            let status = match self.transparent.install_extension() {
+                    // Commit was skipped because either cancel/shutdown occurred or local engine
+                    // became ready concurrently; re-read under lock to pick the right branch.
+                    let (cancelled, ready_now, latest_cfg, latest_epoch) = {
+                        let guard = self
+                            .state
+                            .lock()
+                            .map_err(|_| ControllerError::LockPoisoned)?;
+                        (
+                            self.is_shutting_down()
+                                || guard.transparent_cancel_epoch != start_cancel_epoch,
+                            self.is_local_proxy_ready(&guard.config),
+                            guard.config.clone(),
+                            guard.transparent_epoch,
+                        )
+                    };
+                    if cancelled || !ready_now {
+                        return Ok(TransparentStatus::Stopped);
+                    }
+                    cfg = latest_cfg;
+                    start_epoch = latest_epoch;
+                } else {
+                    if let Ok(mut guard) = self.state.lock() {
+                        guard.transparent_status = status.clone();
+                    }
+                    return Ok(status);
+                }
+            }
+
+            let snapshot = self.build_transparent_snapshot(&cfg);
+            let status = match self.transparent.start(&snapshot) {
                 Ok(status) => status,
                 Err(err) => {
                     let latest = self.transparent.status();
@@ -380,145 +462,103 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                     return Err(ControllerError::Transparent(err));
                 }
             };
-            if self.is_shutting_down() {
-                return Ok(TransparentStatus::Stopped);
-            }
+
             if is_transparent_approved_or_ready(&status) {
-                // Atomically commit `armed = true` ONLY if neither cancelled nor became ready
-                // while `install_extension()` was running (closes check-then-commit window).
                 let status_for_commit = status.clone();
-                if self
-                    .save_and_commit_if(
-                        |g| {
-                            !self.is_shutting_down()
-                                && g.transparent_cancel_epoch == start_cancel_epoch
-                                && !self.is_local_proxy_ready(&g.config)
-                        },
-                        |cfg| {
-                            cfg.transparent.enabled = true;
-                            Ok(())
-                        },
-                        |guard, _| {
-                            guard.transparent_status = status_for_commit;
-                            bump_transparent_epoch(guard);
-                        },
-                    )?
-                    .is_some()
-                {
-                    info!("transparent proxy armed (waiting for local proxy engine)");
-                    return Ok(status);
-                }
-
-                // Commit was skipped because either cancel/shutdown occurred or local engine
-                // became ready concurrently; re-read under lock to pick the right branch.
-                let (cancelled, ready_now, latest_cfg, latest_epoch) = {
-                    let guard = self
-                        .state
-                        .lock()
-                        .map_err(|_| ControllerError::LockPoisoned)?;
-                    (
-                        self.is_shutting_down()
-                            || guard.transparent_cancel_epoch != start_cancel_epoch,
-                        self.is_local_proxy_ready(&guard.config),
-                        guard.config.clone(),
-                        guard.transparent_epoch,
-                    )
-                };
-                if cancelled || !ready_now {
-                    return Ok(TransparentStatus::Stopped);
-                }
-                cfg = latest_cfg;
-                start_epoch = latest_epoch;
-            } else {
-                if let Ok(mut guard) = self.state.lock() {
-                    guard.transparent_status = status.clone();
-                }
-                return Ok(status);
-            }
-        }
-
-        let snapshot = self.build_transparent_snapshot(&cfg);
-        let status = match self.transparent.start(&snapshot) {
-            Ok(status) => status,
-            Err(err) => {
-                let latest = self.transparent.status();
-                if let Ok(mut guard) = self.state.lock() {
-                    guard.transparent_status = latest;
-                }
-                return Err(ControllerError::Transparent(err));
-            }
-        };
-
-        if is_transparent_approved_or_ready(&status) {
-            let status_for_commit = status.clone();
-            let mut latest_resync: Option<(Config, u64)> = None;
-            let committed = match self.save_and_commit_if(
-                |g| {
-                    !self.is_shutting_down()
-                        && self.is_local_proxy_ready(&g.config)
-                        && g.transparent_cancel_epoch == start_cancel_epoch
-                },
-                |cfg| {
-                    cfg.transparent.enabled = true;
-                    Ok(())
-                },
-                |guard, _| {
-                    guard.transparent_status = status_for_commit;
-                    // Atomically catch any concurrent config/mode edit right up to commit before
-                    // advancing `transparent_epoch`, so our post-commit resync covers it cleanly.
-                    let had_concurrent_edit = guard.transparent_epoch != start_epoch;
-                    let committed_epoch = bump_transparent_epoch(guard);
-                    if had_concurrent_edit {
-                        latest_resync = Some((guard.config.clone(), committed_epoch));
-                        guard.transparent_sync_dirty = true;
-                    } else {
-                        guard.transparent_applied_epoch = Some(committed_epoch);
-                        guard.transparent_sync_dirty = false;
+                let mut latest_resync: Option<(Config, u64)> = None;
+                let committed = match self.save_and_commit_if(
+                    |g| {
+                        !self.is_shutting_down()
+                            && self.is_local_proxy_ready(&g.config)
+                            && g.transparent_cancel_epoch == start_cancel_epoch
+                    },
+                    |cfg| {
+                        cfg.transparent.enabled = true;
+                        Ok(())
+                    },
+                    |guard, _| {
+                        guard.transparent_status = status_for_commit;
+                        guard.cached_pac = None;
+                        // Atomically catch any concurrent config/mode edit right up to commit before
+                        // advancing `transparent_epoch`, so our post-commit resync covers it cleanly.
+                        let had_concurrent_edit = guard.transparent_epoch != start_epoch;
+                        let committed_epoch = bump_transparent_epoch(guard);
+                        if had_concurrent_edit {
+                            latest_resync = Some((guard.config.clone(), committed_epoch));
+                            guard.transparent_sync_dirty = true;
+                        } else {
+                            guard.transparent_applied_epoch = Some(committed_epoch);
+                            guard.transparent_sync_dirty = false;
+                        }
+                    },
+                ) {
+                    Ok(opt) => opt.is_some(),
+                    Err(err) => {
+                        // Config save failed after starting tunnel: stop tunnel so runtime matches disk.
+                        let _ = self.transparent.stop();
+                        if let Ok(mut guard) = self.state.lock() {
+                            guard.transparent_status = TransparentStatus::Stopped;
+                        }
+                        return Err(err);
                     }
-                },
-            ) {
-                Ok(opt) => opt.is_some(),
-                Err(err) => {
-                    // Config save failed after starting tunnel: stop tunnel so runtime matches disk.
-                    let _ = self.transparent.stop();
+                };
+
+                if !committed {
+                    // Concurrent disable/shutdown raced between `start()` returning and commit;
+                    // never overwrite the newer disable intent — issue compensating stop instead.
+                    if matches!(
+                        status,
+                        TransparentStatus::Running | TransparentStatus::Starting
+                    ) {
+                        let _ = self.transparent.stop();
+                    }
                     if let Ok(mut guard) = self.state.lock() {
                         guard.transparent_status = TransparentStatus::Stopped;
                     }
-                    return Err(err);
+                    info!(
+                        "discarded stale transparent proxy start after concurrent disable/shutdown"
+                    );
+                    return Ok(TransparentStatus::Stopped);
                 }
-            };
 
-            if !committed {
-                // Concurrent disable/shutdown raced between `start()` returning and commit;
-                // never overwrite the newer disable intent — issue compensating stop instead.
-                if matches!(
-                    status,
-                    TransparentStatus::Running | TransparentStatus::Starting
-                ) {
-                    let _ = self.transparent.stop();
+                if let Some((latest_cfg, latest_epoch)) = latest_resync {
+                    let resync_snap = self.build_transparent_snapshot(&latest_cfg);
+                    if self.transparent.sync_config(&resync_snap).is_ok()
+                        && let Ok(mut guard) = self.state.lock()
+                        && guard.transparent_epoch == latest_epoch
+                    {
+                        guard.transparent_applied_epoch = Some(latest_epoch);
+                        guard.transparent_sync_dirty = false;
+                    }
                 }
-                if let Ok(mut guard) = self.state.lock() {
-                    guard.transparent_status = TransparentStatus::Stopped;
-                }
-                info!("discarded stale transparent proxy start after concurrent disable/shutdown");
-                return Ok(TransparentStatus::Stopped);
+                info!("transparent proxy enabled");
+            } else if let Ok(mut guard) = self.state.lock() {
+                guard.transparent_status = status.clone();
             }
-
-            if let Some((latest_cfg, latest_epoch)) = latest_resync {
-                let resync_snap = self.build_transparent_snapshot(&latest_cfg);
-                if self.transparent.sync_config(&resync_snap).is_ok()
-                    && let Ok(mut guard) = self.state.lock()
-                    && guard.transparent_epoch == latest_epoch
-                {
-                    guard.transparent_applied_epoch = Some(latest_epoch);
-                    guard.transparent_sync_dirty = false;
-                }
-            }
-            info!("transparent proxy enabled");
-        } else if let Ok(mut guard) = self.state.lock() {
-            guard.transparent_status = status.clone();
+            status
+        };
+        if is_transparent_approved_or_ready(&status) {
+            self.refresh_pac_and_mitm_after_transparent_toggle();
         }
         Ok(status)
+    }
+
+    fn refresh_pac_and_mitm_after_transparent_toggle(&self) {
+        if self.is_shutting_down() {
+            return;
+        }
+        let Ok(_op) = self.op_lock.lock() else {
+            return;
+        };
+        if self.is_shutting_down() {
+            return;
+        }
+        let cfg = self.config();
+        if cfg.enabled {
+            self.hot_reload_pac_for_mitm_locked(&cfg);
+        } else {
+            self.sync_engine_mitm_state(&cfg);
+        }
     }
 
     pub fn save_transparent_config(
@@ -827,6 +867,12 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             .selected()
             .map(|srv| (Some(srv.host.clone()), srv.port))
             .unwrap_or((None, 0));
+        let (pac_proxy_domains, pac_direct_domains) = if cfg.mode == ProxyMode::Pac {
+            let cached = self.get_or_compile_pac(cfg);
+            (cached.proxy_domains, cached.direct_domains)
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         TransparentRuntimeSnapshot {
             cmd: "update_config".to_string(),
@@ -841,6 +887,8 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             ss_server_host,
             ss_server_port,
             rules: cfg.transparent.rules.clone(),
+            pac_proxy_domains,
+            pac_direct_domains,
             mitm: cfg.mitm.clone(),
             mitm_internal_token: Some(self.mitm_internal_token.clone()),
         }

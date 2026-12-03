@@ -16,6 +16,7 @@ reqwest = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 shadowsocks = { workspace = true }
 shadowsocks-service = { workspace = true }
 thiserror = { workspace = true }
@@ -33,8 +34,9 @@ security-framework-sys = { workspace = true }
 cc = { workspace = true }
 
 [dev-dependencies]
+flate2 = { workspace = true }
 rcgen = { workspace = true }
-serde_json = { workspace = true }
+ruzstd = { workspace = true }
 shadowsocks-service = { workspace = true, features = ["server"] }
 tempfile = { workspace = true }
 time = { workspace = true }

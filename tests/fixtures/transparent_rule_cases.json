@@ -1,4 +1,15 @@
 {
+  "pac_proxy_domains": [
+    "google.com",
+    "google",
+    "openai.com",
+    "chatgpt.com",
+    "disabled.example.com",
+    "exact.example.org"
+  ],
+  "pac_direct_domains": [
+    "dl.google.com"
+  ],
   "proxies": [
     {
       "id": "corp",
@@ -125,15 +136,23 @@
       "expect": "direct"
     },
     {
-      "name": "strict star wildcard *.baidu.com does not match bare baidu.com and falls to default proxy even in pac mode",
+      "name": "strict star wildcard *.baidu.com does not match bare baidu.com and falls to pac direct",
       "mode": "pac",
+      "app": "Safari",
+      "hostname": "baidu.com",
+      "remote_ip": "110.242.68.66",
+      "expect": "direct"
+    },
+    {
+      "name": "strict star wildcard *.baidu.com does not match bare baidu.com and falls to proxy in global mode",
+      "mode": "global",
       "app": "Safari",
       "hostname": "baidu.com",
       "remote_ip": "110.242.68.66",
       "expect": "local_proxy"
     },
     {
-      "name": "disabled rule skipped and falls through to default proxy",
+      "name": "disabled rule skipped and falls through to pac proxy when domain is in pac list",
       "mode": "pac",
       "app": "curl",
       "hostname": "disabled.example.com",
@@ -173,16 +192,16 @@
       "expect": "corp_proxy"
     },
     {
-      "name": "ipv4 range outside upper bound falls to default proxy",
+      "name": "ipv4 range outside upper bound falls to direct in pac mode",
       "mode": "pac",
       "app": "curl",
       "hostname": null,
       "remote_ip": "2.2.2.3",
-      "expect": "local_proxy"
+      "expect": "direct"
     },
     {
-      "name": "ipv4 range non-matching app falls to default proxy",
-      "mode": "pac",
+      "name": "ipv4 range non-matching app falls to proxy in global mode",
+      "mode": "global",
       "app": "Safari",
       "hostname": null,
       "remote_ip": "1.2.3.4",
@@ -197,8 +216,8 @@
       "expect": "direct"
     },
     {
-      "name": "ipv6 range outside falls to default proxy",
-      "mode": "pac",
+      "name": "ipv6 range outside falls to proxy in global mode",
+      "mode": "global",
       "app": "curl",
       "hostname": null,
       "remote_ip": "2001:db8::100",
@@ -213,7 +232,7 @@
       "expect": "direct"
     },
     {
-      "name": "exact domain does not match subdomain",
+      "name": "exact domain does not match subdomain and falls to pac proxy",
       "mode": "pac",
       "app": "curl",
       "hostname": "sub.exact.example.org",
@@ -245,8 +264,40 @@
       "expect": "direct"
     },
     {
-      "name": "unmatched flow always uses default proxy decoupled from pac mode",
+      "name": "pac mode routes openai and brand tld google via proxy",
       "mode": "pac",
+      "app": "ChatGPT",
+      "hostname": "chat.openai.com",
+      "remote_ip": "104.18.1.1",
+      "expect": "local_proxy"
+    },
+    {
+      "name": "pac mode routes antigravity.google via brand tld google proxy",
+      "mode": "pac",
+      "app": "Google Chrome",
+      "hostname": "antigravity.google",
+      "remote_ip": "142.250.1.1",
+      "expect": "local_proxy"
+    },
+    {
+      "name": "pac mode respects direct override over parent proxy domain",
+      "mode": "pac",
+      "app": "Google Chrome",
+      "hostname": "dl.google.com",
+      "remote_ip": "142.250.1.1",
+      "expect": "direct"
+    },
+    {
+      "name": "pac mode routes domestic feishu direct",
+      "mode": "pac",
+      "app": "Lark",
+      "hostname": "msg16-frontier-hl.feishu.cn",
+      "remote_ip": "114.80.10.138",
+      "expect": "direct"
+    },
+    {
+      "name": "global mode routes unmatched domestic domain via proxy",
+      "mode": "global",
       "app": "Firefox",
       "hostname": "unmatched.example.io",
       "remote_ip": "93.184.216.34",

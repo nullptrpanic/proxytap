@@ -582,7 +582,7 @@ fn global_payload_budget_bounds_large_headers_and_rewrite_records() {
                 header_bytes: 8192,
                 timestamp_ms: 1000 + idx as i64 * 10,
             },
-            rewrite: Some(HttpRewriteSummary {
+            rewrite: Some(Box::new(HttpRewriteSummary {
                 matched_rule_name: Some("Rule".into()),
                 request_changes: vec![HeaderRewriteRecord {
                     name: "x-big".into(),
@@ -591,7 +591,8 @@ fn global_payload_budget_bounds_large_headers_and_rewrite_records() {
                     old_value: None,
                 }],
                 response_changes: Vec::new(),
-            }),
+                ..Default::default()
+            })),
         });
         store.apply(TrafficEvent::HttpDirectAction {
             conn_id: 42,
@@ -870,7 +871,7 @@ fn http_direct_action_merges_request_and_response_rewrite_summaries() {
             header_bytes: 32,
             timestamp_ms: 510,
         },
-        rewrite: Some(HttpRewriteSummary {
+        rewrite: Some(Box::new(HttpRewriteSummary {
             matched_rule_name: Some("Debug Rule".to_string()),
             request_changes: vec![HeaderRewriteRecord {
                 name: "x-env".to_string(),
@@ -879,7 +880,8 @@ fn http_direct_action_merges_request_and_response_rewrite_summaries() {
                 old_value: Some("prod".to_string()),
             }],
             response_changes: Vec::new(),
-        }),
+            ..Default::default()
+        })),
     });
 
     store.apply(TrafficEvent::HttpDirectAction {
@@ -894,7 +896,7 @@ fn http_direct_action_merges_request_and_response_rewrite_summaries() {
             kind: HttpKind::Http,
             timestamp_ms: 560,
         },
-        rewrite: Some(HttpRewriteSummary {
+        rewrite: Some(Box::new(HttpRewriteSummary {
             matched_rule_name: Some("Debug Rule".to_string()),
             request_changes: Vec::new(),
             response_changes: vec![
@@ -911,7 +913,8 @@ fn http_direct_action_merges_request_and_response_rewrite_summaries() {
                     old_value: Some("default-src 'self'".to_string()),
                 },
             ],
-        }),
+            ..Default::default()
+        })),
     });
 
     store.apply(TrafficEvent::HttpDirectAction {
@@ -1248,4 +1251,374 @@ fn evicted_active_tcp_conn_preserves_route_source_and_process_for_subsequent_htt
     assert!(!ex2.active);
     assert!(ex2.incomplete);
     assert_eq!(ex2.error.as_deref(), Some("upstream closed"));
+}
+
+#[test]
+fn decompresses_zstd_request_and_response_bodies_and_tracks_json_rewrite_and_block_summaries() {
+    use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+
+    let mut store = TrafficStore::new(TrafficConfig::default());
+    store.apply(TrafficEvent::ConnOpened {
+        conn_id: 7,
+        started_at_ms: 100,
+        dest_host: "api.baidu.com".to_string(),
+        dest_ip: None,
+        dest_port: 443,
+        route: TrafficRoute::Proxy,
+        source: TrafficSource::SystemProxy,
+        process: None,
+    });
+
+    let req_plain = br#"{"user":"alice","age":18}"#;
+    let resp_plain = br#"{"location":["shanghai","beijing"],"ok":true}"#;
+    let req_zstd = compress_to_vec(&req_plain[..], CompressionLevel::Fastest);
+    let resp_zstd = compress_to_vec(&resp_plain[..], CompressionLevel::Fastest);
+
+    store.apply(TrafficEvent::HttpDirectAction {
+        conn_id: 7,
+        action: HttpAction::RequestStarted {
+            exchange_id: 1,
+            stream_id: Some(1),
+            method: "POST".to_string(),
+            scheme: "https".to_string(),
+            host: "api.baidu.com".to_string(),
+            port: 443,
+            path: "/v1/profile".to_string(),
+            protocol: "HTTP/2".to_string(),
+            headers: vec![
+                ("content-type".to_string(), "application/json".to_string()),
+                ("content-encoding".to_string(), "zstd".to_string()),
+            ],
+            header_bytes: 64,
+            timestamp_ms: 110,
+        },
+        rewrite: Some(Box::new(HttpRewriteSummary {
+            matched_rule_name: Some("Baidu API".to_string()),
+            matched_rule_url: Some("https://api.baidu.com/v1/*".to_string()),
+            request_body_changes: vec![JsonBodyRewriteRecord {
+                path: "age".to_string(),
+                op: JsonBodyRewriteOp::Edit,
+                status: JsonBodyRewriteStatus::Rejected,
+                value_type: Some("number".to_string()),
+                old_value: Some("18".to_string()),
+                new_value: Some("abc".to_string()),
+                reason: Some("type_mismatch".to_string()),
+            }],
+            ..Default::default()
+        })),
+    });
+    store.apply(TrafficEvent::HttpDirectAction {
+        conn_id: 7,
+        action: HttpAction::RequestBodyChunk {
+            exchange_id: 1,
+            data: req_zstd.clone(),
+            wire_bytes: req_zstd.len() as u64,
+        },
+        rewrite: None,
+    });
+    store.apply(TrafficEvent::HttpDirectAction {
+        conn_id: 7,
+        action: HttpAction::RequestFinished { exchange_id: 1 },
+        rewrite: None,
+    });
+    store.apply(TrafficEvent::HttpDirectAction {
+        conn_id: 7,
+        action: HttpAction::ResponseStarted {
+            exchange_id: 1,
+            status: 200,
+            status_text: "OK".to_string(),
+            protocol: "HTTP/2".to_string(),
+            headers: vec![
+                ("content-type".to_string(), "application/json".to_string()),
+                ("content-encoding".to_string(), "zstd".to_string()),
+            ],
+            header_bytes: 64,
+            kind: HttpKind::Http,
+            timestamp_ms: 140,
+        },
+        rewrite: Some(Box::new(HttpRewriteSummary {
+            matched_rule_name: Some("Baidu API".to_string()),
+            matched_rule_url: Some("https://api.baidu.com/v1/*".to_string()),
+            response_body_changes: vec![JsonBodyRewriteRecord {
+                path: "location.[0]".to_string(),
+                op: JsonBodyRewriteOp::Edit,
+                status: JsonBodyRewriteStatus::Applied,
+                value_type: Some("string".to_string()),
+                old_value: Some("\"beijing\"".to_string()),
+                new_value: Some("\"shanghai\"".to_string()),
+                reason: None,
+            }],
+            ..Default::default()
+        })),
+    });
+    // Request body is decompressed cleanly on RequestFinished!
+    let mid = store.http_exchange(1).expect("exchange exists");
+    assert!(mid.request_decompressed);
+    assert_eq!(mid.request_body, req_plain);
+    assert_eq!(mid.request_content_encoding.as_deref(), Some("zstd"));
+    // cURL export omits Content-Encoding once request_body was decompressed.
+    let curl = mid.to_curl();
+    assert!(!curl.to_ascii_lowercase().contains("content-encoding"));
+    assert!(curl.contains(r#"--data-raw '{"user":"alice","age":18}'"#));
+
+    store.apply(TrafficEvent::HttpDirectAction {
+        conn_id: 7,
+        action: HttpAction::ResponseBodyChunk {
+            exchange_id: 1,
+            data: resp_zstd.clone(),
+            wire_bytes: resp_zstd.len() as u64,
+            sse_events: Vec::new(),
+            sse_truncated: false,
+        },
+        rewrite: None,
+    });
+    store.apply(TrafficEvent::HttpDirectAction {
+        conn_id: 7,
+        action: HttpAction::ResponseFinished {
+            exchange_id: 1,
+            timestamp_ms: 160,
+            sse_events: Vec::new(),
+            sse_truncated: false,
+            aborted: false,
+            error: None,
+        },
+        rewrite: None,
+    });
+
+    let done = store.http_exchange(1).expect("finished exchange");
+    assert!(done.response_decompressed);
+    assert_eq!(done.response_body, resp_plain);
+    let summary = done.to_summary();
+    assert_eq!(summary.rewrite_count, 1);
+    assert!(!summary.blocked);
+    assert!(summary.body_rewrite_warning);
+
+    // Blocked request records `blocked: true` cleanly in summary.
+    store.apply(TrafficEvent::HttpDirectAction {
+        conn_id: 7,
+        action: HttpAction::RequestStarted {
+            exchange_id: 2,
+            stream_id: Some(3),
+            method: "GET".to_string(),
+            scheme: "https".to_string(),
+            host: "api.baidu.com".to_string(),
+            port: 443,
+            path: "/track/ping".to_string(),
+            protocol: "HTTP/2".to_string(),
+            headers: Vec::new(),
+            header_bytes: 32,
+            timestamp_ms: 200,
+        },
+        rewrite: Some(Box::new(HttpRewriteSummary {
+            matched_rule_name: Some("Baidu API".to_string()),
+            matched_rule_url: Some("*://*.baidu.com/track/*".to_string()),
+            blocked: true,
+            ..Default::default()
+        })),
+    });
+    store.apply(TrafficEvent::HttpDirectAction {
+        conn_id: 7,
+        action: HttpAction::ResponseFinished {
+            exchange_id: 2,
+            timestamp_ms: 201,
+            sse_events: Vec::new(),
+            sse_truncated: false,
+            aborted: true,
+            error: None,
+        },
+        rewrite: None,
+    });
+    let blocked_sum = store.http_exchange(2).unwrap().to_summary();
+    assert!(blocked_sum.blocked);
+    assert!(!blocked_sum.has_network_error());
+    assert!(!blocked_sum.has_error());
+    assert_eq!(blocked_sum.rewrite_count, 0);
+
+    // Retained payload accounting matches sum of all exchanges exactly.
+    let actual_retained: usize = store
+        .http_exchanges
+        .values()
+        .map(exchange_payload_bytes)
+        .sum();
+    assert_eq!(store.total_retained_payload_bytes, actual_retained);
+}
+
+#[test]
+fn full_duplex_request_decompression_multiline_encoding_and_blocked_shedding_resilience() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+    use std::io::Write;
+
+    let mut store = TrafficStore::new(TrafficConfig {
+        max_total_payload_bytes: 1024,
+        ..TrafficConfig::default()
+    });
+    store.apply(TrafficEvent::ConnOpened {
+        conn_id: 9,
+        started_at_ms: 10,
+        dest_host: "h2.example.com".to_string(),
+        dest_ip: None,
+        dest_port: 443,
+        route: TrafficRoute::Proxy,
+        source: TrafficSource::SystemProxy,
+        process: None,
+    });
+
+    // 1. Blocked exchange survives stage-2 payload/rewrite shedding under tight budget.
+    store.apply(TrafficEvent::HttpDirectAction {
+        conn_id: 9,
+        action: HttpAction::RequestStarted {
+            exchange_id: 1,
+            stream_id: Some(1),
+            method: "GET".to_string(),
+            scheme: "https".to_string(),
+            host: "h2.example.com".to_string(),
+            port: 443,
+            path: "/ads".to_string(),
+            protocol: "HTTP/2".to_string(),
+            headers: vec![("x-pad".to_string(), "a".repeat(200))],
+            header_bytes: 220,
+            timestamp_ms: 20,
+        },
+        rewrite: Some(Box::new(HttpRewriteSummary {
+            matched_rule_name: Some("Block Ads".to_string()),
+            matched_rule_url: Some("*://h2.example.com/ads".to_string()),
+            blocked: true,
+            ..Default::default()
+        })),
+    });
+    store.apply(TrafficEvent::HttpDirectAction {
+        conn_id: 9,
+        action: HttpAction::ResponseFinished {
+            exchange_id: 1,
+            timestamp_ms: 21,
+            sse_events: Vec::new(),
+            sse_truncated: false,
+            aborted: true,
+            error: None,
+        },
+        rewrite: None,
+    });
+
+    // 2. Full-duplex H2 upload: two zstd frames with ResponseStarted arriving in between,
+    //    AND multi-line stacked Content-Encoding (`gzip` + `zstd`) on response.
+    let frame1 = compress_to_vec(&br#"{"chunk":1,"#[..], CompressionLevel::Fastest);
+    let frame2 = compress_to_vec(&br#""chunk2":2}"#[..], CompressionLevel::Fastest);
+    let resp_plain = br#"{"status":"ok"}"#;
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(resp_plain).unwrap();
+    let resp_gz = gz.finish().unwrap();
+    let resp_stacked = compress_to_vec(resp_gz.as_slice(), CompressionLevel::Fastest);
+
+    store.apply(TrafficEvent::HttpDirectAction {
+        conn_id: 9,
+        action: HttpAction::RequestStarted {
+            exchange_id: 2,
+            stream_id: Some(3),
+            method: "POST".to_string(),
+            scheme: "https".to_string(),
+            host: "h2.example.com".to_string(),
+            port: 443,
+            path: "/upload".to_string(),
+            protocol: "HTTP/2".to_string(),
+            headers: vec![("content-encoding".to_string(), "zstd".to_string())],
+            header_bytes: 64,
+            timestamp_ms: 30,
+        },
+        rewrite: None,
+    });
+    store.apply(TrafficEvent::HttpDirectAction {
+        conn_id: 9,
+        action: HttpAction::RequestBodyChunk {
+            exchange_id: 2,
+            data: frame1.clone(),
+            wire_bytes: frame1.len() as u64,
+        },
+        rewrite: None,
+    });
+    // Server sends ResponseStarted BEFORE frame2 arrives!
+    store.apply(TrafficEvent::HttpDirectAction {
+        conn_id: 9,
+        action: HttpAction::ResponseStarted {
+            exchange_id: 2,
+            status: 200,
+            status_text: "OK".to_string(),
+            protocol: "HTTP/2".to_string(),
+            headers: vec![
+                ("content-encoding".to_string(), "gzip".to_string()),
+                ("content-encoding".to_string(), "zstd".to_string()),
+                ("x-large".to_string(), "b".repeat(800)),
+            ],
+            header_bytes: 860,
+            kind: HttpKind::Http,
+            timestamp_ms: 35,
+        },
+        rewrite: None,
+    });
+    assert!(
+        !store.http_exchange(2).unwrap().request_decompressed,
+        "ResponseStarted must not prematurely decompress in-flight request body"
+    );
+    store.apply(TrafficEvent::HttpDirectAction {
+        conn_id: 9,
+        action: HttpAction::RequestBodyChunk {
+            exchange_id: 2,
+            data: frame2.clone(),
+            wire_bytes: frame2.len() as u64,
+        },
+        rewrite: None,
+    });
+    store.apply(TrafficEvent::HttpDirectAction {
+        conn_id: 9,
+        action: HttpAction::RequestFinished { exchange_id: 2 },
+        rewrite: None,
+    });
+    store.apply(TrafficEvent::HttpDirectAction {
+        conn_id: 9,
+        action: HttpAction::ResponseBodyChunk {
+            exchange_id: 2,
+            data: resp_stacked.clone(),
+            wire_bytes: resp_stacked.len() as u64,
+            sse_events: Vec::new(),
+            sse_truncated: false,
+        },
+        rewrite: None,
+    });
+    store.apply(TrafficEvent::HttpDirectAction {
+        conn_id: 9,
+        action: HttpAction::ResponseFinished {
+            exchange_id: 2,
+            timestamp_ms: 45,
+            sse_events: Vec::new(),
+            sse_truncated: false,
+            aborted: false,
+            error: None,
+        },
+        rewrite: None,
+    });
+
+    // Exchange 1 had its rewrite shed under the 1024-byte budget, yet `blocked` persists!
+    let ex1 = store.http_exchange(1).unwrap();
+    assert!(ex1.rewrite.is_none(), "expected stage-2 shedding on ex1");
+    assert!(
+        ex1.to_summary().blocked,
+        "blocked flag must survive rewrite shedding"
+    );
+    assert!(!ex1.to_summary().has_network_error());
+
+    // Exchange 2 decompressed BOTH full-duplex multi-frame zstd request AND multi-line gzip,zstd response!
+    let ex2 = store.http_exchange(2).unwrap();
+    assert!(ex2.request_decompressed);
+    assert_eq!(ex2.request_body, br#"{"chunk":1,"chunk2":2}"#);
+    assert!(ex2.response_decompressed);
+    assert_eq!(ex2.response_body, resp_plain);
+    assert_eq!(ex2.content_encoding.as_deref(), Some("gzip, zstd"));
+
+    let actual_retained: usize = store
+        .http_exchanges
+        .values()
+        .map(exchange_payload_bytes)
+        .sum();
+    assert_eq!(store.total_retained_payload_bytes, actual_retained);
 }

@@ -42,6 +42,179 @@ enum MitmRuleAction: String, Codable, Equatable {
     case bypass
 }
 
+enum UrlScheme: String, Codable, Equatable {
+    case any = "any"
+    case http = "http"
+    case https = "https"
+
+    init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self))?.lowercased() ?? "any"
+        switch raw {
+        case "http":
+            self = .http
+        case "https":
+            self = .https
+        default:
+            self = .any
+        }
+    }
+
+    func matchesHttp() -> Bool {
+        self == .any || self == .http
+    }
+
+    func matchesHttps() -> Bool {
+        self == .any || self == .https
+    }
+}
+
+enum UrlRuleAction: String, Codable, Equatable {
+    case rewrite
+    case block
+
+    init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self))?.lowercased() ?? "rewrite"
+        self = (raw == "block") ? .block : .rewrite
+    }
+}
+
+struct JsonBodyRewriteActionConfig: Codable, Equatable {
+    let enabled: Bool
+    let path: String
+
+    init(enabled: Bool = true, path: String) {
+        self.enabled = enabled
+        self.path = path
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        path = try c.decodeIfPresent(String.self, forKey: .path) ?? ""
+    }
+
+    /// Mirrors `proxytap-mitm::json_rewrite::validate_json_action` so malformed JSON path rules
+    /// do not trigger unnecessary flow interception in the Network Extension.
+    var isActiveCandidate: Bool {
+        guard enabled else { return false }
+        return Self.isValidJsonPath(path)
+    }
+
+    static func isValidJsonPath(_ raw: String) -> Bool {
+        let bytes = Array(raw.trimmingCharacters(in: .whitespacesAndNewlines).utf8)
+        guard !bytes.isEmpty else { return false }
+        var i = 0
+        var count = 0
+        while i < bytes.count {
+            if bytes[i] == 0x2E { // '.'
+                if count == 0 { return false }
+                i += 1
+                if i >= bytes.count { return false }
+            } else if count > 0 && bytes[i] != 0x5B { // '['
+                return false
+            }
+
+            if bytes[i] == 0x5B { // '['
+                i += 1
+                let start = i
+                while i < bytes.count && bytes[i] >= 0x30 && bytes[i] <= 0x39 { i += 1 }
+                if i == start || i >= bytes.count || bytes[i] != 0x5D { return false }
+                let idxStr = String(bytes: bytes[start..<i], encoding: .ascii) ?? ""
+                if UInt(idxStr) == nil { return false }
+                i += 1
+                count += 1
+            } else if bytes[i] == 0x22 { // '"'
+                i += 1
+                var closed = false
+                while i < bytes.count {
+                    if bytes[i] == 0x5C { // '\'
+                        i += 2
+                        if i > bytes.count { return false }
+                    } else if bytes[i] == 0x22 {
+                        i += 1
+                        closed = true
+                        break
+                    } else {
+                        i += 1
+                    }
+                }
+                if !closed { return false }
+                count += 1
+            } else {
+                let start = i
+                while i < bytes.count && bytes[i] != 0x2E && bytes[i] != 0x5B {
+                    if bytes[i] == 0x5D || bytes[i] == 0x22 { return false }
+                    i += 1
+                }
+                if i == start { return false }
+                count += 1
+            }
+        }
+        return count > 0
+    }
+}
+
+struct UrlRewriteRuleConfig: Codable, Equatable {
+    let id: String
+    let enabled: Bool
+    let scheme: UrlScheme
+    let host: String
+    let path: String
+    let action: UrlRuleAction
+    let headerRewrites: [HeaderRewriteActionConfig]
+    let jsonRewrites: [JsonBodyRewriteActionConfig]
+
+    enum CodingKeys: String, CodingKey {
+        case id, enabled, scheme, host, path, action
+        case headerRewrites = "header_rewrites"
+        case jsonRewrites = "json_rewrites"
+    }
+
+    init(
+        id: String = "",
+        enabled: Bool = true,
+        scheme: UrlScheme = .any,
+        host: String = "*",
+        path: String = "*",
+        action: UrlRuleAction = .rewrite,
+        headerRewrites: [HeaderRewriteActionConfig] = [],
+        jsonRewrites: [JsonBodyRewriteActionConfig] = []
+    ) {
+        self.id = id
+        self.enabled = enabled
+        self.scheme = scheme
+        self.host = host
+        self.path = path
+        self.action = action
+        self.headerRewrites = headerRewrites
+        self.jsonRewrites = jsonRewrites
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        scheme = try c.decodeIfPresent(UrlScheme.self, forKey: .scheme) ?? .any
+        host = try c.decodeIfPresent(String.self, forKey: .host) ?? "*"
+        path = try c.decodeIfPresent(String.self, forKey: .path) ?? "*"
+        action = try c.decodeIfPresent(UrlRuleAction.self, forKey: .action) ?? .rewrite
+        headerRewrites = try c.decodeIfPresent([HeaderRewriteActionConfig].self, forKey: .headerRewrites) ?? []
+        jsonRewrites = try c.decodeIfPresent([JsonBodyRewriteActionConfig].self, forKey: .jsonRewrites) ?? []
+    }
+
+    var isAllPaths: Bool {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed == "*" || trimmed == "/*"
+    }
+
+    var hasEnabledActiveAction: Bool {
+        guard enabled else { return false }
+        return action == .block
+            || headerRewrites.contains(where: \.isActiveCandidate)
+            || jsonRewrites.contains(where: \.isActiveCandidate)
+    }
+}
+
 enum HeaderRewriteOp: String, Codable, Equatable {
     case set
     case replace
@@ -203,10 +376,12 @@ struct MitmRuleConfig: Codable, Equatable {
     let hosts: [String]
     let action: MitmRuleAction
     let headerRewrites: [HeaderRewriteActionConfig]
+    let urlRules: [UrlRewriteRuleConfig]
 
     enum CodingKeys: String, CodingKey {
         case id, name, enabled, apps, hosts, action
         case headerRewrites = "header_rewrites"
+        case urlRules = "url_rules"
     }
 
     init(
@@ -216,7 +391,8 @@ struct MitmRuleConfig: Codable, Equatable {
         apps: [String],
         hosts: [String],
         action: MitmRuleAction,
-        headerRewrites: [HeaderRewriteActionConfig] = []
+        headerRewrites: [HeaderRewriteActionConfig] = [],
+        urlRules: [UrlRewriteRuleConfig] = []
     ) {
         self.id = id
         self.name = name
@@ -225,6 +401,7 @@ struct MitmRuleConfig: Codable, Equatable {
         self.hosts = hosts
         self.action = action
         self.headerRewrites = headerRewrites
+        self.urlRules = urlRules
     }
 
     init(from decoder: Decoder) throws {
@@ -236,10 +413,33 @@ struct MitmRuleConfig: Codable, Equatable {
         hosts = try c.decodeIfPresent([String].self, forKey: .hosts) ?? []
         action = try c.decodeIfPresent(MitmRuleAction.self, forKey: .action) ?? .decrypt
         headerRewrites = try c.decodeIfPresent([HeaderRewriteActionConfig].self, forKey: .headerRewrites) ?? []
+        urlRules = try c.decodeIfPresent([UrlRewriteRuleConfig].self, forKey: .urlRules) ?? []
+    }
+
+    /// Mirrors `proxytap-mitm::MitmRule::effective_url_rules()` transparently migrating legacy
+    /// `hosts` + `header_rewrites` snapshots when `url_rules` is empty.
+    var effectiveUrlRules: [UrlRewriteRuleConfig] {
+        if !urlRules.isEmpty {
+            return urlRules
+        }
+        let effectiveHosts = hosts.isEmpty ? ["*"] : hosts
+        let defaultScheme: UrlScheme = (action == .bypass) ? .http : .any
+        return effectiveHosts.enumerated().map { idx, h in
+            UrlRewriteRuleConfig(
+                id: "\(id)-u\(idx + 1)",
+                enabled: true,
+                scheme: defaultScheme,
+                host: h,
+                path: "*",
+                action: .rewrite,
+                headerRewrites: headerRewrites,
+                jsonRewrites: []
+            )
+        }
     }
 
     var hasEnabledHeaderRewrites: Bool {
-        headerRewrites.contains(where: \.isActiveCandidate)
+        effectiveUrlRules.contains(where: { $0.scheme.matchesHttp() && $0.hasEnabledActiveAction })
     }
 }
 
@@ -278,6 +478,8 @@ struct RuntimeSnapshot: Codable, Equatable {
     let ssServerHost: String?
     let ssServerPort: UInt16
     let rules: [RuleConfig]
+    let pacProxyDomains: [String]
+    let pacDirectDomains: [String]
     let mitm: MitmSnapshotConfig
     let mitmInternalToken: String?
 
@@ -291,6 +493,8 @@ struct RuntimeSnapshot: Codable, Equatable {
         case hostPid = "host_pid"
         case ssServerHost = "ss_server_host"
         case ssServerPort = "ss_server_port"
+        case pacProxyDomains = "pac_proxy_domains"
+        case pacDirectDomains = "pac_direct_domains"
         case mitmInternalToken = "mitm_internal_token"
     }
 
@@ -307,6 +511,8 @@ struct RuntimeSnapshot: Codable, Equatable {
         ssServerHost: String?,
         ssServerPort: UInt16,
         rules: [RuleConfig],
+        pacProxyDomains: [String] = [],
+        pacDirectDomains: [String] = [],
         mitm: MitmSnapshotConfig = .disabled,
         mitmInternalToken: String? = nil
     ) {
@@ -322,6 +528,8 @@ struct RuntimeSnapshot: Codable, Equatable {
         self.ssServerHost = ssServerHost
         self.ssServerPort = ssServerPort
         self.rules = rules
+        self.pacProxyDomains = pacProxyDomains
+        self.pacDirectDomains = pacDirectDomains
         self.mitm = mitm
         self.mitmInternalToken = mitmInternalToken
     }
@@ -340,6 +548,8 @@ struct RuntimeSnapshot: Codable, Equatable {
         ssServerHost = try c.decodeIfPresent(String.self, forKey: .ssServerHost)
         ssServerPort = try c.decodeIfPresent(UInt16.self, forKey: .ssServerPort) ?? 0
         rules = try c.decodeIfPresent([RuleConfig].self, forKey: .rules) ?? []
+        pacProxyDomains = try c.decodeIfPresent([String].self, forKey: .pacProxyDomains) ?? []
+        pacDirectDomains = try c.decodeIfPresent([String].self, forKey: .pacDirectDomains) ?? []
         mitm = try c.decodeIfPresent(MitmSnapshotConfig.self, forKey: .mitm) ?? .disabled
         mitmInternalToken = try c.decodeIfPresent(String.self, forKey: .mitmInternalToken)
     }

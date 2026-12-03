@@ -9,11 +9,17 @@ final class RuleEngine {
 
     private let lock = NSLock()
     private var snapshot: RuntimeSnapshot = .empty
+    private var pacProxySet: Set<String> = []
+    private var pacDirectSet: Set<String> = []
 
     func update(snapshot newSnapshot: RuntimeSnapshot) {
+        let proxySet = Set(newSnapshot.pacProxyDomains)
+        let directSet = Set(newSnapshot.pacDirectDomains)
         lock.lock()
         defer { lock.unlock() }
         snapshot = newSnapshot
+        pacProxySet = proxySet
+        pacDirectSet = directSet
     }
 
     func currentSnapshot() -> RuntimeSnapshot {
@@ -26,6 +32,8 @@ final class RuleEngine {
     func evaluatePrePeek(_ flow: FlowInput) -> PrePeekDecision {
         lock.lock()
         let snap = snapshot
+        let proxySet = pacProxySet
+        let directSet = pacDirectSet
         lock.unlock()
 
         if isBuiltinBypass(flow: flow, hostPid: snap.hostPid) {
@@ -53,6 +61,8 @@ final class RuleEngine {
                 )
                 let decision = evaluateUnlocked(
                     snap: snap,
+                    proxySet: proxySet,
+                    directSet: directSet,
                     flow: resolvedFlow
                 )
                 switch decision {
@@ -153,14 +163,35 @@ final class RuleEngine {
         )
     }
 
+    private func matchesSingleHost(_ pattern: String, hostname: String?, remoteIP: String?) -> Bool {
+        let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "*" {
+            return true
+        }
+        return matchesHosts([trimmed], hostname: hostname, remoteIP: remoteIP)
+    }
+
     private func shouldMitmDecryptUnlocked(snap: RuntimeSnapshot, flow: FlowInput) -> Bool {
         guard snap.proxyActive, snap.mitm.enabled else { return false }
         if isSelfProcess(flow: flow, hostPid: snap.hostPid) {
             return false
         }
         for rule in snap.mitm.rules where rule.enabled {
-            if matchesApps(rule.apps, identities: flow.appIdentities)
-                && matchesHosts(rule.hosts, hostname: flow.hostname, remoteIP: flow.remoteIP) {
+            guard matchesApps(rule.apps, identities: flow.appIdentities) else { continue }
+            let urls = rule.effectiveUrlRules
+            let matched: Bool
+            switch rule.action {
+            case .bypass:
+                matched = urls.contains(where: {
+                    $0.enabled && matchesSingleHost($0.host, hostname: flow.hostname, remoteIP: flow.remoteIP)
+                })
+            case .decrypt:
+                matched = urls.contains(where: {
+                    $0.enabled && $0.scheme.matchesHttps()
+                        && matchesSingleHost($0.host, hostname: flow.hostname, remoteIP: flow.remoteIP)
+                })
+            }
+            if matched {
                 return rule.action == .decrypt
             }
         }
@@ -174,11 +205,21 @@ final class RuleEngine {
         }
         for rule in snap.mitm.rules where rule.enabled {
             guard matchesApps(rule.apps, identities: flow.appIdentities) else { continue }
-            switch classifyHostPatterns(rule.hosts) {
+            let relevantHosts: [String]
+            switch rule.action {
+            case .bypass:
+                relevantHosts = rule.effectiveUrlRules.filter(\.enabled).map(\.host)
+            case .decrypt:
+                relevantHosts = rule.effectiveUrlRules
+                    .filter { $0.enabled && $0.scheme.matchesHttps() }
+                    .map(\.host)
+            }
+            guard !relevantHosts.isEmpty else { continue }
+            switch classifyHostPatterns(relevantHosts) {
             case .any:
                 return rule.action == .decrypt
             case .ipOrCidrOnly:
-                if matchesHosts(rule.hosts, hostname: nil, remoteIP: flow.remoteIP) {
+                if matchesHosts(relevantHosts, hostname: nil, remoteIP: flow.remoteIP) {
                     return rule.action == .decrypt
                 }
             case .containsDomain:
@@ -190,18 +231,27 @@ final class RuleEngine {
         return false
     }
 
-    /// Evaluates whether plaintext HTTP traffic on this flow matches a rule with enabled header
-    /// rewrites (first-match-wins). Intentionally independent of `snap.mitm.enabled` and
-    /// `rule.action` so plaintext `http://` is always rewritten even when MITM is disabled.
+    /// Evaluates whether plaintext HTTP traffic on this flow matches an enabled URL rule with
+    /// active HTTP Block, Header Rewrite, or JSON Body Rewrite actions (first-match-wins).
+    /// Intentionally independent of `snap.mitm.enabled` and `rule.action` so plaintext `http://`
+    /// rules still apply even when MITM is disabled or the card skips HTTPS (`Bypass`).
     private func shouldHttpRewriteUnlocked(snap: RuntimeSnapshot, flow: FlowInput) -> Bool {
         guard snap.proxyActive, snap.mitm.hasEnabledHeaderRewrites else { return false }
         if isSelfProcess(flow: flow, hostPid: snap.hostPid) {
             return false
         }
         for rule in snap.mitm.rules where rule.enabled {
-            if matchesApps(rule.apps, identities: flow.appIdentities)
-                && matchesHosts(rule.hosts, hostname: flow.hostname, remoteIP: flow.remoteIP) {
-                return rule.hasEnabledHeaderRewrites
+            guard matchesApps(rule.apps, identities: flow.appIdentities) else { continue }
+            for u in rule.effectiveUrlRules where u.enabled && u.scheme.matchesHttp() {
+                guard matchesSingleHost(u.host, hostname: flow.hostname, remoteIP: flow.remoteIP) else {
+                    continue
+                }
+                if u.hasEnabledActiveAction {
+                    return true
+                }
+                if u.isAllPaths {
+                    return false
+                }
             }
         }
         return false
@@ -214,16 +264,18 @@ final class RuleEngine {
         }
         for rule in snap.mitm.rules where rule.enabled {
             guard matchesApps(rule.apps, identities: flow.appIdentities) else { continue }
-            switch classifyHostPatterns(rule.hosts) {
-            case .any:
-                return rule.hasEnabledHeaderRewrites
-            case .ipOrCidrOnly:
-                if matchesHosts(rule.hosts, hostname: nil, remoteIP: flow.remoteIP) {
-                    return rule.hasEnabledHeaderRewrites
-                }
-            case .containsDomain:
-                if rule.hasEnabledHeaderRewrites {
-                    return true
+            for u in rule.effectiveUrlRules where u.enabled && u.scheme.matchesHttp() {
+                switch classifyHostPatterns([u.host]) {
+                case .any:
+                    if u.hasEnabledActiveAction { return true }
+                    if u.isAllPaths { return false }
+                case .ipOrCidrOnly:
+                    if matchesSingleHost(u.host, hostname: nil, remoteIP: flow.remoteIP) {
+                        if u.hasEnabledActiveAction { return true }
+                        if u.isAllPaths { return false }
+                    }
+                case .containsDomain:
+                    if u.hasEnabledActiveAction { return true }
                 }
             }
         }
@@ -233,13 +285,17 @@ final class RuleEngine {
     func evaluateFull(_ flow: FlowInput) -> RuleDecision {
         lock.lock()
         let snap = snapshot
+        let proxySet = pacProxySet
+        let directSet = pacDirectSet
         lock.unlock()
 
-        return evaluateUnlocked(snap: snap, flow: flow)
+        return evaluateUnlocked(snap: snap, proxySet: proxySet, directSet: directSet, flow: flow)
     }
 
     private func evaluateUnlocked(
         snap: RuntimeSnapshot,
+        proxySet: Set<String>,
+        directSet: Set<String>,
         flow: FlowInput
     ) -> RuleDecision {
         // 1. Built-in immutable anti-loop bypass.
@@ -266,18 +322,52 @@ final class RuleEngine {
                 }
             }
         }
-        // 4. Lowest-priority default fallback rule (decoupled from system proxy PAC/Global/Manual mode).
+        // 4. Lowest-priority default fallback rule:
+        //    When `defaultAction == .proxy` and `mode == .pac`, follow unified PAC domain sets
+        //    (`pacProxyDomains` / `pacDirectDomains`) so Transparent Proxy and System Proxy make
+        //    identical Direct-vs-Proxy decisions regardless of MITM state.
         switch snap.defaultAction {
         case .direct:
             return .direct
         case .block:
             return .block
         case .proxy:
+            if snap.mode == .pac {
+                guard pacDomainShouldProxy(host: flow.hostname, proxySet: proxySet, directSet: directSet) else {
+                    return .direct
+                }
+            }
             let defaultTarget = resolveProxy(snap: snap, proxyId: nil)
             guard isValidProxy(defaultTarget) else {
                 return .direct
             }
             return .proxy(defaultTarget)
+        }
+    }
+
+    private func pacDomainShouldProxy(
+        host: String?,
+        proxySet: Set<String>,
+        directSet: Set<String>
+    ) -> Bool {
+        guard let raw = host else { return false }
+        let h = IPAddressUtil.normalize(raw)
+        if h.isEmpty || !h.contains(".") || IPAddressUtil.isBuiltinBypassHost(h) || IPAddressUtil.isIPLiteral(h) {
+            return false
+        }
+        var current: Substring = h[...]
+        while true {
+            let key = String(current)
+            if directSet.contains(key) {
+                return false
+            }
+            if proxySet.contains(key) {
+                return true
+            }
+            guard let dot = current.firstIndex(of: ".") else {
+                return false
+            }
+            current = current[current.index(after: dot)...]
         }
     }
 

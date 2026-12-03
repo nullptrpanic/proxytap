@@ -2,9 +2,12 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::matcher::{MitmFlowContext, is_self_process, rule_matches};
-use crate::model::MitmConfig;
-use crate::net_match::strip_brackets;
+use crate::json_rewrite::JsonBodyRewriteAction;
+use crate::matcher::{
+    MitmFlowContext, card_apps_match, is_self_process, matches_url_path, url_rule_host_matches,
+};
+use crate::model::{MitmConfig, MitmRuleAction, UrlRuleAction};
+use crate::net_match::{is_ip_cidr_or_range_pattern, strip_brackets};
 
 /// Target HTTP message direction for a header rewrite action.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -208,83 +211,218 @@ pub fn validate_header_action(action: &HeaderRewriteAction) -> Result<(), Header
     Ok(())
 }
 
-/// Ordered header rewrite actions to apply for a matched HTTP/HTTPS request.
+/// Unified policy plan evaluated for a single HTTP/HTTPS request (Block OR Header + JSON rewrites).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct HeaderRewritePlan {
+pub struct HttpRequestPolicy {
     pub matched_rule_index: Option<usize>,
     pub matched_rule_id: Option<String>,
     pub matched_rule_name: Option<String>,
+    pub matched_url_rule_id: Option<String>,
+    pub matched_url_rule_pattern: Option<String>,
+    /// True when the first matching URL rule is `Block` (drop connection immediately; all rewrites ignored).
+    pub blocked: bool,
     pub request_ops: Vec<HeaderRewriteAction>,
     pub response_ops: Vec<HeaderRewriteAction>,
+    pub request_json_ops: Vec<JsonBodyRewriteAction>,
+    pub response_json_ops: Vec<JsonBodyRewriteAction>,
 }
 
-impl HeaderRewritePlan {
+impl HttpRequestPolicy {
     pub fn is_empty(&self) -> bool {
-        self.request_ops.is_empty() && self.response_ops.is_empty()
+        !self.blocked
+            && self.request_ops.is_empty()
+            && self.response_ops.is_empty()
+            && self.request_json_ops.is_empty()
+            && self.response_json_ops.is_empty()
+    }
+
+    pub fn has_request_json_rewrites(&self) -> bool {
+        !self.blocked && !self.request_json_ops.is_empty()
+    }
+
+    pub fn has_response_json_rewrites(&self) -> bool {
+        !self.blocked && !self.response_json_ops.is_empty()
     }
 }
 
-/// Evaluates which header rewrite plan applies to a flow (top-to-bottom, first-match-wins).
+/// Legacy type alias kept for callers expecting `HeaderRewritePlan`.
+pub type HeaderRewritePlan = HttpRequestPolicy;
+
+/// Evaluates which URL rule policy (Block or Header + JSON Body rewrites) applies to an
+/// HTTP/HTTPS request (cards top-to-bottom, URL rules inside each card top-to-bottom; first match wins).
 ///
-/// Important: This intentionally does **not** require `config.enabled == true` or
-/// `rule.action == Decrypt`, because plaintext `http://` requests must be rewritten whenever a
-/// rule matches even when MITM TLS decryption is turned off. For `https://`, callers only invoke
-/// this after TLS decryption has already been authorized and completed.
+/// - For `https://`: a `Bypass` card matching the host terminates evaluation immediately (returning
+///   an empty pass-through policy so lower cards cannot override an explicit HTTPS bypass).
+/// - For `http://`: `Bypass` cards STILL evaluate their enabled `http` / `*` URL rules, enabling
+///   plaintext HTTP rewrites & blocks even while HTTPS is skipped or global MITM is disabled.
+pub fn evaluate_request_policy(
+    config: &MitmConfig,
+    flow: &MitmFlowContext,
+    scheme: &str,
+    path_and_query: &str,
+    host_pid: u32,
+) -> HttpRequestPolicy {
+    evaluate_request_policy_pre_resolve(config, flow, scheme, path_and_query, host_pid).0
+}
+
+/// Evaluates an HTTP/HTTPS request policy AND indicates (`needs_ip_resolution == true`) when
+/// `flow.remote_ip` is currently `None` while at least one higher-priority (or unreached) enabled
+/// rule matching `(apps, scheme, path)` depends on an IP/CIDR/IP-range pattern.
+///
+/// Callers in pre-dial plaintext HTTP paths use this flag to:
+/// 1. Avoid prematurely applying a lower-priority domain `Block` rule when an earlier IP/CIDR
+///    allow/rewrite rule might match once DNS resolves; and
+/// 2. Resolve DNS before TCP `connect()` when an enabled IP/CIDR `Block` rule could drop the flow
+///    with zero TCP SYN packets sent upstream.
+pub fn evaluate_request_policy_pre_resolve(
+    config: &MitmConfig,
+    flow: &MitmFlowContext,
+    scheme: &str,
+    path_and_query: &str,
+    host_pid: u32,
+) -> (HttpRequestPolicy, bool) {
+    if is_self_process(flow, host_pid) {
+        return (HttpRequestPolicy::default(), false);
+    }
+    let is_https = scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("wss");
+    if is_https && !config.enabled {
+        return (HttpRequestPolicy::default(), false);
+    }
+    let unresolved_ip = flow.remote_ip.is_none();
+    let mut saw_unresolved_ip_rule = false;
+
+    for (index, rule) in config.rules.iter().enumerate() {
+        if !rule.enabled || !card_apps_match(rule, flow) {
+            continue;
+        }
+        let url_rules = rule.effective_url_rules();
+        if is_https && rule.action == MitmRuleAction::Bypass {
+            if url_rules
+                .iter()
+                .any(|u| u.enabled && url_rule_host_matches(u, flow))
+            {
+                return (HttpRequestPolicy::default(), saw_unresolved_ip_rule);
+            }
+            if unresolved_ip
+                && url_rules
+                    .iter()
+                    .any(|u| u.enabled && is_ip_cidr_or_range_pattern(&u.host))
+            {
+                saw_unresolved_ip_rule = true;
+            }
+            continue;
+        }
+
+        for url_rule in url_rules.iter() {
+            if !url_rule.enabled {
+                continue;
+            }
+            if !url_rule.scheme.matches(scheme) || !matches_url_path(&url_rule.path, path_and_query)
+            {
+                continue;
+            }
+            if !url_rule_host_matches(url_rule, flow) {
+                if unresolved_ip && is_ip_cidr_or_range_pattern(&url_rule.host) {
+                    saw_unresolved_ip_rule = true;
+                }
+                continue;
+            }
+
+            if url_rule.action == UrlRuleAction::Block {
+                return (
+                    HttpRequestPolicy {
+                        matched_rule_index: Some(index),
+                        matched_rule_id: Some(rule.id.clone()),
+                        matched_rule_name: Some(rule.name.clone()),
+                        matched_url_rule_id: Some(url_rule.id.clone()),
+                        matched_url_rule_pattern: Some(url_rule.formatted_url()),
+                        blocked: true,
+                        ..HttpRequestPolicy::default()
+                    },
+                    saw_unresolved_ip_rule,
+                );
+            }
+
+            let mut request_ops = Vec::new();
+            let mut response_ops = Vec::new();
+            for action in &url_rule.header_rewrites {
+                if !action.is_active_and_valid() {
+                    continue;
+                }
+                let normalized = HeaderRewriteAction {
+                    id: action.id.clone(),
+                    enabled: true,
+                    target: action.target,
+                    op: action.op,
+                    name: action.name.trim().to_string(),
+                    value: action.value.clone(),
+                };
+                match normalized.target {
+                    HeaderRewriteTarget::Request => request_ops.push(normalized),
+                    HeaderRewriteTarget::Response => response_ops.push(normalized),
+                }
+            }
+
+            let mut request_json_ops = Vec::new();
+            let mut response_json_ops = Vec::new();
+            for action in &url_rule.json_rewrites {
+                if !action.is_active_and_valid() {
+                    continue;
+                }
+                let normalized = JsonBodyRewriteAction {
+                    id: action.id.clone(),
+                    enabled: true,
+                    target: action.target,
+                    op: action.op,
+                    path: action.path.trim().to_string(),
+                    value: action.value.clone(),
+                };
+                match normalized.target {
+                    HeaderRewriteTarget::Request => request_json_ops.push(normalized),
+                    HeaderRewriteTarget::Response => response_json_ops.push(normalized),
+                }
+            }
+
+            if request_ops.is_empty()
+                && response_ops.is_empty()
+                && request_json_ops.is_empty()
+                && response_json_ops.is_empty()
+            {
+                return (HttpRequestPolicy::default(), saw_unresolved_ip_rule);
+            }
+
+            return (
+                HttpRequestPolicy {
+                    matched_rule_index: Some(index),
+                    matched_rule_id: Some(rule.id.clone()),
+                    matched_rule_name: Some(rule.name.clone()),
+                    matched_url_rule_id: Some(url_rule.id.clone()),
+                    matched_url_rule_pattern: Some(url_rule.formatted_url()),
+                    blocked: false,
+                    request_ops,
+                    response_ops,
+                    request_json_ops,
+                    response_json_ops,
+                },
+                saw_unresolved_ip_rule,
+            );
+        }
+    }
+
+    (HttpRequestPolicy::default(), saw_unresolved_ip_rule)
+}
+
+/// Legacy host-only rewrite evaluation wrapper (defaults to `http` + `/`).
 pub fn evaluate_header_rewrite(
     config: &MitmConfig,
     flow: &MitmFlowContext,
     host_pid: u32,
 ) -> HeaderRewritePlan {
-    if is_self_process(flow, host_pid) {
-        return HeaderRewritePlan::default();
-    }
-
-    for (index, rule) in config.rules.iter().enumerate() {
-        if !rule.enabled {
-            continue;
-        }
-        if !rule_matches(rule, flow) {
-            continue;
-        }
-
-        let mut request_ops = Vec::new();
-        let mut response_ops = Vec::new();
-        for action in &rule.header_rewrites {
-            if !action.is_active_and_valid() {
-                continue;
-            }
-            let normalized = HeaderRewriteAction {
-                id: action.id.clone(),
-                enabled: true,
-                target: action.target,
-                op: action.op,
-                name: action.name.trim().to_string(),
-                value: action.value.clone(),
-            };
-            match normalized.target {
-                HeaderRewriteTarget::Request => request_ops.push(normalized),
-                HeaderRewriteTarget::Response => response_ops.push(normalized),
-            }
-        }
-
-        if request_ops.is_empty() && response_ops.is_empty() {
-            return HeaderRewritePlan::default();
-        }
-
-        return HeaderRewritePlan {
-            matched_rule_index: Some(index),
-            matched_rule_id: Some(rule.id.clone()),
-            matched_rule_name: Some(rule.name.clone()),
-            request_ops,
-            response_ops,
-        };
-    }
-
-    HeaderRewritePlan::default()
+    evaluate_request_policy(config, flow, "http", "/", host_pid)
 }
 
 /// Host-only helper for PAC generation / testing: returns true when plaintext `http://` traffic
-/// to `host` matches an enabled rule with at least one enabled valid header rewrite action.
+/// to `host` matches an enabled card/URL rule with at least one active HTTP block or rewrite.
 pub fn evaluate_pac_http_rewrite_host(config: &MitmConfig, host: &str) -> bool {
     let trimmed = host.trim();
     if trimmed.is_empty() {
@@ -296,19 +434,28 @@ pub fn evaluate_pac_http_rewrite_host(config: &MitmConfig, host: &str) -> bool {
     } else {
         (Some(trimmed.to_string()), None)
     };
-    !evaluate_header_rewrite(
-        config,
-        &MitmFlowContext {
-            pid: None,
-            verified_self_component: false,
-            app_identities: Vec::new(),
-            hostname,
-            remote_ip,
-            enforce_app_filter: false,
-        },
-        0,
-    )
-    .is_empty()
+    let flow = MitmFlowContext {
+        pid: None,
+        verified_self_component: false,
+        app_identities: Vec::new(),
+        hostname,
+        remote_ip,
+        enforce_app_filter: false,
+    };
+    for rule in config.rules.iter().filter(|r| r.enabled) {
+        for u in rule.effective_url_rules().iter().filter(|u| u.enabled) {
+            if !u.scheme.matches("http") || !url_rule_host_matches(u, &flow) {
+                continue;
+            }
+            if u.has_enabled_active_action() {
+                return true;
+            }
+            if u.is_all_paths() {
+                return false;
+            }
+        }
+    }
+    false
 }
 
 fn default_true() -> bool {
@@ -453,6 +600,7 @@ mod tests {
                     hosts: vec!["*.apple.com".to_string()],
                     action: MitmRuleAction::Bypass,
                     header_rewrites: Vec::new(),
+                    ..Default::default()
                 },
                 MitmRule {
                     id: "r2".to_string(),
@@ -485,6 +633,7 @@ mod tests {
                             value: String::new(),
                         },
                     ],
+                    ..Default::default()
                 },
                 MitmRule {
                     id: "r3".to_string(),
@@ -500,6 +649,7 @@ mod tests {
                         "X-Global",
                         "1",
                     )],
+                    ..Default::default()
                 },
             ],
             ..MitmConfig::default()
@@ -612,5 +762,277 @@ mod tests {
                 "valid Host authority {ok_host:?} must pass"
             );
         }
+    }
+
+    #[test]
+    fn url_policy_evaluates_scheme_path_query_block_json_and_bypass_http_semantics() {
+        use crate::json_rewrite::{JsonBodyRewriteAction, JsonRewriteOp};
+        use crate::model::{UrlRewriteRule, UrlRuleAction, UrlScheme};
+
+        let cfg = MitmConfig {
+            enabled: true,
+            rules: vec![
+                MitmRule {
+                    id: "c1".to_string(),
+                    name: "Baidu Suite".to_string(),
+                    enabled: true,
+                    action: MitmRuleAction::Decrypt,
+                    url_rules: vec![
+                        UrlRewriteRule {
+                            id: "u-block".to_string(),
+                            enabled: true,
+                            scheme: UrlScheme::Any,
+                            host: "*.baidu.com".to_string(),
+                            path: "/track/*".to_string(),
+                            action: UrlRuleAction::Block,
+                            // Residual rewrite ops must be ignored when action == Block
+                            header_rewrites: vec![sample_action(
+                                "h-ignored",
+                                HeaderRewriteTarget::Request,
+                                HeaderRewriteOp::Set,
+                                "X-Ignored",
+                                "1",
+                            )],
+                            json_rewrites: vec![JsonBodyRewriteAction {
+                                id: "j-ignored".to_string(),
+                                enabled: true,
+                                target: HeaderRewriteTarget::Response,
+                                op: JsonRewriteOp::Edit,
+                                path: "ok".to_string(),
+                                value: "false".to_string(),
+                            }],
+                        },
+                        UrlRewriteRule {
+                            id: "u-api".to_string(),
+                            enabled: true,
+                            scheme: UrlScheme::Https,
+                            host: "api.baidu.com".to_string(),
+                            path: "/v1/*".to_string(),
+                            action: UrlRuleAction::Rewrite,
+                            header_rewrites: vec![sample_action(
+                                "h1",
+                                HeaderRewriteTarget::Request,
+                                HeaderRewriteOp::Set,
+                                "X-Env",
+                                "canary",
+                            )],
+                            json_rewrites: vec![
+                                JsonBodyRewriteAction {
+                                    id: "j1".to_string(),
+                                    enabled: true,
+                                    target: HeaderRewriteTarget::Request,
+                                    op: JsonRewriteOp::Edit,
+                                    path: "test.name".to_string(),
+                                    value: "alice".to_string(),
+                                },
+                                JsonBodyRewriteAction {
+                                    id: "j2".to_string(),
+                                    enabled: true,
+                                    target: HeaderRewriteTarget::Response,
+                                    op: JsonRewriteOp::Add,
+                                    path: "location.[0].flag".to_string(),
+                                    value: "true".to_string(),
+                                },
+                                JsonBodyRewriteAction {
+                                    id: "j-bad".to_string(),
+                                    enabled: true,
+                                    target: HeaderRewriteTarget::Response,
+                                    op: JsonRewriteOp::Edit,
+                                    path: "invalid..path".to_string(),
+                                    value: "1".to_string(),
+                                },
+                            ],
+                        },
+                        UrlRewriteRule {
+                            id: "u-root".to_string(),
+                            enabled: true,
+                            scheme: UrlScheme::Http,
+                            host: "api.baidu.com".to_string(),
+                            path: "/".to_string(),
+                            action: UrlRuleAction::Rewrite,
+                            header_rewrites: vec![sample_action(
+                                "h-root",
+                                HeaderRewriteTarget::Response,
+                                HeaderRewriteOp::Set,
+                                "X-Root",
+                                "yes",
+                            )],
+                            json_rewrites: Vec::new(),
+                        },
+                    ],
+                    ..Default::default()
+                },
+                MitmRule {
+                    id: "c2".to_string(),
+                    name: "Bypass HTTPS but rewrite HTTP".to_string(),
+                    enabled: true,
+                    action: MitmRuleAction::Bypass,
+                    url_rules: vec![UrlRewriteRule {
+                        id: "u-bypass-http".to_string(),
+                        enabled: true,
+                        scheme: UrlScheme::Any,
+                        host: "*.apple.com".to_string(),
+                        path: "/config*".to_string(),
+                        action: UrlRuleAction::Rewrite,
+                        header_rewrites: vec![sample_action(
+                            "h-apple",
+                            HeaderRewriteTarget::Request,
+                            HeaderRewriteOp::Set,
+                            "X-Plain-Http",
+                            "1",
+                        )],
+                        json_rewrites: Vec::new(),
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..MitmConfig::default()
+        };
+
+        let baidu_flow = MitmFlowContext {
+            hostname: Some("api.baidu.com".to_string()),
+            ..Default::default()
+        };
+
+        // 1. Block rule wins and suppresses header & JSON ops.
+        let blocked = evaluate_request_policy(&cfg, &baidu_flow, "https", "/track/click?id=9", 0);
+        assert!(blocked.blocked);
+        assert_eq!(blocked.matched_url_rule_id.as_deref(), Some("u-block"));
+        assert!(blocked.request_ops.is_empty());
+        assert!(blocked.response_json_ops.is_empty());
+
+        // 2. HTTPS /v1/* collects header + valid JSON ops (filters out invalid path).
+        let api_plan = evaluate_request_policy(&cfg, &baidu_flow, "https", "/v1/user?from=web", 0);
+        assert!(!api_plan.blocked);
+        assert_eq!(api_plan.matched_url_rule_id.as_deref(), Some("u-api"));
+        assert_eq!(api_plan.request_ops.len(), 1);
+        assert_eq!(api_plan.request_json_ops.len(), 1);
+        assert_eq!(api_plan.response_json_ops.len(), 1);
+        assert_eq!(api_plan.response_json_ops[0].path, "location.[0].flag");
+
+        // 3. Scheme mismatch: HTTP /v1/user does NOT match u-api (https only).
+        let http_v1 = evaluate_request_policy(&cfg, &baidu_flow, "http", "/v1/user", 0);
+        assert!(http_v1.is_empty());
+
+        // 4. Exact root `/` matches `/` only, NOT `/?q=1`.
+        let root_ok = evaluate_request_policy(&cfg, &baidu_flow, "http", "/", 0);
+        assert_eq!(root_ok.matched_url_rule_id.as_deref(), Some("u-root"));
+        let root_query = evaluate_request_policy(&cfg, &baidu_flow, "http", "/?q=1", 0);
+        assert!(root_query.is_empty());
+
+        // 5. Bypass card stops HTTPS policy evaluation, but still rewrites plaintext HTTP!
+        let apple_flow = MitmFlowContext {
+            hostname: Some("swscan.apple.com".to_string()),
+            ..Default::default()
+        };
+        let apple_https = evaluate_request_policy(&cfg, &apple_flow, "https", "/config.json", 0);
+        assert!(apple_https.is_empty());
+        let apple_http = evaluate_request_policy(&cfg, &apple_flow, "http", "/config.json", 0);
+        assert_eq!(
+            apple_http.matched_url_rule_id.as_deref(),
+            Some("u-bypass-http")
+        );
+        assert_eq!(apple_http.request_ops.len(), 1);
+
+        // 6. MITM disabled stops HTTPS policy evaluation while preserving plaintext HTTP.
+        let mut disabled_cfg = cfg.clone();
+        disabled_cfg.enabled = false;
+        assert!(
+            evaluate_request_policy(&disabled_cfg, &baidu_flow, "https", "/v1/user", 0).is_empty()
+        );
+        assert!(
+            evaluate_request_policy(&disabled_cfg, &baidu_flow, "https", "/track/click", 0)
+                .is_empty()
+        );
+        assert!(
+            evaluate_request_policy(&disabled_cfg, &baidu_flow, "http", "/track/click", 0).blocked
+        );
+
+        // 7. Legacy multi-host migration generates unique HeaderRewriteAction IDs per URL rule.
+        let legacy = MitmRule {
+            id: "legacy-multi".to_string(),
+            name: "Legacy Multi".to_string(),
+            enabled: true,
+            hosts: vec!["*.a.example".to_string(), "*.b.example".to_string()],
+            action: MitmRuleAction::Decrypt,
+            header_rewrites: vec![sample_action(
+                "act-1",
+                HeaderRewriteTarget::Request,
+                HeaderRewriteOp::Set,
+                "X-Test",
+                "1",
+            )],
+            ..Default::default()
+        };
+        let eff = legacy.effective_url_rules();
+        assert_eq!(eff.len(), 2);
+        assert_ne!(eff[0].header_rewrites[0].id, eff[1].header_rewrites[0].id);
+
+        // 8. Pre-resolve IP deferral: earlier CIDR allow/rewrite prevents premature domain Block.
+        let cidr_first_cfg = MitmConfig {
+            enabled: true,
+            rules: vec![
+                MitmRule {
+                    id: "c-cidr".to_string(),
+                    name: "Allow LAN CIDR".to_string(),
+                    enabled: true,
+                    action: MitmRuleAction::Decrypt,
+                    url_rules: vec![UrlRewriteRule {
+                        id: "u-cidr".to_string(),
+                        enabled: true,
+                        scheme: UrlScheme::Http,
+                        host: "10.0.0.0/8".to_string(),
+                        path: "*".to_string(),
+                        action: UrlRuleAction::Rewrite,
+                        header_rewrites: vec![sample_action(
+                            "h-lan",
+                            HeaderRewriteTarget::Request,
+                            HeaderRewriteOp::Set,
+                            "X-Lan",
+                            "1",
+                        )],
+                        json_rewrites: Vec::new(),
+                    }],
+                    ..Default::default()
+                },
+                MitmRule {
+                    id: "c-blk".to_string(),
+                    name: "Block Domain".to_string(),
+                    enabled: true,
+                    action: MitmRuleAction::Decrypt,
+                    url_rules: vec![UrlRewriteRule {
+                        id: "u-blk".to_string(),
+                        enabled: true,
+                        scheme: UrlScheme::Http,
+                        host: "*.corp.internal".to_string(),
+                        path: "*".to_string(),
+                        action: UrlRuleAction::Block,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..MitmConfig::default()
+        };
+        let unresolved_corp = MitmFlowContext {
+            hostname: Some("api.corp.internal".to_string()),
+            remote_ip: None,
+            ..Default::default()
+        };
+        let (pre_pol, needs_ip) =
+            evaluate_request_policy_pre_resolve(&cidr_first_cfg, &unresolved_corp, "http", "/", 0);
+        assert!(pre_pol.blocked);
+        assert!(
+            needs_ip,
+            "earlier CIDR rule must defer pre-dial domain Block until IP is resolved"
+        );
+        let resolved_lan = MitmFlowContext {
+            hostname: Some("api.corp.internal".to_string()),
+            remote_ip: Some("10.1.2.3".to_string()),
+            ..Default::default()
+        };
+        let post_pol = evaluate_request_policy(&cidr_first_cfg, &resolved_lan, "http", "/", 0);
+        assert!(!post_pol.blocked);
+        assert_eq!(post_pol.matched_url_rule_id.as_deref(), Some("u-cidr"));
     }
 }

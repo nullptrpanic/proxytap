@@ -2,11 +2,12 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use proxytap_logger::{LoggerEntry, debug, warn};
-use proxytap_mitm::MitmFlowContext;
 use proxytap_mitm::net_match::strip_brackets;
+use proxytap_mitm::{BlockedConnectMatch, MitmFlowContext};
 use proxytap_traffic::protocol::parse_tls_client_hello;
 use proxytap_traffic::{
-    HttpAction, HttpKind, TrafficEvent, TrafficReporter, TrafficRoute, TrafficSource, now_unix_ms,
+    HttpAction, HttpKind, HttpRewriteSummary, TrafficEvent, TrafficReporter, TrafficRoute,
+    TrafficSource, now_unix_ms,
 };
 use rustls::pki_types::ServerName;
 use shadowsocks_service::local::context::ServiceContext;
@@ -31,8 +32,9 @@ use super::dial::{
     read_tls_client_hello_record,
 };
 use super::http_relay::{
-    PlainHttpPeekOutcome, peek_for_http, serve_http1_tunnel_with_rewrites,
-    serve_http2_tunnel_with_rewrites,
+    BLOCK_INSPECT_TIMEOUT, LocalHttpPeekOutcome, PlainHttpPeekOutcome, peek_client_http_local,
+    peek_for_http, serve_blocked_http1_sink, serve_blocked_http2_sink,
+    serve_http1_tunnel_with_rewrites, serve_http2_tunnel_with_rewrites,
 };
 use super::plain_http::{
     PlainClientProcess, serve_plain_http_connection, spawn_plain_client_proc_lookup,
@@ -198,14 +200,50 @@ where
     let should_decrypt = mitm_runtime
         .as_ref()
         .is_some_and(|rt| rt.is_enabled() && rt.should_decrypt(&flow_ctx));
-    let dial_mode = select_connect_dial_mode(&parsed, should_decrypt, mitm_runtime.as_deref());
+    // When the client opens `CONNECT <IP>:<port>` and no IP rule already matched/bypassed,
+    // still inspect ClientHello SNI if any enabled domain-based HTTPS rule (Decrypt or Block)
+    // could match the SNI hostname.
+    let ip_sni_probe = !should_decrypt
+        && flow_ctx.hostname.is_none()
+        && mitm_runtime
+            .as_ref()
+            .is_some_and(|rt| rt.is_enabled() && rt.might_match_https_after_sni(&flow_ctx));
+    let enter_tls_inspector = should_decrypt || ip_sni_probe;
+    let dial_mode = select_connect_dial_mode(&parsed, enter_tls_inspector, mitm_runtime.as_deref());
+
+    // Whole-host `*` Block (port 443 HTTPS, port 80 HTTP, or any-port `*` scheme):
+    // NEVER dials upstream TCP or runs upstream DNS. When Traffic Dashboard is recording,
+    // inspects the client request locally (downstream-only TLS or plaintext HTTP) to log the
+    // real HTTP method/path/headers before dropping with zero response bytes; falls back to
+    // `CONNECT /` if the client aborts/pins TLS or sends non-HTTP bytes.
+    if let Some(blocked) = mitm_runtime
+        .as_ref()
+        .and_then(|rt| rt.evaluate_connect_pre_dial_block(&flow_ctx, parsed.port))
+    {
+        let leftover = head_buf.split_off(parsed.header_end);
+        handle_pre_dial_blocked_connect(
+            stream,
+            leftover,
+            &parsed,
+            &dial_mode,
+            &blocked,
+            peer_addr,
+            local_addr,
+            mitm_runtime.as_ref(),
+            recording,
+            traffic_reporter,
+            conn_cancel,
+        )
+        .await;
+        return Ok(());
+    }
 
     let leftover = head_buf.split_off(parsed.header_end);
     let established = establish_connect_tunnel(
         stream,
         leftover,
         &parsed,
-        should_decrypt,
+        enter_tls_inspector,
         &dial_mode,
         peer_addr,
         local_addr,
@@ -218,7 +256,7 @@ where
     )
     .await?;
 
-    if !should_decrypt {
+    if !enter_tls_inspector {
         let res = relay_non_tls_connect_tunnel(
             established.client_tunnel,
             established.upstream_tcp,
@@ -240,7 +278,7 @@ where
         return res;
     }
 
-    let mitm = mitm_runtime.expect("should_decrypt implies mitm_runtime is Some");
+    let mitm = mitm_runtime.expect("enter_tls_inspector implies mitm_runtime is Some");
     run_mitm_connect_tunnel(
         established,
         &parsed,
@@ -303,7 +341,7 @@ fn select_connect_dial_mode(
         } else {
             UpstreamDialMode::Shadowsocks
         }
-    } else if should_decrypt {
+    } else if should_decrypt || mitm_runtime.is_some_and(|rt| rt.has_enabled_http_actions()) {
         if mitm_runtime.is_some_and(|rt| rt.should_pac_dial_direct(&parsed.host)) {
             UpstreamDialMode::Direct
         } else {
@@ -670,42 +708,97 @@ async fn run_mitm_connect_tunnel<S: AsyncRead + AsyncWrite + Unpin + Send + 'sta
         .and_then(|ch_info| ch_info.sni)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    if let Some(sni) = sniffed_sni.as_deref() {
-        let sni_flow = MitmFlowContext {
-            pid: None,
-            verified_self_component: false,
-            app_identities: parsed.app_identities.clone(),
-            hostname: Some(sni.to_string()),
-            remote_ip: established.effective_remote_ip.clone(),
-            enforce_app_filter: parsed.from_transparent,
-        };
-        if !mitm.should_decrypt(&sni_flow) {
-            if recording && sni != parsed.host {
+    let effective_sni_host = sniffed_sni.as_deref().unwrap_or(&parsed.host);
+    let parsed_host_is_ip = literal_or_loopback_ip(&parsed.host)
+        .as_deref()
+        .is_some_and(|ip| strip_brackets(&parsed.host).eq_ignore_ascii_case(ip));
+    let effective_hostname = match sniffed_sni.as_ref() {
+        Some(sni) => Some(sni.clone()),
+        None if parsed_host_is_ip => None,
+        None => Some(parsed.host.clone()),
+    };
+    let effective_sni_flow = MitmFlowContext {
+        pid: None,
+        verified_self_component: false,
+        app_identities: parsed.app_identities.clone(),
+        hostname: effective_hostname,
+        remote_ip: established
+            .effective_remote_ip
+            .clone()
+            .or_else(|| literal_or_loopback_ip(&parsed.host)),
+        enforce_app_filter: parsed.from_transparent,
+    };
+    if !mitm.should_decrypt(&effective_sni_flow) {
+        if recording
+            && let Some(sni) = sniffed_sni.as_deref()
+            && sni != parsed.host
+        {
+            traffic_reporter.emit(TrafficEvent::ConnMetaUpdated {
+                conn_id: established.conn_id,
+                dest_ip: None,
+                dns_reference_ip: None,
+                dest_host: Some(sni.to_string()),
+                route: None,
+                process: None,
+            });
+        }
+        let replayed_client = PrefixedStream::new(ch_bytes, client_stream);
+        let res = copy_bidirectional_wire_only(
+            replayed_client,
+            established.upstream_tcp,
+            recording,
+            established.conn_id,
+            traffic_reporter,
+        )
+        .await;
+        if let Err(ref err) = res
+            && let Some(g) = established.telemetry_guard.as_ref()
+        {
+            g.set_error(err.clone());
+        }
+        return res;
+    }
+
+    // Whole-host `*` HTTPS Block checked after TLS ClientHello SNI peek (catches literal-IP
+    // CONNECTs whose SNI matches a blocked domain and non-443 HTTPS ports before upstream TLS).
+    if let Some(blocked) = mitm.evaluate_connect_host_block(&effective_sni_flow) {
+        // Immediately close upstream TCP before touching the client stream so zero upstream
+        // TLS/HTTP bytes can ever leave the host.
+        drop(established.upstream_tcp);
+        if recording && traffic_reporter.is_recording() {
+            if effective_sni_host != parsed.host {
                 traffic_reporter.emit(TrafficEvent::ConnMetaUpdated {
                     conn_id: established.conn_id,
                     dest_ip: None,
                     dns_reference_ip: None,
-                    dest_host: Some(sni.to_string()),
+                    dest_host: Some(effective_sni_host.to_string()),
                     route: None,
                     process: None,
                 });
             }
             let replayed_client = PrefixedStream::new(ch_bytes, client_stream);
-            let res = copy_bidirectional_wire_only(
+            let logged = inspect_blocked_tls_locally(
                 replayed_client,
-                established.upstream_tcp,
-                recording,
+                effective_sni_host,
+                parsed.port,
+                &mitm,
                 established.conn_id,
-                traffic_reporter,
+                &traffic_reporter,
+                &blocked,
+                &conn_cancel,
             )
             .await;
-            if let Err(ref err) = res
-                && let Some(g) = established.telemetry_guard.as_ref()
-            {
-                g.set_error(err.clone());
+            if !logged {
+                emit_blocked_connect_exchange(
+                    &traffic_reporter,
+                    established.conn_id,
+                    effective_sni_host,
+                    parsed.port,
+                    &blocked,
+                );
             }
-            return res;
         }
+        return Ok(());
     }
 
     let client_stream = PrefixedStream::new(ch_bytes, client_stream);
@@ -870,11 +963,17 @@ async fn perform_mitm_tls_handshake<S: AsyncRead + AsyncWrite + Unpin + Send + '
 
     let upstream_tls = tokio::time::timeout(
         TLS_HANDSHAKE_TIMEOUT,
-        connector.connect(server_name, upstream_tcp),
+        connector.connect(server_name.clone(), upstream_tcp),
     )
     .await
-    .map_err(|_| format!("upstream TLS handshake timed out for {effective_host}"))?
-    .map_err(|e| format!("upstream TLS handshake failed for {effective_host}: {e}"))?;
+    .map_err(|_| {
+        mitm.clear_upstream_session_for(&server_name);
+        format!("upstream TLS handshake timed out for {effective_host}")
+    })?
+    .map_err(|e| {
+        mitm.clear_upstream_session_for(&server_name);
+        format!("upstream TLS handshake failed for {effective_host}: {e}")
+    })?;
 
     let negotiated_alpn = upstream_tls.get_ref().1.alpn_protocol().map(|p| p.to_vec());
 
@@ -1170,6 +1269,385 @@ where
         Ok(_) => Ok(()),
         Err(err) if is_benign_tls_close(&err) => Ok(()),
         Err(err) => Err(err.to_string()),
+    }
+}
+
+fn select_local_block_alpn(offered_alpns: &[Vec<u8>]) -> Option<&'static [u8]> {
+    if offered_alpns.iter().any(|p| p.as_slice() == b"h2") {
+        Some(b"h2")
+    } else if offered_alpns.iter().any(|p| p.as_slice() == b"http/1.1") {
+        Some(b"http/1.1")
+    } else {
+        None
+    }
+}
+
+/// Completes a **downstream-only** TLS handshake locally (ZERO upstream dial / ZERO upstream
+/// bytes) so a whole-host `*` Block rule can record the client's real HTTP method, path, and
+/// headers before immediately resetting/closing the connection with zero response bytes.
+///
+/// Returns `true` if at least one real HTTP/1.x or HTTP/2 request was logged; returns `false`
+/// on TLS handshake rejection (e.g., certificate pinning), non-HTTP payloads, timeout, or cancel
+/// so the caller can fall back to `emit_blocked_connect_exchange` (`CONNECT /`).
+#[allow(clippy::too_many_arguments)]
+async fn inspect_blocked_tls_locally<C>(
+    client_stream: C,
+    default_host: &str,
+    default_port: u16,
+    mitm: &Arc<MitmRuntime>,
+    conn_id: u64,
+    traffic_reporter: &TrafficReporter,
+    blocked: &BlockedConnectMatch,
+    conn_cancel: &CancellationToken,
+) -> bool
+where
+    C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let tapped_hello = ClientHelloWireTap::new(client_stream, conn_id, traffic_reporter.clone());
+    let start_handshake = tokio::select! {
+        _ = conn_cancel.cancelled() => return false,
+        res = tokio::time::timeout(
+            BLOCK_INSPECT_TIMEOUT,
+            LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tapped_hello),
+        ) => {
+            match res {
+                Ok(Ok(sh)) => sh,
+                _ => return false,
+            }
+        }
+    };
+
+    let client_hello = start_handshake.client_hello();
+    let sni = client_hello.server_name().map(str::to_string);
+    let has_sni = sni.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let offered_alpns: Vec<Vec<u8>> = client_hello
+        .alpn()
+        .map(|iter| iter.map(|p| p.to_vec()).collect())
+        .unwrap_or_default();
+    let effective_host = sni
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_host)
+        .to_string();
+
+    if effective_host != default_host {
+        traffic_reporter.emit(TrafficEvent::ConnMetaUpdated {
+            conn_id,
+            dest_ip: None,
+            dns_reference_ip: None,
+            dest_host: Some(effective_host.clone()),
+            route: None,
+            process: None,
+        });
+    }
+
+    let chosen_alpn = select_local_block_alpn(&offered_alpns);
+    let resolved_key = match mitm.get_cached_downstream_key(&effective_host) {
+        Some(hit) => hit,
+        None => {
+            let mitm_for_cert = Arc::clone(mitm);
+            let host_for_cert = effective_host.clone();
+            match tokio::task::spawn_blocking(move || {
+                mitm_for_cert.resolve_downstream_key(&host_for_cert)
+            })
+            .await
+            {
+                Ok(Ok(k)) => k,
+                _ => return false,
+            }
+        }
+    };
+    let Ok((server_cfg, _cert_cn)) =
+        mitm.build_downstream_server_config_with_key(resolved_key, chosen_alpn, has_sni)
+    else {
+        return false;
+    };
+
+    let mut client_tls = tokio::select! {
+        _ = conn_cancel.cancelled() => return false,
+        res = tokio::time::timeout(
+            BLOCK_INSPECT_TIMEOUT,
+            start_handshake.into_stream(server_cfg),
+        ) => {
+            match res {
+                Ok(Ok(s)) => s,
+                _ => return false,
+            }
+        }
+    };
+
+    let tel = (conn_id, traffic_reporter.clone());
+    match chosen_alpn {
+        Some(b"h2") => {
+            serve_blocked_http2_sink(
+                client_tls,
+                "https",
+                effective_host,
+                default_port,
+                blocked,
+                tel,
+                conn_cancel.clone(),
+            )
+            .await
+        }
+        Some(b"http/1.1") => {
+            serve_blocked_http1_sink(
+                client_tls,
+                "https",
+                effective_host,
+                default_port,
+                blocked,
+                tel,
+                conn_cancel.clone(),
+            )
+            .await
+        }
+        _ => {
+            match peek_client_http_local(&mut client_tls, BLOCK_INSPECT_TIMEOUT, conn_cancel).await
+            {
+                LocalHttpPeekOutcome::Http2(prefix) => {
+                    serve_blocked_http2_sink(
+                        PrefixedStream::new(prefix, client_tls),
+                        "https",
+                        effective_host,
+                        default_port,
+                        blocked,
+                        tel,
+                        conn_cancel.clone(),
+                    )
+                    .await
+                }
+                LocalHttpPeekOutcome::Http1(prefix) => {
+                    serve_blocked_http1_sink(
+                        PrefixedStream::new(prefix, client_tls),
+                        "https",
+                        effective_host,
+                        default_port,
+                        blocked,
+                        tel,
+                        conn_cancel.clone(),
+                    )
+                    .await
+                }
+                LocalHttpPeekOutcome::NonHttp => false,
+            }
+        }
+    }
+}
+
+/// Handles a pre-dial whole-host `*` Block `CONNECT` without EVER dialing upstream TCP or
+/// performing upstream DNS. When recording is active, replies `200 Connection Established`
+/// locally and inspects the real HTTP/1.x or HTTP/2 request (over local downstream-only TLS or
+/// plaintext) so Traffic Dashboard shows the exact blocked method, URL path, and headers.
+#[allow(clippy::too_many_arguments)]
+async fn handle_pre_dial_blocked_connect<S>(
+    mut stream: S,
+    leftover: Vec<u8>,
+    parsed: &ParsedConnect,
+    dial_mode: &UpstreamDialMode,
+    blocked: &BlockedConnectMatch,
+    peer_addr: SocketAddr,
+    local_addr: SocketAddr,
+    mitm_runtime: Option<&Arc<MitmRuntime>>,
+    recording: bool,
+    traffic_reporter: TrafficReporter,
+    conn_cancel: CancellationToken,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    if !recording || !traffic_reporter.is_recording() {
+        drop(stream);
+        return;
+    }
+
+    let conn_id = traffic_reporter.next_conn_id();
+    let now = now_unix_ms();
+    let process = if parsed.from_transparent {
+        process_from_transparent_identities(&parsed.app_identities)
+    } else {
+        None
+    };
+    let source = if parsed.from_transparent {
+        TrafficSource::TransparentProxy
+    } else {
+        TrafficSource::SystemProxy
+    };
+    let route = if matches!(dial_mode, UpstreamDialMode::Direct) {
+        TrafficRoute::Direct
+    } else {
+        TrafficRoute::Proxy
+    };
+    traffic_reporter.emit(TrafficEvent::ConnOpened {
+        conn_id,
+        started_at_ms: now,
+        dest_host: parsed.host.clone(),
+        dest_ip: parsed
+            .remote_ip
+            .clone()
+            .or_else(|| literal_or_loopback_ip(&parsed.host)),
+        dest_port: parsed.port,
+        route,
+        source,
+        process,
+    });
+    if !parsed.from_transparent {
+        spawn_detached_process_lookup(
+            peer_addr,
+            local_addr.port(),
+            conn_id,
+            traffic_reporter.clone(),
+        );
+    }
+    let _telemetry_guard = ConnTelemetryGuard::new(conn_id, traffic_reporter.clone());
+
+    let established_local = tokio::select! {
+        _ = conn_cancel.cancelled() => false,
+        res = tokio::time::timeout(BLOCK_INSPECT_TIMEOUT, async {
+            stream
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await?;
+            stream.flush().await
+        }) => matches!(res, Ok(Ok(()))),
+    };
+    if !established_local {
+        emit_blocked_connect_exchange(
+            &traffic_reporter,
+            conn_id,
+            &parsed.host,
+            parsed.port,
+            blocked,
+        );
+        return;
+    }
+
+    let mut client_tunnel = PrefixedStream::new(leftover, stream);
+    let mut peek = [0u8; 2];
+    let mut peek_len = 0usize;
+    let deadline = tokio::time::Instant::now() + BLOCK_INSPECT_TIMEOUT;
+    while peek_len < 2 {
+        tokio::select! {
+            _ = conn_cancel.cancelled() => break,
+            _ = tokio::time::sleep_until(deadline) => break,
+            res = client_tunnel.read(&mut peek[peek_len..]) => {
+                match res {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        peek_len += n;
+                        if peek[0] != 0x16 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let logged = if peek_len == 2 && peek[0] == 0x16 && peek[1] == 0x03 {
+        if let Some(mitm) = mitm_runtime.filter(|rt| rt.is_enabled()) {
+            let replayed = PrefixedStream::new(peek.to_vec(), client_tunnel);
+            inspect_blocked_tls_locally(
+                replayed,
+                &parsed.host,
+                parsed.port,
+                mitm,
+                conn_id,
+                &traffic_reporter,
+                blocked,
+                &conn_cancel,
+            )
+            .await
+        } else {
+            false
+        }
+    } else if peek_len > 0 {
+        let mut plain = PrefixedStream::new(peek[..peek_len].to_vec(), client_tunnel);
+        let tel = (conn_id, traffic_reporter.clone());
+        match peek_client_http_local(&mut plain, BLOCK_INSPECT_TIMEOUT, &conn_cancel).await {
+            LocalHttpPeekOutcome::Http1(prefix) => {
+                serve_blocked_http1_sink(
+                    PrefixedStream::new(prefix, plain),
+                    "http",
+                    parsed.host.clone(),
+                    parsed.port,
+                    blocked,
+                    tel,
+                    conn_cancel,
+                )
+                .await
+            }
+            LocalHttpPeekOutcome::Http2(prefix) => {
+                serve_blocked_http2_sink(
+                    PrefixedStream::new(prefix, plain),
+                    "http",
+                    parsed.host.clone(),
+                    parsed.port,
+                    blocked,
+                    tel,
+                    conn_cancel,
+                )
+                .await
+            }
+            LocalHttpPeekOutcome::NonHttp => false,
+        }
+    } else {
+        false
+    };
+
+    if !logged {
+        emit_blocked_connect_exchange(
+            &traffic_reporter,
+            conn_id,
+            &parsed.host,
+            parsed.port,
+            blocked,
+        );
+    }
+}
+
+fn emit_blocked_connect_exchange(
+    traffic_reporter: &TrafficReporter,
+    conn_id: u64,
+    host: &str,
+    port: u16,
+    blocked: &BlockedConnectMatch,
+) {
+    let now = now_unix_ms();
+    let started = traffic_reporter.try_emit(TrafficEvent::HttpDirectAction {
+        conn_id,
+        action: HttpAction::RequestStarted {
+            exchange_id: 1,
+            stream_id: None,
+            method: "CONNECT".to_string(),
+            scheme: if port == 80 { "http" } else { "https" }.to_string(),
+            host: host.to_string(),
+            port,
+            path: "/".to_string(),
+            protocol: if port == 80 { "HTTP/1.1" } else { "TLS" }.to_string(),
+            headers: Vec::new(),
+            header_bytes: 0,
+            timestamp_ms: now,
+        },
+        rewrite: Some(Box::new(HttpRewriteSummary {
+            matched_rule_name: Some(blocked.card_name.clone()),
+            matched_rule_url: Some(blocked.rule_url.clone()),
+            blocked: true,
+            ..Default::default()
+        })),
+    });
+    if started {
+        traffic_reporter.emit_lifecycle(TrafficEvent::HttpDirectAction {
+            conn_id,
+            action: HttpAction::ResponseFinished {
+                exchange_id: 1,
+                timestamp_ms: now,
+                sse_events: Vec::new(),
+                sse_truncated: false,
+                aborted: true,
+                error: None,
+            },
+            rewrite: None,
+        });
     }
 }
 

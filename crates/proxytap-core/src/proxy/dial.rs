@@ -441,6 +441,74 @@ pub(crate) async fn connect_via_upstream_http_proxy(
     ))
 }
 
+/// Resolves a direct target hostname into non-self-loop `SocketAddr` candidates (IPv4/IPv6
+/// interleaved) so callers can evaluate IP/CIDR URL Block rules BEFORE sending any TCP SYN packet
+/// and dial the exact policy-approved `SocketAddr` without DNS rebinding.
+pub(crate) async fn resolve_direct_candidates(
+    host: &str,
+    port: u16,
+    local_addr: SocketAddr,
+) -> Result<Vec<SocketAddr>, String> {
+    let stripped = strip_brackets(host.trim());
+    if let Ok(ip) = stripped.parse::<IpAddr>() {
+        let sock = SocketAddr::new(ip, port);
+        if is_self_proxy_socket(sock, local_addr) {
+            return Err(SELF_LOOP_DIAL_ERR.to_string());
+        }
+        return Ok(vec![sock]);
+    }
+    match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, lookup_host((stripped, port))).await {
+        Ok(Ok(iter)) => {
+            let raw_addrs = interleave_ipv4_ipv6(iter.collect());
+            let mut candidates = Vec::new();
+            let mut saw_self_loop = false;
+            for sock in raw_addrs.into_iter().take(6) {
+                if is_self_proxy_socket(sock, local_addr) {
+                    saw_self_loop = true;
+                    continue;
+                }
+                candidates.push(sock);
+            }
+            if candidates.is_empty() && saw_self_loop {
+                return Err(SELF_LOOP_DIAL_ERR.to_string());
+            }
+            Ok(candidates)
+        }
+        Ok(Err(e)) => Err(format!("direct DNS lookup for {host}:{port} failed: {e}")),
+        Err(_) => Err(format!("direct DNS lookup for {host}:{port} timed out")),
+    }
+}
+
+/// Dials a pre-resolved, policy-approved list of direct `SocketAddr` candidates using Happy Eyeballs.
+pub(crate) async fn connect_direct_candidates(
+    ss_context: Arc<ServiceContext>,
+    host: &str,
+    port: u16,
+    candidates: Vec<SocketAddr>,
+) -> Result<(UpstreamStream, Option<String>), String> {
+    let host_owned = host.to_string();
+    let (stream, sock) = connect_happy_eyeballs(
+        candidates,
+        HAPPY_EYEBALLS_STAGGER,
+        UPSTREAM_CONNECT_TIMEOUT,
+        move |sock| {
+            let ctx = Arc::clone(&ss_context);
+            let h = host_owned.clone();
+            async move {
+                let addr = Address::SocketAddress(sock);
+                AutoProxyClientStream::connect_bypassed(ctx, &addr)
+                    .await
+                    .map_err(|err| format!("direct connect to {h}:{port} ({sock}) failed: {err}"))
+            }
+        },
+    )
+    .await?;
+    Ok((
+        UpstreamStream::Shadowsocks(Box::new(stream)),
+        Some(sock.ip().to_string()),
+    ))
+}
+
 pub(crate) async fn connect_upstream_tcp(
     ss_context: Arc<ServiceContext>,
     ss_balancer: &PingBalancer,

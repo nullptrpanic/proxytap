@@ -17,6 +17,7 @@ struct FakeEngine {
     start_count: Mutex<usize>,
     switch_count: Mutex<usize>,
     pac_updates: Mutex<Vec<String>>,
+    mitm_pac_is_split: Mutex<Vec<bool>>,
 }
 
 impl ProxyEngine for FakeEngine {
@@ -81,6 +82,11 @@ impl ProxyEngine for FakeEngine {
 
     fn update_pac_script(&self, pac_script: String) {
         self.pac_updates.lock().unwrap().push(pac_script);
+    }
+
+    fn update_mitm_pac_policy(&self, policy: proxytap_core::MitmPacRoutePolicy) {
+        let is_split = matches!(policy, proxytap_core::MitmPacRoutePolicy::PacSplit { .. });
+        self.mitm_pac_is_split.lock().unwrap().push(is_split);
     }
 
     fn fetch_gfwlist(&self, _url: &str, _http_proxy: Option<&str>) -> Result<String, CoreError> {
@@ -1067,6 +1073,7 @@ fn save_all_preferences_updates_prefs_and_transparent_config_atomically() {
                 apps: vec!["*".to_string()],
                 hosts: vec!["*.api.example.com".to_string()],
                 action: proxytap_tray::MitmRuleAction::Decrypt,
+                url_rules: Vec::new(),
                 header_rewrites: Vec::new(),
             }],
             ..proxytap_tray::MitmConfig::default()
@@ -3529,5 +3536,95 @@ fn set_transparent_enabled_resync_preserves_dirty_flag_on_concurrent_edit() {
         synced.last().cloned(),
         Some(vec!["RuleV2".to_string()]),
         "final synced snapshot must be RuleV2, got {synced:?}"
+    );
+}
+
+#[test]
+fn pac_omits_mitm_interception_and_uses_always_proxy_while_transparent_proxy_is_enabled() {
+    let dir = tempdir().unwrap();
+    let store = ConfigStore::new(dir.path().to_path_buf());
+    let mut cfg = Config {
+        enabled: false,
+        mode: ProxyMode::Pac,
+        system_proxy_enabled: true,
+        selected_server: Some("s1".to_string()),
+        servers: vec![ServerConfig {
+            id: "s1".to_string(),
+            remark: "s1".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 8388,
+            method: CipherMethod::Aes256Gcm,
+            password: "secret".to_string(),
+        }],
+        ..Config::default()
+    };
+    cfg.mitm.enabled = true;
+    store.save(&cfg).unwrap();
+
+    let engine = Arc::new(FakeEngine::default());
+    let sys = Arc::new(FakeSysProxy::with_status(DaemonStatus::Enabled));
+    let tp = Arc::new(FakeTransparent::default());
+    let ctrl = TrayAppController::with_transparent(
+        store,
+        Arc::clone(&engine),
+        Arc::clone(&sys),
+        Arc::clone(&tp),
+        None,
+    )
+    .unwrap();
+
+    // 1. PAC + MITM without Transparent Proxy: PAC embeds `mitmShouldIntercept` and MITM uses `PacSplit`.
+    ctrl.set_enabled(true).unwrap();
+    let (_, _, pac_before) = ctrl.pac_overview();
+    assert!(
+        pac_before.contains("mitmShouldIntercept"),
+        "PAC-only MITM mode must inject mitmShouldIntercept into proxy.pac"
+    );
+    assert_eq!(
+        engine.mitm_pac_is_split.lock().unwrap().last().copied(),
+        Some(true),
+        "PAC-only MITM mode must use PacSplit upstream policy"
+    );
+
+    // 2. Enabling Transparent Proxy alongside PAC + MITM must hot-reload PAC WITHOUT
+    //    `mitmShouldIntercept` (so non-GFWList hosts like chat.openai.com do NOT bypass
+    //    Transparent Proxy rules) and switch non-transparent MITM policy to `AlwaysProxy`.
+    ctrl.set_transparent_enabled(true).unwrap();
+    let pac_after_tp_on = engine
+        .pac_updates
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("PAC should hot-reload on transparent enable");
+    assert!(
+        !pac_after_tp_on.contains("mitmShouldIntercept"),
+        "PAC must NOT embed mitmShouldIntercept when Transparent Proxy is enabled"
+    );
+    let (_, _, overview_tp_on) = ctrl.pac_overview();
+    assert!(!overview_tp_on.contains("mitmShouldIntercept"));
+    assert_eq!(
+        engine.mitm_pac_is_split.lock().unwrap().last().copied(),
+        Some(false),
+        "Transparent + PAC coexistence must use AlwaysProxy for non-transparent MITM flows"
+    );
+
+    // 3. Disabling Transparent Proxy restores `mitmShouldIntercept` and `PacSplit`.
+    ctrl.set_transparent_enabled(false).unwrap();
+    let pac_after_tp_off = engine
+        .pac_updates
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("PAC should hot-reload on transparent disable");
+    assert!(
+        pac_after_tp_off.contains("mitmShouldIntercept"),
+        "Disabling Transparent Proxy must restore mitmShouldIntercept in PAC"
+    );
+    assert_eq!(
+        engine.mitm_pac_is_split.lock().unwrap().last().copied(),
+        Some(true),
+        "Disabling Transparent Proxy must restore PacSplit in PAC mode"
     );
 }

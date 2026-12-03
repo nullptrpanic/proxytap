@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use http_body_util::BodyExt;
@@ -9,22 +9,25 @@ use hyper::service::service_fn;
 use hyper::{Request, StatusCode, Uri};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use proxytap_logger::{LoggerEntry, debug, warn};
-use proxytap_mitm::is_valid_header_name_token;
+use proxytap_mitm::{BlockedConnectMatch, is_valid_header_name_token};
 use proxytap_traffic::{HttpKind, TrafficReporter, now_unix_ms};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, Notify, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::traffic_tap::ConnTelemetryGuard;
 
+use super::body_rewrite::{MAX_JSON_REWRITE_BODY_BYTES, maybe_rewrite_json_body};
 use super::runtime::MitmRuntime;
 use super::telemetry_body::{
     ExchangeFinishGuard, LiveAuthGate, MAX_HTTP1_HEADER_BUF_SIZE, MAX_HTTP1_HEADERS, ProxyBody,
-    TelemetryBody, apply_header_rewrites, build_host_flow_context, classify_response_kind,
-    emit_request_started_action, emit_response_started_action, empty_status_response,
-    estimate_header_bytes, estimate_header_pair_bytes, has_content_encoding, headers_to_pairs,
-    host_from_header_or_default, is_upgrade_request, response_signals_connection_close,
-    strip_hop_by_hop_headers_preserving_upgrade, strip_http2_forbidden_headers,
+    RelayServiceError, TelemetryBody, apply_header_rewrites, build_host_flow_context,
+    classify_response_kind, emit_blocked_request_action, emit_request_started_action,
+    emit_response_started_action, empty_status_response, estimate_header_bytes,
+    estimate_header_pair_bytes, has_content_encoding, headers_to_pairs,
+    host_from_header_or_default, is_blocked_service_error, is_upgrade_request,
+    response_signals_connection_close, strip_hop_by_hop_headers_preserving_upgrade,
+    strip_http2_forbidden_headers,
 };
 use super::ws_bridge::bridge_upgraded_websocket;
 
@@ -33,6 +36,10 @@ const MAX_HTTP2_CONCURRENT_STREAMS: u32 = 256;
 const MAX_HTTP2_SERVER_PREFACE_PEEK: usize = 16 * 1024;
 const MAX_HTTP1_REQUEST_LINE_PEEK: usize = 16 * 1024;
 const PEEK_IO_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const BLOCK_INSPECT_TIMEOUT: Duration = Duration::from_secs(5);
+const BLOCK_H2_DRAIN_WINDOW: Duration = Duration::from_millis(120);
+const BLOCK_H2_GOAWAY_GRACE: Duration = Duration::from_millis(80);
+const MAX_BLOCKED_H2_STREAMS: u32 = 32;
 pub(crate) const HTTP2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 enum Http2ServerPrefaceVerdict {
@@ -66,19 +73,35 @@ fn classify_http2_server_preface(bytes: &[u8]) -> Http2ServerPrefaceVerdict {
     }
 }
 
-/// Evaluates tunnel authorization and live Header Rewrite rules for both HTTP/1.1 and HTTP/2.
-/// Always fails closed when `scheme == "https"` and no `MitmRuntime` is supplied.
+/// Evaluates tunnel authorization, linearizable `policy_epoch`, and live URL request policy
+/// (Block, Header & JSON Body rewrites) for both HTTP/1.1 and HTTP/2. Always fails closed when
+/// `scheme == "https"` and no `MitmRuntime` is supplied.
+pub(crate) fn evaluate_tunnel_policy(
+    mitm: Option<&MitmRuntime>,
+    scheme: &str,
+    flow: &proxytap_mitm::MitmFlowContext,
+    path_and_query: &str,
+) -> (bool, u64, proxytap_mitm::HttpRequestPolicy) {
+    match mitm {
+        Some(rt) if scheme == "https" => rt.evaluate_https_request_policy(flow, path_and_query),
+        Some(rt) => (
+            true,
+            0,
+            rt.plan_http_request_policy(flow, scheme, path_and_query),
+        ),
+        None if scheme == "https" => (false, 0, proxytap_mitm::HttpRequestPolicy::default()),
+        None => (true, 0, proxytap_mitm::HttpRequestPolicy::default()),
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn evaluate_tunnel_rewrite(
     mitm: Option<&MitmRuntime>,
     scheme: &str,
     flow: &proxytap_mitm::MitmFlowContext,
 ) -> (bool, proxytap_mitm::HeaderRewritePlan) {
-    match mitm {
-        Some(rt) if scheme == "https" => rt.evaluate_https_rewrite(flow),
-        Some(rt) => (true, rt.plan_header_rewrite(flow)),
-        None if scheme == "https" => (false, proxytap_mitm::HeaderRewritePlan::default()),
-        None => (true, proxytap_mitm::HeaderRewritePlan::default()),
-    }
+    let (ok, _epoch, plan) = evaluate_tunnel_policy(mitm, scheme, flow, "/");
+    (ok, plan)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -403,6 +426,7 @@ where
     let sender = Arc::new(Mutex::new(sender));
     let next_ex_id = Arc::new(AtomicU64::new(1));
     let app_identities = Arc::new(app_identities);
+    let default_host_norm = Arc::new(normalize_authority_host(&default_host));
     let default_host = Arc::new(default_host);
     let conn_remote_ip = Arc::new(conn_remote_ip);
     let conn_flow_for_watch = build_host_flow_context(
@@ -421,6 +445,7 @@ where
             let sender = Arc::clone(&sender);
             let next_ex_id = Arc::clone(&next_ex_id);
             let app_identities = Arc::clone(&app_identities);
+            let default_host_norm = Arc::clone(&default_host_norm);
             let default_host = Arc::clone(&default_host);
             let conn_remote_ip = Arc::clone(&conn_remote_ip);
             let mitm = mitm.clone();
@@ -432,16 +457,74 @@ where
             async move {
                 let (req_host, req_port) =
                     host_from_header_or_default(req.headers(), &default_host, default_port);
+                // On decrypted HTTPS HTTP/1.1 tunnels, verify `Host` (and optional absolute URI
+                // authority) matches the authenticated TLS tunnel peer BEFORE policy evaluation so
+                // a spoofed `Host` header cannot bypass URL Block/Rewrite rules or audit logging.
+                if scheme == "https" {
+                    let uri_auth_mismatch = req.uri().authority().is_some_and(|auth| {
+                        let u_host = normalize_authority_host(auth.host());
+                        let u_port = auth.port_u16().unwrap_or(default_port);
+                        u_host != *default_host_norm || u_port != default_port
+                    });
+                    if uri_auth_mismatch
+                        || normalize_authority_host(&req_host) != *default_host_norm
+                        || req_port != default_port
+                    {
+                        return Ok::<_, RelayServiceError>(empty_status_response(
+                            StatusCode::MISDIRECTED_REQUEST,
+                        ));
+                    }
+                }
+                let origin_path = req
+                    .uri()
+                    .path_and_query()
+                    .map(|pq| pq.as_str().to_string())
+                    .unwrap_or_else(|| "/".to_string());
+                let req_method = req.method().clone();
                 let flow = build_host_flow_context(
                     &req_host,
                     conn_remote_ip.as_deref(),
                     &app_identities,
                     enforce_app_filter,
                 );
-                let (https_authorized, plan) =
-                    evaluate_tunnel_rewrite(mitm.as_deref(), scheme, &flow);
+                let (https_authorized, policy_epoch, plan) =
+                    evaluate_tunnel_policy(mitm.as_deref(), scheme, &flow, &origin_path);
                 if !https_authorized {
                     let _ = upstream_closed_tx.send(true);
+                }
+
+                // Construct `LiveAuthGate` BEFORE awaiting any request body frames, pinned to the
+                // linearizable `policy_epoch` captured alongside `evaluate_tunnel_policy`.
+                let auth_gate = if scheme == "https" && https_authorized {
+                    mitm.as_ref().map(|rt| {
+                        Arc::new(LiveAuthGate::with_epoch(
+                            Arc::clone(rt),
+                            flow.clone(),
+                            true,
+                            policy_epoch,
+                        ))
+                    })
+                } else {
+                    None
+                };
+
+                if https_authorized && plan.blocked {
+                    let exchange_id = next_ex_id.fetch_add(1, Ordering::Relaxed);
+                    emit_blocked_request_action(
+                        telemetry.as_ref(),
+                        exchange_id,
+                        req_method.as_str(),
+                        scheme,
+                        &req_host,
+                        req_port,
+                        origin_path,
+                        "HTTP/1.1",
+                        headers_to_pairs(req.headers()),
+                        estimate_header_bytes(req.headers()),
+                        plan.matched_rule_name.clone(),
+                        plan.matched_url_rule_pattern.clone(),
+                    );
+                    return Err(RelayServiceError::BlockedByRule);
                 }
 
                 let is_upgrade = is_upgrade_request(req.headers());
@@ -452,8 +535,35 @@ where
                 };
 
                 strip_hop_by_hop_headers_preserving_upgrade(req.headers_mut(), is_upgrade);
-                let req_changes = if https_authorized {
-                    apply_header_rewrites(req.headers_mut(), &plan.request_ops, false, None)
+
+                let (mut req_parts, req_incoming) = req.into_parts();
+                let (req_body_stream, req_body_changes, req_body_skip_reason) =
+                    if https_authorized && !is_upgrade && plan.has_request_json_rewrites() {
+                        let rw = maybe_rewrite_json_body(
+                            &mut req_parts.headers,
+                            req_incoming,
+                            &plan.request_json_ops,
+                            MAX_JSON_REWRITE_BODY_BYTES,
+                            None,
+                            false,
+                            auth_gate.as_deref(),
+                        )
+                        .await;
+                        (rw.body, rw.records, rw.skip_reason)
+                    } else {
+                        (req_incoming.boxed(), Vec::new(), None)
+                    };
+
+                // Re-check authorization after awaiting request body so mid-body revocation
+                // suppresses request header rewrites and all plaintext telemetry.
+                let req_still_authorized =
+                    https_authorized && auth_gate.as_ref().is_none_or(|g| g.is_authorized());
+                if !req_still_authorized {
+                    let _ = upstream_closed_tx.send(true);
+                }
+
+                let req_changes = if req_still_authorized {
+                    apply_header_rewrites(&mut req_parts.headers, &plan.request_ops, false, None)
                 } else {
                     Vec::new()
                 };
@@ -461,38 +571,29 @@ where
                 let exchange_id = next_ex_id.fetch_add(1, Ordering::Relaxed);
                 let started_at_ms = now_unix_ms();
 
-                let recorded_started = if https_authorized
+                let recorded_started = if req_still_authorized
                     && telemetry.as_ref().is_some_and(|(_, r)| r.is_recording())
                 {
-                    let path = req
-                        .uri()
-                        .path_and_query()
-                        .map(|pq| pq.as_str().to_string())
-                        .unwrap_or_else(|| "/".to_string());
                     emit_request_started_action(
                         telemetry.as_ref(),
                         exchange_id,
-                        req.method().as_str(),
+                        req_method.as_str(),
                         scheme,
                         &req_host,
                         req_port,
-                        path,
+                        origin_path,
                         "HTTP/1.1",
-                        headers_to_pairs(req.headers()),
-                        estimate_header_bytes(req.headers()),
+                        headers_to_pairs(&req_parts.headers),
+                        estimate_header_bytes(&req_parts.headers),
                         started_at_ms,
                         plan.matched_rule_name.clone(),
+                        plan.matched_url_rule_pattern.clone(),
                         req_changes,
+                        req_body_changes,
+                        req_body_skip_reason,
                     )
                 } else {
                     false
-                };
-
-                let auth_gate = if scheme == "https" && https_authorized {
-                    mitm.as_ref()
-                        .map(|rt| Arc::new(LiveAuthGate::new(Arc::clone(rt), flow, true)))
-                } else {
-                    None
                 };
 
                 let mut finish_guard = if recorded_started {
@@ -504,20 +605,19 @@ where
                 };
 
                 let body_gap = Arc::new(AtomicBool::new(false));
-                let out_req = match telemetry.as_ref() {
-                    Some((conn_id, reporter)) => req.map(|body| {
-                        TelemetryBody::request(
-                            body,
-                            *conn_id,
-                            exchange_id,
-                            reporter.clone(),
-                            recorded_started,
-                            Arc::clone(&body_gap),
-                            auth_gate.clone(),
-                        )
-                    }),
-                    None => req.map(|body| body.boxed()),
+                let out_req_body = match telemetry.as_ref() {
+                    Some((conn_id, reporter)) => TelemetryBody::request(
+                        req_body_stream,
+                        *conn_id,
+                        exchange_id,
+                        reporter.clone(),
+                        recorded_started,
+                        Arc::clone(&body_gap),
+                        auth_gate.clone(),
+                    ),
+                    None => req_body_stream,
                 };
+                let out_req = Request::from_parts(req_parts, out_req_body);
 
                 let resp_res = {
                     let mut guard = sender.lock().await;
@@ -543,7 +643,7 @@ where
                         bad_gw
                             .headers_mut()
                             .insert(hyper::header::CONNECTION, HeaderValue::from_static("close"));
-                        return Ok::<_, std::convert::Infallible>(bad_gw);
+                        return Ok::<_, RelayServiceError>(bad_gw);
                     }
                 };
 
@@ -556,23 +656,49 @@ where
                     None
                 };
 
-                let still_authorized =
-                    https_authorized && auth_gate.as_ref().is_none_or(|g| g.is_authorized());
+                let still_authorized_before_resp =
+                    req_still_authorized && auth_gate.as_ref().is_none_or(|g| g.is_authorized());
                 strip_hop_by_hop_headers_preserving_upgrade(resp.headers_mut(), is_101);
                 resp.headers_mut().remove(hyper::header::TRANSFER_ENCODING);
+
+                let kind = classify_response_kind(resp.status(), resp.headers());
+                let (mut resp_parts, resp_incoming) = resp.into_parts();
+                let (resp_body_stream, resp_body_changes, resp_body_skip_reason) =
+                    if still_authorized_before_resp
+                        && !is_101
+                        && kind != HttpKind::Sse
+                        && req_method != hyper::Method::HEAD
+                        && plan.has_response_json_rewrites()
+                    {
+                        let rw = maybe_rewrite_json_body(
+                            &mut resp_parts.headers,
+                            resp_incoming,
+                            &plan.response_json_ops,
+                            MAX_JSON_REWRITE_BODY_BYTES,
+                            Some(resp_parts.status),
+                            false,
+                            auth_gate.as_deref(),
+                        )
+                        .await;
+                        (rw.body, rw.records, rw.skip_reason)
+                    } else {
+                        (resp_incoming.boxed(), Vec::new(), None)
+                    };
+
+                let still_authorized = still_authorized_before_resp
+                    && auth_gate.as_ref().is_none_or(|g| g.is_authorized());
                 let resp_changes = if still_authorized {
-                    apply_header_rewrites(resp.headers_mut(), &plan.response_ops, false, None)
+                    apply_header_rewrites(&mut resp_parts.headers, &plan.response_ops, false, None)
                 } else {
                     Vec::new()
                 };
                 if upstream_closing || (!is_101 && !still_authorized) {
-                    resp.headers_mut()
+                    resp_parts
+                        .headers
                         .insert(hyper::header::CONNECTION, HeaderValue::from_static("close"));
                     let _ = upstream_closed_tx.send(true);
                 }
-
-                let kind = classify_response_kind(resp.status(), resp.headers());
-                let compressed = has_content_encoding(resp.headers());
+                let compressed = has_content_encoding(&resp_parts.headers);
 
                 let record_response = recorded_started && still_authorized;
                 if record_response {
@@ -584,12 +710,15 @@ where
                     emit_response_started_action(
                         telemetry.as_ref(),
                         exchange_id,
-                        resp.status(),
+                        resp_parts.status,
                         proto,
-                        resp.headers(),
+                        &resp_parts.headers,
                         kind,
                         plan.matched_rule_name.clone(),
+                        plan.matched_url_rule_pattern.clone(),
                         resp_changes,
+                        resp_body_changes,
+                        resp_body_skip_reason,
                     );
                 }
 
@@ -617,7 +746,7 @@ where
                         req_cancel,
                         auth_gate,
                     ));
-                    return Ok(resp.map(|body| body.boxed()));
+                    return Ok(hyper::Response::from_parts(resp_parts, resp_body_stream));
                 }
 
                 if record_response {
@@ -627,24 +756,22 @@ where
                 } else {
                     drop(finish_guard.take());
                 }
-                let out_resp = match telemetry.as_ref() {
-                    Some((conn_id, reporter)) if record_response => resp.map(|body| {
-                        TelemetryBody::response(
-                            body,
-                            *conn_id,
-                            exchange_id,
-                            reporter.clone(),
-                            started_at_ms,
-                            kind,
-                            compressed,
-                            true,
-                            body_gap,
-                            auth_gate,
-                        )
-                    }),
-                    _ => resp.map(|body| body.boxed()),
+                let final_resp_body = match telemetry.as_ref() {
+                    Some((conn_id, reporter)) if record_response => TelemetryBody::response(
+                        resp_body_stream,
+                        *conn_id,
+                        exchange_id,
+                        reporter.clone(),
+                        started_at_ms,
+                        kind,
+                        compressed,
+                        true,
+                        body_gap,
+                        auth_gate,
+                    ),
+                    _ => resp_body_stream,
                 };
-                Ok(out_resp)
+                Ok(hyper::Response::from_parts(resp_parts, final_resp_body))
             }
         })
     };
@@ -703,7 +830,11 @@ fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
 }
 
 fn is_benign_hyper_close(err: &hyper::Error, shutdown_initiated: bool) -> bool {
-    if err.is_closed() || err.is_incomplete_message() || err.is_canceled() {
+    if err.is_closed()
+        || err.is_incomplete_message()
+        || err.is_canceled()
+        || is_blocked_service_error(err)
+    {
         return true;
     }
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
@@ -877,28 +1008,74 @@ where
                 let Some((req_host, req_port)) =
                     extract_and_validate_h2_authority(&req, scheme, &default_host, default_port)
                 else {
-                    return Ok::<_, std::convert::Infallible>(empty_status_response(
+                    return Ok::<_, RelayServiceError>(empty_status_response(
                         StatusCode::MISDIRECTED_REQUEST,
                     ));
                 };
                 if normalize_authority_host(&req_host) != *default_host_norm
                     || req_port != default_port
                 {
-                    return Ok::<_, std::convert::Infallible>(empty_status_response(
+                    return Ok::<_, RelayServiceError>(empty_status_response(
                         StatusCode::MISDIRECTED_REQUEST,
                     ));
                 }
 
+                let origin_path = req
+                    .uri()
+                    .path_and_query()
+                    .map(|pq| pq.as_str().to_string())
+                    .unwrap_or_else(|| "/".to_string());
+                let req_method = req.method().clone();
                 let flow = build_host_flow_context(
                     &req_host,
                     conn_remote_ip.as_deref(),
                     &app_identities,
                     enforce_app_filter,
                 );
-                let (https_authorized, plan) =
-                    evaluate_tunnel_rewrite(mitm.as_deref(), scheme, &flow);
+                let (https_authorized, policy_epoch, plan) =
+                    evaluate_tunnel_policy(mitm.as_deref(), scheme, &flow, &origin_path);
                 if !https_authorized {
                     let _ = upstream_closed_tx.send(true);
+                }
+
+                let auth_gate = if scheme == "https" && https_authorized {
+                    mitm.as_ref().map(|rt| {
+                        Arc::new(LiveAuthGate::with_epoch(
+                            Arc::clone(rt),
+                            flow.clone(),
+                            true,
+                            policy_epoch,
+                        ))
+                    })
+                } else {
+                    None
+                };
+
+                if https_authorized && plan.blocked {
+                    let exchange_id = next_ex_id.fetch_add(1, Ordering::Relaxed);
+                    let mut pairs = Vec::with_capacity(req.headers().len() + 1);
+                    if let Some(auth) = req.uri().authority()
+                        && !req.headers().contains_key(hyper::header::HOST)
+                    {
+                        pairs.push(("host".to_string(), auth.as_str().to_string()));
+                    }
+                    pairs.extend(headers_to_pairs(req.headers()));
+                    let header_bytes = estimate_header_pair_bytes(&pairs);
+                    emit_blocked_request_action(
+                        telemetry.as_ref(),
+                        exchange_id,
+                        req_method.as_str(),
+                        scheme,
+                        &req_host,
+                        req_port,
+                        origin_path,
+                        "HTTP/2",
+                        pairs,
+                        header_bytes,
+                        plan.matched_rule_name.clone(),
+                        plan.matched_url_rule_pattern.clone(),
+                    );
+                    return Err(RelayServiceError::BlockedByRule);
                 }
 
                 strip_http2_forbidden_headers(req.headers_mut());
@@ -915,26 +1092,44 @@ where
                     } else {
                         format!("{formatted_host}:{req_port}")
                     };
-                    let path = req
-                        .uri()
-                        .path_and_query()
-                        .map(|pq| pq.as_str())
-                        .unwrap_or("/");
-                    if let Ok(full_uri) = format!("{scheme}://{auth_str}{path}").parse::<Uri>() {
+                    if let Ok(full_uri) =
+                        format!("{scheme}://{auth_str}{origin_path}").parse::<Uri>()
+                    {
                         *req.uri_mut() = full_uri;
                     }
                 }
 
-                let req_changes = if https_authorized {
-                    let (mut parts, body) = req.into_parts();
-                    let changes = apply_header_rewrites(
-                        &mut parts.headers,
+                let (mut req_parts, req_incoming) = req.into_parts();
+                let (req_body_stream, req_body_changes, req_body_skip_reason) =
+                    if https_authorized && plan.has_request_json_rewrites() {
+                        let rw = maybe_rewrite_json_body(
+                            &mut req_parts.headers,
+                            req_incoming,
+                            &plan.request_json_ops,
+                            MAX_JSON_REWRITE_BODY_BYTES,
+                            None,
+                            true,
+                            auth_gate.as_deref(),
+                        )
+                        .await;
+                        (rw.body, rw.records, rw.skip_reason)
+                    } else {
+                        (req_incoming.boxed(), Vec::new(), None)
+                    };
+
+                let req_still_authorized =
+                    https_authorized && auth_gate.as_ref().is_none_or(|g| g.is_authorized());
+                if !req_still_authorized {
+                    let _ = upstream_closed_tx.send(true);
+                }
+
+                let req_changes = if req_still_authorized {
+                    apply_header_rewrites(
+                        &mut req_parts.headers,
                         &plan.request_ops,
                         true,
-                        Some(&mut parts.uri),
-                    );
-                    req = Request::from_parts(parts, body);
-                    changes
+                        Some(&mut req_parts.uri),
+                    )
                 } else {
                     Vec::new()
                 };
@@ -942,46 +1137,37 @@ where
                 let exchange_id = next_ex_id.fetch_add(1, Ordering::Relaxed);
                 let started_at_ms = now_unix_ms();
 
-                let recorded_started = if https_authorized
+                let recorded_started = if req_still_authorized
                     && telemetry.as_ref().is_some_and(|(_, r)| r.is_recording())
                 {
-                    let path = req
-                        .uri()
-                        .path_and_query()
-                        .map(|pq| pq.as_str().to_string())
-                        .unwrap_or_else(|| "/".to_string());
-                    let mut pairs = Vec::with_capacity(req.headers().len() + 1);
-                    if let Some(auth) = req.uri().authority()
-                        && !req.headers().contains_key(hyper::header::HOST)
+                    let mut pairs = Vec::with_capacity(req_parts.headers.len() + 1);
+                    if let Some(auth) = req_parts.uri.authority()
+                        && !req_parts.headers.contains_key(hyper::header::HOST)
                     {
                         pairs.push(("host".to_string(), auth.as_str().to_string()));
                     }
-                    pairs.extend(headers_to_pairs(req.headers()));
+                    pairs.extend(headers_to_pairs(&req_parts.headers));
                     let header_bytes = estimate_header_pair_bytes(&pairs);
                     emit_request_started_action(
                         telemetry.as_ref(),
                         exchange_id,
-                        req.method().as_str(),
+                        req_method.as_str(),
                         scheme,
                         &req_host,
                         req_port,
-                        path,
+                        origin_path,
                         "HTTP/2",
                         pairs,
                         header_bytes,
                         started_at_ms,
                         plan.matched_rule_name.clone(),
+                        plan.matched_url_rule_pattern.clone(),
                         req_changes,
+                        req_body_changes,
+                        req_body_skip_reason,
                     )
                 } else {
                     false
-                };
-
-                let auth_gate = if scheme == "https" && https_authorized {
-                    mitm.as_ref()
-                        .map(|rt| Arc::new(LiveAuthGate::new(Arc::clone(rt), flow, true)))
-                } else {
-                    None
                 };
 
                 // Guarantees `ResponseFinished { aborted: true }` even if Hyper drops this service
@@ -995,20 +1181,19 @@ where
                 };
 
                 let body_gap = Arc::new(AtomicBool::new(false));
-                let out_req = match telemetry.as_ref() {
-                    Some((conn_id, reporter)) => req.map(|body| {
-                        TelemetryBody::request(
-                            body,
-                            *conn_id,
-                            exchange_id,
-                            reporter.clone(),
-                            recorded_started,
-                            Arc::clone(&body_gap),
-                            auth_gate.clone(),
-                        )
-                    }),
-                    None => req.map(|body| body.boxed()),
+                let out_req_body = match telemetry.as_ref() {
+                    Some((conn_id, reporter)) => TelemetryBody::request(
+                        req_body_stream,
+                        *conn_id,
+                        exchange_id,
+                        reporter.clone(),
+                        recorded_started,
+                        Arc::clone(&body_gap),
+                        auth_gate.clone(),
+                    ),
+                    None => req_body_stream,
                 };
+                let out_req = Request::from_parts(req_parts, out_req_body);
 
                 let resp_res = if let Err(err) = sender.ready().await {
                     Err(format!("upstream HTTP/2 connection closed: {err}"))
@@ -1032,39 +1217,69 @@ where
                         if let Some(g) = finish_guard.take() {
                             g.finish_with_status_and_error(502, "Bad Gateway", "HTTP/2", err);
                         }
-                        return Ok::<_, std::convert::Infallible>(empty_status_response(
+                        return Ok::<_, RelayServiceError>(empty_status_response(
                             StatusCode::BAD_GATEWAY,
                         ));
                     }
                 };
 
-                let still_authorized =
-                    https_authorized && auth_gate.as_ref().is_none_or(|g| g.is_authorized());
-                if !still_authorized {
+                let still_authorized_before_resp =
+                    req_still_authorized && auth_gate.as_ref().is_none_or(|g| g.is_authorized());
+                if !still_authorized_before_resp {
                     let _ = upstream_closed_tx.send(true);
                 }
 
                 strip_http2_forbidden_headers(resp.headers_mut());
+
+                let kind = classify_response_kind(resp.status(), resp.headers());
+                let (mut resp_parts, resp_incoming) = resp.into_parts();
+                let (resp_body_stream, resp_body_changes, resp_body_skip_reason) =
+                    if still_authorized_before_resp
+                        && kind != HttpKind::Sse
+                        && req_method != hyper::Method::HEAD
+                        && plan.has_response_json_rewrites()
+                    {
+                        let rw = maybe_rewrite_json_body(
+                            &mut resp_parts.headers,
+                            resp_incoming,
+                            &plan.response_json_ops,
+                            MAX_JSON_REWRITE_BODY_BYTES,
+                            Some(resp_parts.status),
+                            true,
+                            auth_gate.as_deref(),
+                        )
+                        .await;
+                        (rw.body, rw.records, rw.skip_reason)
+                    } else {
+                        (resp_incoming.boxed(), Vec::new(), None)
+                    };
+
+                let still_authorized = still_authorized_before_resp
+                    && auth_gate.as_ref().is_none_or(|g| g.is_authorized());
+                if !still_authorized {
+                    let _ = upstream_closed_tx.send(true);
+                }
                 let resp_changes = if still_authorized {
-                    apply_header_rewrites(resp.headers_mut(), &plan.response_ops, true, None)
+                    apply_header_rewrites(&mut resp_parts.headers, &plan.response_ops, true, None)
                 } else {
                     Vec::new()
                 };
-
-                let kind = classify_response_kind(resp.status(), resp.headers());
-                let compressed = has_content_encoding(resp.headers());
+                let compressed = has_content_encoding(&resp_parts.headers);
 
                 let record_response = recorded_started && still_authorized;
                 if record_response {
                     emit_response_started_action(
                         telemetry.as_ref(),
                         exchange_id,
-                        resp.status(),
+                        resp_parts.status,
                         "HTTP/2",
-                        resp.headers(),
+                        &resp_parts.headers,
                         kind,
                         plan.matched_rule_name.clone(),
+                        plan.matched_url_rule_pattern.clone(),
                         resp_changes,
+                        resp_body_changes,
+                        resp_body_skip_reason,
                     );
                 }
 
@@ -1075,24 +1290,22 @@ where
                 } else {
                     drop(finish_guard.take());
                 }
-                let out_resp = match telemetry.as_ref() {
-                    Some((conn_id, reporter)) if record_response => resp.map(|body| {
-                        TelemetryBody::response(
-                            body,
-                            *conn_id,
-                            exchange_id,
-                            reporter.clone(),
-                            started_at_ms,
-                            kind,
-                            compressed,
-                            true,
-                            body_gap,
-                            auth_gate,
-                        )
-                    }),
-                    _ => resp.map(|body| body.boxed()),
+                let final_resp_body = match telemetry.as_ref() {
+                    Some((conn_id, reporter)) if record_response => TelemetryBody::response(
+                        resp_body_stream,
+                        *conn_id,
+                        exchange_id,
+                        reporter.clone(),
+                        started_at_ms,
+                        kind,
+                        compressed,
+                        true,
+                        body_gap,
+                        auth_gate,
+                    ),
+                    _ => resp_body_stream,
                 };
-                Ok(out_resp)
+                Ok(hyper::Response::from_parts(resp_parts, final_resp_body))
             }
         })
     };
@@ -1135,4 +1348,273 @@ where
         Err(e) if is_benign_hyper_close(&e, shutdown_initiated) => Ok(()),
         Err(e) => Err(format_error_chain(&e)),
     }
+}
+
+/// Result of locally peeking client bytes on a blocked connection (with zero upstream socket).
+#[derive(Debug)]
+pub(crate) enum LocalHttpPeekOutcome {
+    Http1(Vec<u8>),
+    Http2(Vec<u8>),
+    NonHttp,
+}
+
+/// Peeks initial client bytes locally without any upstream socket to distinguish HTTP/1.x,
+/// HTTP/2 (`PRI * HTTP/2.0`), or non-HTTP binary protocols within a tight timeout.
+pub(crate) async fn peek_client_http_local<C>(
+    client: &mut C,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> LocalHttpPeekOutcome
+where
+    C: AsyncRead + Unpin,
+{
+    let mut prefix = Vec::with_capacity(256);
+    let mut buf = [0u8; 512];
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    loop {
+        let want = (MAX_HTTP1_REQUEST_LINE_PEEK - prefix.len()).min(buf.len());
+        if want == 0 {
+            return LocalHttpPeekOutcome::NonHttp;
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return LocalHttpPeekOutcome::NonHttp,
+            _ = tokio::time::sleep_until(deadline) => return LocalHttpPeekOutcome::NonHttp,
+            res = client.read(&mut buf[..want]) => {
+                match res {
+                    Ok(0) | Err(_) => return LocalHttpPeekOutcome::NonHttp,
+                    Ok(n) => {
+                        prefix.extend_from_slice(&buf[..n]);
+                        match classify_http_prefix(&prefix, true) {
+                            HttpPrefixVerdict::Http1 => return LocalHttpPeekOutcome::Http1(prefix),
+                            HttpPrefixVerdict::Http2 => return LocalHttpPeekOutcome::Http2(prefix),
+                            HttpPrefixVerdict::NoMatch => return LocalHttpPeekOutcome::NonHttp,
+                            HttpPrefixVerdict::NeedMore => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Local-only HTTP/1.x sink for whole-host `*` Block rules: reads the client's real HTTP method,
+/// path, and request headers without dialing upstream, logs the blocked request to Traffic
+/// Dashboard, and immediately aborts the TCP connection with zero HTTP response bytes.
+///
+/// Returns `true` if at least one HTTP request was logged.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn serve_blocked_http1_sink<C>(
+    client_stream: C,
+    scheme: &'static str,
+    default_host: String,
+    default_port: u16,
+    blocked: &BlockedConnectMatch,
+    telemetry: (u64, TrafficReporter),
+    conn_cancel: CancellationToken,
+) -> bool
+where
+    C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let logged_any = Arc::new(AtomicBool::new(false));
+    let next_ex_id = Arc::new(AtomicU64::new(1));
+    let default_host = Arc::new(default_host);
+    let card_name = Arc::new(blocked.card_name.clone());
+    let rule_url = Arc::new(blocked.rule_url.clone());
+
+    let svc = {
+        let logged_any = Arc::clone(&logged_any);
+        let next_ex_id = Arc::clone(&next_ex_id);
+        let default_host = Arc::clone(&default_host);
+        let card_name = Arc::clone(&card_name);
+        let rule_url = Arc::clone(&rule_url);
+        service_fn(move |req: Request<Incoming>| {
+            let logged_any = Arc::clone(&logged_any);
+            let next_ex_id = Arc::clone(&next_ex_id);
+            let default_host = Arc::clone(&default_host);
+            let card_name = Arc::clone(&card_name);
+            let rule_url = Arc::clone(&rule_url);
+            let telemetry = telemetry.clone();
+            async move {
+                let (req_host, req_port) = if scheme == "https" {
+                    (default_host.as_str().to_string(), default_port)
+                } else {
+                    host_from_header_or_default(req.headers(), &default_host, default_port)
+                };
+                let origin_path = req
+                    .uri()
+                    .path_and_query()
+                    .map(|pq| pq.as_str().to_string())
+                    .unwrap_or_else(|| "/".to_string());
+                let exchange_id = next_ex_id.fetch_add(1, Ordering::Relaxed);
+                emit_blocked_request_action(
+                    Some(&telemetry),
+                    exchange_id,
+                    req.method().as_str(),
+                    scheme,
+                    &req_host,
+                    req_port,
+                    origin_path,
+                    "HTTP/1.1",
+                    headers_to_pairs(req.headers()),
+                    estimate_header_bytes(req.headers()),
+                    Some(card_name.as_str().to_string()),
+                    Some(rule_url.as_str().to_string()),
+                );
+                logged_any.store(true, Ordering::Release);
+                Err::<hyper::Response<ProxyBody>, RelayServiceError>(
+                    RelayServiceError::BlockedByRule,
+                )
+            }
+        })
+    };
+
+    let server_conn = hyper::server::conn::http1::Builder::new()
+        .preserve_header_case(true)
+        .max_buf_size(MAX_HTTP1_HEADER_BUF_SIZE)
+        .max_headers(MAX_HTTP1_HEADERS)
+        .serve_connection(TokioIo::new(client_stream), svc);
+
+    tokio::select! {
+        _ = conn_cancel.cancelled() => {}
+        _ = tokio::time::sleep(BLOCK_INSPECT_TIMEOUT) => {}
+        _ = server_conn => {}
+    }
+
+    logged_any.load(Ordering::Acquire)
+}
+
+/// Local-only HTTP/2 sink for whole-host `*` Block rules: reads the client's real HTTP/2
+/// request(s) without dialing upstream, logs each as blocked, immediately resets each stream
+/// (`RST_STREAM`) with zero HTTP response bytes, and closes the connection after a brief drain
+/// window so initial multiplexed requests in the same burst are captured cleanly.
+///
+/// Returns `true` if at least one HTTP/2 request was logged.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn serve_blocked_http2_sink<C>(
+    client_stream: C,
+    scheme: &'static str,
+    default_host: String,
+    default_port: u16,
+    blocked: &BlockedConnectMatch,
+    telemetry: (u64, TrafficReporter),
+    conn_cancel: CancellationToken,
+) -> bool
+where
+    C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let blocked_count = Arc::new(AtomicUsize::new(0));
+    let next_ex_id = Arc::new(AtomicU64::new(1));
+    let first_blocked = Arc::new(Notify::new());
+    let cap_hit = Arc::new(Notify::new());
+    let default_host = Arc::new(default_host);
+    let card_name = Arc::new(blocked.card_name.clone());
+    let rule_url = Arc::new(blocked.rule_url.clone());
+
+    let svc = {
+        let blocked_count = Arc::clone(&blocked_count);
+        let next_ex_id = Arc::clone(&next_ex_id);
+        let first_blocked = Arc::clone(&first_blocked);
+        let cap_hit = Arc::clone(&cap_hit);
+        let default_host = Arc::clone(&default_host);
+        let card_name = Arc::clone(&card_name);
+        let rule_url = Arc::clone(&rule_url);
+        service_fn(move |req: Request<Incoming>| {
+            let blocked_count = Arc::clone(&blocked_count);
+            let next_ex_id = Arc::clone(&next_ex_id);
+            let first_blocked = Arc::clone(&first_blocked);
+            let cap_hit = Arc::clone(&cap_hit);
+            let default_host = Arc::clone(&default_host);
+            let card_name = Arc::clone(&card_name);
+            let rule_url = Arc::clone(&rule_url);
+            let telemetry = telemetry.clone();
+            async move {
+                let (req_host, req_port) = if scheme == "https" {
+                    (default_host.as_str().to_string(), default_port)
+                } else {
+                    extract_and_validate_h2_authority(&req, scheme, &default_host, default_port)
+                        .unwrap_or_else(|| (default_host.as_str().to_string(), default_port))
+                };
+                let origin_path = req
+                    .uri()
+                    .path_and_query()
+                    .map(|pq| pq.as_str().to_string())
+                    .unwrap_or_else(|| "/".to_string());
+                let mut pairs = Vec::with_capacity(req.headers().len() + 1);
+                if let Some(auth) = req.uri().authority()
+                    && !req.headers().contains_key(hyper::header::HOST)
+                {
+                    pairs.push(("host".to_string(), auth.as_str().to_string()));
+                }
+                pairs.extend(headers_to_pairs(req.headers()));
+                let header_bytes = estimate_header_pair_bytes(&pairs);
+                let exchange_id = next_ex_id.fetch_add(1, Ordering::Relaxed);
+                emit_blocked_request_action(
+                    Some(&telemetry),
+                    exchange_id,
+                    req.method().as_str(),
+                    scheme,
+                    &req_host,
+                    req_port,
+                    origin_path,
+                    "HTTP/2",
+                    pairs,
+                    header_bytes,
+                    Some(card_name.as_str().to_string()),
+                    Some(rule_url.as_str().to_string()),
+                );
+                let prev = blocked_count.fetch_add(1, Ordering::AcqRel);
+                if prev == 0 {
+                    first_blocked.notify_one();
+                }
+                if prev + 1 >= MAX_BLOCKED_H2_STREAMS as usize {
+                    cap_hit.notify_one();
+                }
+                Err::<hyper::Response<ProxyBody>, RelayServiceError>(
+                    RelayServiceError::BlockedByRule,
+                )
+            }
+        })
+    };
+
+    let server_conn = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+        .adaptive_window(true)
+        .auto_date_header(false)
+        .max_header_list_size(MAX_HTTP2_HEADER_LIST_SIZE)
+        .max_concurrent_streams(MAX_BLOCKED_H2_STREAMS)
+        .serve_connection(TokioIo::new(client_stream), svc);
+    tokio::pin!(server_conn);
+
+    let hard_deadline = tokio::time::Instant::now() + BLOCK_INSPECT_TIMEOUT;
+    let mut drain_deadline: Option<tokio::time::Instant> = None;
+    let mut shutdown_initiated = false;
+
+    loop {
+        let next_deadline = drain_deadline
+            .map(|d| d.min(hard_deadline))
+            .unwrap_or(hard_deadline);
+        tokio::select! {
+            _ = conn_cancel.cancelled() => break,
+            _ = &mut server_conn => break,
+            _ = first_blocked.notified(), if drain_deadline.is_none() && !shutdown_initiated => {
+                drain_deadline = Some(tokio::time::Instant::now() + BLOCK_H2_DRAIN_WINDOW);
+            }
+            _ = cap_hit.notified(), if !shutdown_initiated => {
+                shutdown_initiated = true;
+                server_conn.as_mut().graceful_shutdown();
+                drain_deadline = Some(tokio::time::Instant::now() + BLOCK_H2_GOAWAY_GRACE);
+            }
+            _ = tokio::time::sleep_until(next_deadline) => {
+                if !shutdown_initiated && drain_deadline.is_some() {
+                    shutdown_initiated = true;
+                    server_conn.as_mut().graceful_shutdown();
+                    drain_deadline = Some(tokio::time::Instant::now() + BLOCK_H2_GOAWAY_GRACE);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    blocked_count.load(Ordering::Acquire) > 0
 }

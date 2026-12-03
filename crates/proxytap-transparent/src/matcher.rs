@@ -1,10 +1,14 @@
+use std::collections::HashSet;
 use std::net::IpAddr;
 
 pub use proxytap_mitm::net_match::is_builtin_bypass_host;
-use proxytap_mitm::net_match::{matches_apps, matches_hosts, parse_ip_range, strip_brackets};
+use proxytap_mitm::net_match::{
+    matches_apps, matches_hosts, pac_domain_should_proxy, parse_ip_range, strip_brackets,
+};
 
 use crate::model::{
-    ResolvedProxyEndpoint, TransparentAction, TransparentRule, TransparentRuntimeSnapshot,
+    ResolvedProxyEndpoint, TransparentAction, TransparentMode, TransparentRule,
+    TransparentRuntimeSnapshot,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -160,7 +164,10 @@ fn is_self_process(flow: &FlowContext, host_pid: u32) -> bool {
 /// 1. Built-in immutable anti-loop rules (ProxyTap itself + loopback/LAN) -> `Direct`
 /// 2. Master switch inactive guard (`proxy_active == false`) -> `Direct`
 /// 3. User custom Proxifier rules (top-to-bottom, first enabled match wins)
-/// 4. Lowest-priority default fallback rule -> default proxy server (decoupled from PAC/Global/Manual mode).
+/// 4. Lowest-priority default fallback rule:
+///    - `Direct` / `Block` -> honored verbatim
+///    - `Proxy` + `mode == Pac` -> follows unified PAC (`pac_proxy_domains` / `pac_direct_domains`)
+///    - `Proxy` + `mode == Global | Manual` -> routes via default proxy server.
 pub fn evaluate_flow(snapshot: &TransparentRuntimeSnapshot, flow: &FlowContext) -> MatchDecision {
     evaluate_flow_detailed(snapshot, flow).decision
 }
@@ -231,16 +238,34 @@ pub fn evaluate_flow_detailed(
         }
     }
 
-    // 4. Lowest-priority default fallback rule (decoupled from system proxy PAC/Global/Manual mode).
+    // 4. Lowest-priority default fallback rule:
+    //    When `default_action == Proxy` and `mode == Pac`, honor unified PAC routing
+    //    (`pac_proxy_domains` / `pac_direct_domains`) so Transparent Proxy and System Proxy
+    //    make identical Direct-vs-Proxy decisions regardless of MITM state.
     let decision = match snapshot.default_action {
         TransparentAction::Direct => MatchDecision::Direct,
         TransparentAction::Block => MatchDecision::Block,
         TransparentAction::Proxy => {
-            let default_target = snapshot.resolve_proxy(None);
-            if default_target.host.is_empty() || default_target.port == 0 {
+            let should_proxy = if snapshot.mode == TransparentMode::Pac {
+                let proxy_set: HashSet<String> =
+                    snapshot.pac_proxy_domains.iter().cloned().collect();
+                let direct_set: HashSet<String> =
+                    snapshot.pac_direct_domains.iter().cloned().collect();
+                flow.hostname
+                    .as_deref()
+                    .is_some_and(|h| pac_domain_should_proxy(h, &proxy_set, &direct_set))
+            } else {
+                true
+            };
+            if !should_proxy {
                 MatchDecision::Direct
             } else {
-                MatchDecision::Proxy(default_target)
+                let default_target = snapshot.resolve_proxy(None);
+                if default_target.host.is_empty() || default_target.port == 0 {
+                    MatchDecision::Direct
+                } else {
+                    MatchDecision::Proxy(default_target)
+                }
             }
         }
     };
@@ -315,6 +340,8 @@ mod tests {
             ss_server_host: Some("1.2.3.4".to_string()),
             ss_server_port: 8388,
             rules: Vec::new(),
+            pac_proxy_domains: Vec::new(),
+            pac_direct_domains: Vec::new(),
             mitm: Default::default(),
             mitm_internal_token: None,
         }
@@ -463,12 +490,65 @@ mod tests {
     }
 
     #[test]
-    fn default_fallback_is_decoupled_from_system_proxy_mode() {
-        for mode in [
-            TransparentMode::Pac,
-            TransparentMode::Global,
-            TransparentMode::Manual,
-        ] {
+    fn default_fallback_honors_unified_pac_and_global_modes() {
+        // PAC mode routes GFWList/user-rule domains via proxy and non-PAC domestic domains direct.
+        let mut pac_snap = base_snapshot(TransparentMode::Pac);
+        pac_snap.local_http_port = 2087;
+        pac_snap.pac_proxy_domains = vec![
+            "openai.com".to_string(),
+            "chatgpt.com".to_string(),
+            "google".to_string(),
+            "google.com".to_string(),
+        ];
+        pac_snap.pac_direct_domains = vec!["dl.google.com".to_string()];
+
+        let chatgpt = evaluate_flow_detailed(
+            &pac_snap,
+            &FlowContext {
+                hostname: Some("chat.openai.com".to_string()),
+                remote_port: 443,
+                ..Default::default()
+            },
+        );
+        assert_eq!(chatgpt.origin, RuleMatchOrigin::DefaultFallback);
+        assert!(matches!(
+            chatgpt.decision,
+            MatchDecision::Proxy(ep) if ep.host == "127.0.0.1" && ep.port == 2087
+        ));
+
+        let antigravity = evaluate_flow_detailed(
+            &pac_snap,
+            &FlowContext {
+                hostname: Some("antigravity.google".to_string()),
+                remote_port: 443,
+                ..Default::default()
+            },
+        );
+        assert!(matches!(antigravity.decision, MatchDecision::Proxy(_)));
+
+        let feishu = evaluate_flow_detailed(
+            &pac_snap,
+            &FlowContext {
+                hostname: Some("msg16-frontier-hl.feishu.cn".to_string()),
+                remote_port: 443,
+                ..Default::default()
+            },
+        );
+        assert_eq!(feishu.origin, RuleMatchOrigin::DefaultFallback);
+        assert_eq!(feishu.decision, MatchDecision::Direct);
+
+        let dl_google = evaluate_flow_detailed(
+            &pac_snap,
+            &FlowContext {
+                hostname: Some("dl.google.com".to_string()),
+                remote_port: 443,
+                ..Default::default()
+            },
+        );
+        assert_eq!(dl_google.decision, MatchDecision::Direct);
+
+        // Global / Manual modes route unmatched flows via default proxy.
+        for mode in [TransparentMode::Global, TransparentMode::Manual] {
             let mut snap = base_snapshot(mode);
             snap.local_http_port = 2087;
             let detailed = evaluate_flow_detailed(
@@ -486,13 +566,13 @@ mod tests {
             );
         }
 
-        // Default fallback can also be configured as Direct (e.g. dual PAC + Transparent Proxy).
-        let mut direct_default = base_snapshot(TransparentMode::Pac);
+        // Explicit `default_action = Direct` always stays direct even for PAC proxy domains.
+        let mut direct_default = pac_snap;
         direct_default.default_action = TransparentAction::Direct;
         let res = evaluate_flow_detailed(
             &direct_default,
             &FlowContext {
-                hostname: Some("baidu.com".to_string()),
+                hostname: Some("chat.openai.com".to_string()),
                 remote_port: 443,
                 ..Default::default()
             },
@@ -619,6 +699,10 @@ mod tests {
         }
         #[derive(serde::Deserialize)]
         struct Fixture {
+            #[serde(default)]
+            pac_proxy_domains: Vec<String>,
+            #[serde(default)]
+            pac_direct_domains: Vec<String>,
             proxies: Vec<TransparentProxyServer>,
             rules: Vec<TransparentRule>,
             cases: Vec<Case>,
@@ -641,6 +725,8 @@ mod tests {
                 ss_server_host: Some("9.9.9.9".to_string()),
                 ss_server_port: 8388,
                 rules: fixture.rules.clone(),
+                pac_proxy_domains: fixture.pac_proxy_domains.clone(),
+                pac_direct_domains: fixture.pac_direct_domains.clone(),
                 mitm: Default::default(),
                 mitm_internal_token: None,
             };
