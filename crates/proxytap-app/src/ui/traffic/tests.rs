@@ -1,10 +1,17 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 
-use proxytap_traffic::{HeaderRewriteRecord, TrafficRewriteOp};
+use proxytap_traffic::{
+    HeaderRewriteRecord, HttpExchangeMeta, HttpExchangeSnapshot, HttpExchangeSummary, HttpKind,
+    TrafficRewriteOp, TrafficRoute, TrafficSource,
+};
 use proxytap_tray::AppLanguage;
 
 use super::kv_panel::{diagnose_traffic_error, match_header_rewrite_annotations};
-use super::{HttpConnFilter, scroll_offset_is_at_latest, table_scroll_is_at_latest};
+use super::{
+    HttpConnFilter, ResolvedHttpSelection, resolve_http_selection, scroll_offset_is_at_latest,
+    table_scroll_is_at_latest,
+};
 
 #[test]
 fn scroll_offset_is_at_latest_pauses_when_scrolled_away_from_edge() {
@@ -176,4 +183,87 @@ fn diagnose_traffic_error_gives_actionable_hint_for_common_network_failures() {
     assert!(body.contains("响应体"));
 
     assert!(diagnose_traffic_error("plain tcp reset", AppLanguage::En).is_none());
+}
+
+#[test]
+fn resolve_http_selection_falls_back_to_evicted_summary_instead_of_blank() {
+    let make_meta = |id: u64| HttpExchangeMeta {
+        id,
+        conn_id: 1,
+        stream_id: None,
+        kind: HttpKind::Http,
+        method: "GET".to_string(),
+        scheme: "https".to_string(),
+        host: "example.com".to_string(),
+        port: 443,
+        path: format!("/item/{id}"),
+        protocol: "HTTP/2".to_string(),
+        status: Some(200),
+        status_text: "OK".to_string(),
+        active: false,
+        incomplete: false,
+        started_at_ms: 1000 + id as i64,
+        ttfb_ms: Some(12),
+        ended_at_ms: Some(1020 + id as i64),
+        req_bytes: 0,
+        resp_bytes: 128,
+        content_type: Some("application/json".to_string()),
+        content_encoding: None,
+        route: TrafficRoute::Direct,
+        source: TrafficSource::SystemProxy,
+        process: None,
+        blocked: false,
+        error: None,
+    };
+    let summaries = vec![
+        HttpExchangeSummary {
+            meta: make_meta(10),
+            sse_event_count: 0,
+            ws_frame_count: 0,
+            rewrite_count: 0,
+            body_rewrite_warning: false,
+        },
+        HttpExchangeSummary {
+            meta: make_meta(11),
+            sse_event_count: 0,
+            ws_frame_count: 0,
+            rewrite_count: 0,
+            body_rewrite_warning: false,
+        },
+    ];
+    let full_11 = Arc::new(HttpExchangeSnapshot {
+        meta: make_meta(11),
+        request_headers: Vec::new(),
+        request_body: Vec::new(),
+        request_body_truncated: false,
+        request_content_encoding: None,
+        request_decompressed: false,
+        response_headers: Vec::new(),
+        response_body: Vec::new(),
+        response_body_truncated: false,
+        headers_truncated: false,
+        response_decompressed: false,
+        resp_wire_bytes: 128,
+        sse_events: Vec::new(),
+        sse_truncated: false,
+        ws_frames: Vec::new(),
+        ws_truncated: false,
+        rewrite: None,
+    });
+
+    // Empty list -> None.
+    assert!(resolve_http_selection(Some(10), None, &[]).is_none());
+
+    // Matching full detail -> Full.
+    match resolve_http_selection(Some(11), Some(&full_11), &summaries) {
+        Some(ResolvedHttpSelection::Full(ex)) => assert_eq!(ex.id, 11),
+        other => panic!("expected Full(11), got {other:?}"),
+    }
+
+    // Selected row still in frozen table, but evicted from live ring buffer (detail = None)
+    // -> EvictedSummary(10) so the inspector renders cached overview + refresh prompt.
+    match resolve_http_selection(Some(10), None, &summaries) {
+        Some(ResolvedHttpSelection::EvictedSummary(s)) => assert_eq!(s.id, 10),
+        other => panic!("expected EvictedSummary(10), got {other:?}"),
+    }
 }

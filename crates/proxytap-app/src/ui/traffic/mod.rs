@@ -191,6 +191,29 @@ enum WsDirFilter {
     HideControl,
 }
 
+#[derive(Debug, Clone)]
+pub(super) enum ResolvedHttpSelection {
+    Full(Arc<HttpExchangeSnapshot>),
+    EvictedSummary(Box<HttpExchangeSummary>),
+}
+
+pub(super) fn resolve_http_selection(
+    selected_http_id: Option<u64>,
+    selected_http_detail: Option<&Arc<HttpExchangeSnapshot>>,
+    exchanges: &[HttpExchangeSummary],
+) -> Option<ResolvedHttpSelection> {
+    let summary = selected_http_id
+        .and_then(|id| exchanges.iter().find(|e| e.id == id))
+        .or_else(|| exchanges.first())?;
+    if let Some(detail) = selected_http_detail.filter(|d| d.id == summary.id) {
+        Some(ResolvedHttpSelection::Full(Arc::clone(detail)))
+    } else {
+        Some(ResolvedHttpSelection::EvictedSummary(Box::new(
+            summary.clone(),
+        )))
+    }
+}
+
 pub struct TrafficView {
     controller: SharedController,
     hub: Arc<TrafficHub>,
@@ -212,6 +235,7 @@ pub struct TrafficView {
     kv_all_copy_text: String,
     editor_has_folds: bool,
     has_pending_live_updates: bool,
+    last_frozen_live_http_count: usize,
 
     snapshot: TrafficSnapshot,
     cached_tcp_groups: Arc<Vec<TcpGroupSnapshot>>,
@@ -472,6 +496,7 @@ impl TrafficView {
             kv_all_copy_text: String::new(),
             editor_has_folds: false,
             has_pending_live_updates: false,
+            last_frozen_live_http_count: 0,
             snapshot: TrafficSnapshot::default(),
             cached_tcp_groups: Arc::new(Vec::new()),
             cached_http_exchanges: Arc::new(Vec::new()),
@@ -661,9 +686,13 @@ impl TrafficView {
         // When the user scrolled away from the top (or bottom in Asc mode), freeze background
         // live refreshes so visible rows never shift or yank back to the top.
         if !force_refresh && !search_changed && !active_at_latest {
-            if ver != self.last_version && !self.has_pending_live_updates {
-                self.has_pending_live_updates = true;
-                cx.notify();
+            if ver != self.last_version {
+                let live_http = self.hub.live_http_count();
+                if !self.has_pending_live_updates || live_http != self.last_frozen_live_http_count {
+                    self.has_pending_live_updates = true;
+                    self.last_frozen_live_http_count = live_http;
+                    cx.notify();
+                }
             }
             return;
         }
@@ -691,6 +720,7 @@ impl TrafficView {
         let http_dom_at_latest = force_refresh || self.is_http_dom_table_at_latest(cx);
 
         self.has_pending_live_updates = false;
+        self.last_frozen_live_http_count = 0;
         self.last_version = ver;
         self.last_search = search;
         self.last_active_tick = std::time::Instant::now();
@@ -1284,15 +1314,12 @@ impl TrafficView {
     fn resolved_http_selection(
         &self,
         exchanges: &[HttpExchangeSummary],
-    ) -> Option<Arc<HttpExchangeSnapshot>> {
-        let target_id = self
-            .selected_http_id
-            .filter(|id| exchanges.iter().any(|e| e.id == *id))
-            .or_else(|| exchanges.first().map(|e| e.id))?;
-        self.selected_http_detail
-            .as_ref()
-            .filter(|d| d.id == target_id)
-            .cloned()
+    ) -> Option<ResolvedHttpSelection> {
+        resolve_http_selection(
+            self.selected_http_id,
+            self.selected_http_detail.as_ref(),
+            exchanges,
+        )
     }
 }
 
@@ -2103,19 +2130,40 @@ impl Render for TrafficView {
                         t!(lang, "traffic.footer.groups"),
                         self.snapshot.http_exchanges.len()
                     ))
-                    .child(format!(
-                        "{} {}/{} · Body ≤ {}{} · {}",
-                        t!(lang, "traffic.footer.buffer"),
-                        self.snapshot.http_exchanges.len(),
-                        self.snapshot.max_http_exchanges,
-                        format_byte_size(self.snapshot.max_body_bytes as u64),
-                        if self.snapshot.dropped_events > 0 {
-                            format!(" · dropped {}", self.snapshot.dropped_events)
+                    .child({
+                        let live_http = self.hub.live_http_count();
+                        let buffer_el = if self.has_pending_live_updates {
+                            let frozen_label = tf!(
+                                lang,
+                                "traffic.footer.frozen_buffer",
+                                view = self.snapshot.http_exchanges.len(),
+                                live = live_http,
+                                max = self.snapshot.max_http_exchanges
+                            );
+                            div()
+                                .text_color(amber)
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(frozen_label)
                         } else {
-                            String::new()
-                        },
-                        t!(lang, "traffic.hint.footer_select"),
-                    )),
+                            div().child(format!(
+                                "{} {}/{}",
+                                t!(lang, "traffic.footer.buffer"),
+                                self.snapshot.http_exchanges.len(),
+                                self.snapshot.max_http_exchanges,
+                            ))
+                        };
+                        let tail = format!(
+                            " · Body ≤ {}{} · {}",
+                            format_byte_size(self.snapshot.max_body_bytes as u64),
+                            if self.snapshot.dropped_events > 0 {
+                                format!(" · dropped {}", self.snapshot.dropped_events)
+                            } else {
+                                String::new()
+                            },
+                            t!(lang, "traffic.hint.footer_select"),
+                        );
+                        div().flex().items_center().child(buffer_el).child(tail)
+                    }),
             )
     }
 }

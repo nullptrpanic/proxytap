@@ -641,3 +641,70 @@ fn queue_and_overflow_enforce_byte_budget_under_oversized_headers() {
         "oversized overflow ResponseStarted should have downgraded headers to stay within budget"
     );
 }
+
+#[test]
+fn live_http_count_tracks_retention_eviction_and_clear() {
+    let hub = TrafficHub::new(TrafficConfig {
+        max_http_exchanges: 3,
+        ..TrafficConfig::default()
+    });
+    let rep = hub.reporter();
+    let conn_id = rep.next_conn_id();
+    rep.emit(TrafficEvent::ConnOpened {
+        conn_id,
+        dest_host: "ring.example.com".to_string(),
+        dest_ip: None,
+        dest_port: 443,
+        started_at_ms: 1000,
+        route: TrafficRoute::Direct,
+        source: TrafficSource::SystemProxy,
+        process: None,
+    });
+    assert_eq!(hub.live_http_count(), 0);
+
+    for eid in 1..=5u64 {
+        rep.emit(TrafficEvent::HttpDirectAction {
+            conn_id,
+            action: HttpAction::RequestStarted {
+                exchange_id: eid,
+                stream_id: None,
+                method: "GET".to_string(),
+                scheme: "https".to_string(),
+                host: "ring.example.com".to_string(),
+                port: 443,
+                path: format!("/req/{eid}"),
+                protocol: "HTTP/1.1".to_string(),
+                headers: Vec::new(),
+                header_bytes: 0,
+                timestamp_ms: 1000 + eid as i64,
+            },
+            rewrite: None,
+        });
+        rep.emit(TrafficEvent::HttpDirectAction {
+            conn_id,
+            action: HttpAction::ResponseFinished {
+                exchange_id: eid,
+                sse_events: Vec::new(),
+                sse_truncated: false,
+                error: None,
+                aborted: false,
+                timestamp_ms: 1010 + eid as i64,
+            },
+            rewrite: None,
+        });
+    }
+
+    for _ in 0..60 {
+        let snap = hub.snapshot();
+        if snap.http_exchanges.iter().any(|e| e.path == "/req/5") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    assert_eq!(hub.live_http_count(), 3);
+    assert_eq!(hub.snapshot().http_exchanges.len(), 3);
+
+    hub.clear();
+    assert_eq!(hub.live_http_count(), 0);
+}

@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -157,6 +157,7 @@ pub struct TrafficHub {
     pub(crate) queue: Arc<SharedTrafficQueue>,
     recording: Arc<AtomicBool>,
     version: Arc<AtomicU64>,
+    live_http_count: Arc<AtomicUsize>,
     dropped_events: Arc<AtomicU64>,
     clear_epoch: Arc<AtomicU64>,
     pub(crate) store: Arc<RwLock<TrafficStore>>,
@@ -192,12 +193,14 @@ impl TrafficHub {
         let recording = Arc::new(AtomicBool::new(true));
         let next_conn_id = Arc::new(AtomicU64::new(0));
         let version = Arc::new(AtomicU64::new(1));
+        let live_http_count = Arc::new(AtomicUsize::new(0));
         let dropped_events = Arc::new(AtomicU64::new(0));
         let clear_epoch = Arc::new(AtomicU64::new(0));
         let store = Arc::new(RwLock::new(TrafficStore::new(config)));
 
         let thread_store = Arc::clone(&store);
         let thread_version = Arc::clone(&version);
+        let thread_live_http_count = Arc::clone(&live_http_count);
         let thread_clear_epoch = Arc::clone(&clear_epoch);
         let thread_queue = Arc::clone(&queue);
         let _ = std::thread::Builder::new()
@@ -308,6 +311,9 @@ impl TrafficHub {
                                 );
                             }
                         }
+                        if did_work {
+                            thread_live_http_count.store(guard.http_count(), Ordering::Release);
+                        }
                     }
                     if did_work {
                         thread_version.fetch_add(1, Ordering::Release);
@@ -333,6 +339,7 @@ impl TrafficHub {
             queue,
             recording,
             version,
+            live_http_count,
             dropped_events,
             clear_epoch,
             store,
@@ -356,6 +363,11 @@ impl TrafficHub {
         self.version.load(Ordering::Acquire)
     }
 
+    /// Lock-free count of HTTP exchanges currently retained in the live ring buffer.
+    pub fn live_http_count(&self) -> usize {
+        self.live_http_count.load(Ordering::Acquire)
+    }
+
     pub fn clear(&self) {
         // Bump clear_epoch BEFORE acquiring `store.write()` so any collector batch running after
         // we release the lock drops all pre-clear queued events even when the queue is full.
@@ -365,6 +377,7 @@ impl TrafficHub {
                 state.prune_before_epoch(next_epoch);
             }
             guard.clear();
+            self.live_http_count.store(0, Ordering::Release);
         }
         self.version.fetch_add(1, Ordering::Release);
     }

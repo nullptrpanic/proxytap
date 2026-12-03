@@ -27,11 +27,12 @@ use super::kv_panel::{
 };
 use super::sse_pane::{assemble_sse_text, format_raw_sse};
 use super::tables::{
-    fmt_duration, fmt_time_ms, format_hex_dump, render_http_status_badge, render_method_badge,
+    fmt_duration, fmt_time_ms, format_hex_dump, render_http_status_badge,
+    render_http_summary_status_badge, render_method_badge,
 };
 use super::{
-    BodyFormat, BodySubTab, HttpInspectorTab, SseViewMode, TcpInspectorTab, TrafficArea,
-    TrafficView, WsDirFilter,
+    BodyFormat, BodySubTab, HttpInspectorTab, ResolvedHttpSelection, SseViewMode, TcpInspectorTab,
+    TrafficArea, TrafficView, WsDirFilter,
 };
 
 impl TrafficView {
@@ -55,7 +56,11 @@ impl TrafficView {
                 }
             }
             TrafficArea::Http => {
-                let ex = self.resolved_http_selection(&self.cached_http_exchanges)?;
+                let ResolvedHttpSelection::Full(ex) =
+                    self.resolved_http_selection(&self.cached_http_exchanges)?
+                else {
+                    return None;
+                };
                 match self.http_tab {
                     HttpInspectorTab::Overview => None,
                     HttpInspectorTab::Request => match self.req_sub_tab {
@@ -366,16 +371,22 @@ impl TrafficView {
         let lang = self.lang;
         let is_dark = theme.is_dark();
 
-        let Some(ex) = self.resolved_http_selection(exchanges) else {
-            return div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(t!(lang, "traffic.http.select_prompt"))
-                .into_any_element();
+        let ex = match self.resolved_http_selection(exchanges) {
+            Some(ResolvedHttpSelection::Full(ex)) => ex,
+            Some(ResolvedHttpSelection::EvictedSummary(summary)) => {
+                return self.render_evicted_http_inspector(&summary, theme, window, cx);
+            }
+            None => {
+                return div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(t!(lang, "traffic.http.select_prompt"))
+                    .into_any_element();
+            }
         };
 
         let full_url = ex.full_url();
@@ -870,6 +881,244 @@ impl TrafficView {
             .into_any_element()
     }
 
+    fn render_evicted_http_inspector(
+        &mut self,
+        summary: &HttpExchangeSummary,
+        theme: &gpui_kit::component::Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let lang = self.lang;
+        let is_dark = theme.is_dark();
+        let amber = warning_color(is_dark);
+        let now_ms = now_unix_ms();
+        let full_url = summary.full_url();
+        let copy_url = full_url.clone();
+        let conn_id_for_jump = summary.conn_id;
+        let host_for_jump = summary.host.clone();
+        let port_for_jump = summary.port;
+        let ttfb_label = summary
+            .ttfb_ms
+            .map(|ms| format!("TTFB {}", fmt_duration(ms)))
+            .unwrap_or_else(|| "TTFB —".to_string());
+        let rows = http_summary_overview_rows(summary, lang, now_ms);
+        let overview_copy_text = format_headers_text(&rows, "");
+        let evicted_desc = tf!(
+            lang,
+            "traffic.http.evicted_desc",
+            max = self.snapshot.max_http_exchanges
+        );
+
+        let kv_panel = self.render_kv_panel(
+            "http-evicted-overview-kv",
+            vec![KvCardSpec {
+                id_prefix: "http-ev-ov",
+                title: t!(lang, "traffic.http.section.overview").to_string(),
+                copy_all_label: t!(lang, "traffic.http.action.copy_overview").to_string(),
+                copy_all_payload: overview_copy_text,
+                copy_all_toast: t!(lang, "traffic.toast.copied_overview").to_string(),
+                header_key_accent: false,
+                copy_row_with_key: false,
+                rows,
+                rewrite_changes: Vec::new(),
+                empty_placeholder: None,
+            }],
+            None,
+            theme,
+            window,
+            cx,
+        );
+
+        div()
+            .size_full()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .bg(theme.background)
+            .child(
+                div()
+                    .px_3p5()
+                    .py_2p5()
+                    .border_b_1()
+                    .border_color(soft_border(is_dark))
+                    .bg(section_card_bg(is_dark))
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(render_method_badge(
+                                        &summary.method,
+                                        summary.kind,
+                                        is_dark,
+                                    ))
+                                    .child(render_http_summary_status_badge(
+                                        "http-ev-hdr-dot",
+                                        summary,
+                                        lang,
+                                        is_dark,
+                                        theme.muted_foreground,
+                                    ))
+                                    .child(
+                                        div()
+                                            .id("http-ev-full-url-tip")
+                                            .min_w(px(0.))
+                                            .flex_1()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .font_family("Menlo")
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.foreground)
+                                            .full_text_tooltip(full_url.clone(), true)
+                                            .child(full_url),
+                                    ),
+                            )
+                            .child(
+                                div().flex().items_center().gap_1p5().flex_shrink_0().child(
+                                    render_soft_btn(
+                                        "http-ev-copy-url",
+                                        t!(lang, "traffic.http.action.copy_url"),
+                                        26.0,
+                                        false,
+                                        is_dark,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |_this, _, _window, cx| {
+                                            write_clipboard(&copy_url);
+                                            show_hud_toast(
+                                                t!(lang, "traffic.toast.copied_url"),
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .overflow_hidden()
+                            .child({
+                                let meta_summary = format!(
+                                    "{}   ↑ {}   ↓ {}   {ttfb_label} · {}",
+                                    summary.protocol,
+                                    format_byte_size(summary.req_bytes),
+                                    format_byte_size(summary.resp_bytes),
+                                    fmt_duration(summary.duration_ms(now_ms)),
+                                );
+                                div()
+                                    .id("http-ev-meta-tip")
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .font_family("Menlo")
+                                    .text_size(px(11.))
+                                    .text_color(theme.muted_foreground)
+                                    .full_text_tooltip(meta_summary.clone(), true)
+                                    .child(meta_summary)
+                            })
+                            .child(
+                                render_primary_outline_btn(
+                                    "http-ev-jump-tcp",
+                                    format!("↗ TCP #{conn_id_for_jump}"),
+                                    22.0,
+                                    theme,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.jump_http_to_tcp(
+                                            conn_id_for_jump,
+                                            host_for_jump.clone(),
+                                            port_for_jump,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .px_3p5()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(amber.opacity(0.28))
+                    .bg(amber.opacity(0.10))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(amber)
+                                    .child(t!(lang, "traffic.http.evicted_title")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme.foreground)
+                                    .child(evicted_desc),
+                            ),
+                    )
+                    .child(
+                        render_primary_outline_btn(
+                            "http-ev-refresh-latest",
+                            t!(lang, "traffic.http.action.refresh_latest"),
+                            24.0,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.poll_hub(true, window, cx);
+                            this.scroll_http_to_latest(cx);
+                        })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .min_w(px(0.))
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .child(kv_panel),
+            )
+            .into_any_element()
+    }
+
     fn render_http_request_pane(
         &mut self,
         ex: &HttpExchangeSnapshot,
@@ -1314,6 +1563,124 @@ impl TrafficView {
             )
             .into_any_element()
     }
+}
+
+fn http_summary_overview_rows(
+    ex: &HttpExchangeSummary,
+    lang: AppLanguage,
+    now_ms: i64,
+) -> Vec<(String, String)> {
+    let status_str = match ex.status {
+        Some(s) if !ex.status_text.is_empty() => {
+            if ex.incomplete {
+                format!(
+                    "{s} {} ({})",
+                    ex.status_text,
+                    t!(lang, "traffic.kv.incomplete")
+                )
+            } else {
+                format!("{s} {}", ex.status_text)
+            }
+        }
+        Some(s) => {
+            if ex.incomplete {
+                format!("{s} ({})", t!(lang, "traffic.kv.incomplete"))
+            } else {
+                s.to_string()
+            }
+        }
+        None if !ex.active => {
+            if ex.blocked {
+                t!(lang, "traffic.status.blocked").to_string()
+            } else if ex.method == "TLS" {
+                t!(lang, "traffic.http.err.tls_failed").to_string()
+            } else if ex.error.is_some() {
+                t!(lang, "traffic.kv.request_failed").to_string()
+            } else {
+                t!(lang, "traffic.kv.aborted_no_resp").to_string()
+            }
+        }
+        None => t!(lang, "traffic.kv.pending").to_string(),
+    };
+    let proc_str = ex
+        .process
+        .as_ref()
+        .map(|p| {
+            if let Some(d) = p.detail.as_deref() {
+                format!("{} ({d})", p.display_label())
+            } else {
+                p.display_label()
+            }
+        })
+        .unwrap_or_else(|| "—".to_string());
+    let enc_str = ex
+        .content_encoding
+        .clone()
+        .unwrap_or_else(|| t!(lang, "traffic.kv.no_compression").to_string());
+    let ttfb_str = ex
+        .ttfb_ms
+        .map(fmt_duration)
+        .unwrap_or_else(|| "—".to_string());
+    let mut rows = vec![
+        ("URL".to_string(), ex.full_url()),
+        (
+            t!(lang, "traffic.kv.method_status").to_string(),
+            format!("{}  →  {status_str}", ex.method),
+        ),
+    ];
+    if let Some(err) = ex.error.as_deref() {
+        rows.push((
+            t!(lang, "traffic.kv.error_msg").to_string(),
+            err.to_string(),
+        ));
+        if let Some(hint) = diagnose_traffic_error(err, lang) {
+            rows.push((
+                t!(lang, "traffic.kv.troubleshoot_hint").to_string(),
+                hint.to_string(),
+            ));
+        }
+    }
+    rows.extend(vec![
+        (
+            t!(lang, "traffic.col.protocol").to_string(),
+            match ex.stream_id {
+                Some(sid) => format!("{} (stream #{sid})", ex.protocol),
+                None => ex.protocol.clone(),
+            },
+        ),
+        (
+            "Content-Type".to_string(),
+            ex.content_type.clone().unwrap_or_else(|| "—".to_string()),
+        ),
+        (t!(lang, "traffic.kv.encoding").to_string(), enc_str),
+        (
+            t!(lang, "traffic.kv.connection").to_string(),
+            format!("TCP #{} ({}:{})", ex.conn_id, ex.host, ex.port),
+        ),
+        (t!(lang, "traffic.kv.source_process").to_string(), proc_str),
+        (
+            t!(lang, "traffic.kv.egress_route").to_string(),
+            ex.route.as_str().to_string(),
+        ),
+        (
+            t!(lang, "traffic.kv.timing").to_string(),
+            format!(
+                "{} · TTFB {} · Total {}",
+                fmt_time_ms(ex.started_at_ms),
+                ttfb_str,
+                fmt_duration(ex.duration_ms(now_ms))
+            ),
+        ),
+        (
+            t!(lang, "traffic.kv.sizes").to_string(),
+            format!(
+                "↑ {}  ·  ↓ {}",
+                format_byte_size(ex.req_bytes),
+                format_byte_size(ex.resp_bytes)
+            ),
+        ),
+    ]);
+    rows
 }
 
 fn http_overview_rows(

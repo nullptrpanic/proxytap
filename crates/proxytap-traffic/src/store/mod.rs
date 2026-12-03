@@ -14,7 +14,7 @@ use crate::model::*;
 use crate::protocol::identify_protocol;
 
 const MAX_WIRE_SAMPLE_BYTES: usize = 16 * 1024;
-pub(super) const MAX_EVICTED_CONN_META: usize = 4_096;
+pub(super) const MAX_EVICTED_CONN_META: usize = 8_192;
 
 #[derive(Debug, Clone)]
 pub struct TrafficConfig {
@@ -30,11 +30,11 @@ pub struct TrafficConfig {
 impl Default for TrafficConfig {
     fn default() -> Self {
         Self {
-            max_tcp_connections: 1_000,
-            max_http_exchanges: 2_000,
+            max_tcp_connections: 5_000,
+            max_http_exchanges: 10_000,
             max_body_bytes: 2 * 1024 * 1024,
             max_stream_events: 1_000,
-            max_total_payload_bytes: 64 * 1024 * 1024,
+            max_total_payload_bytes: 512 * 1024 * 1024,
             channel_capacity: 8_192,
         }
     }
@@ -446,6 +446,10 @@ impl TrafficStore {
     /// Fetches a single full HTTP exchange (with headers, bodies, SSE events, and WS frames) on demand.
     pub fn http_exchange(&self, id: u64) -> Option<HttpExchangeSnapshot> {
         self.http_exchanges.get(&id).cloned()
+    }
+
+    pub fn http_count(&self) -> usize {
+        self.http_exchanges.len()
     }
 
     pub fn snapshot(&self, version: u64, recording: bool, dropped_events: u64) -> TrafficSnapshot {
