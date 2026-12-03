@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use super::i18n::format_controller_error;
 use super::theme::{active_tab_bg, hover_tab_bg};
+use super::tooltip::HoverTooltipExt;
 use super::window_shell::close_window_deferred;
 use super::{NoticeCallback, SharedController};
 
@@ -549,6 +550,7 @@ impl Render for ServersView {
                                                         )
                                                         .child(
                                                             div()
+                                                                .id(("ss-srv-label-tip", idx))
                                                                 .text_sm()
                                                                 .font_weight(if is_sel {
                                                                     FontWeight::SEMIBOLD
@@ -558,11 +560,16 @@ impl Render for ServersView {
                                                                 .text_color(theme.foreground)
                                                                 .overflow_hidden()
                                                                 .whitespace_nowrap()
+                                                                .full_text_tooltip(
+                                                                    label.clone(),
+                                                                    false,
+                                                                )
                                                                 .child(label),
                                                         ),
                                                 )
                                                 .child(
                                                     div()
+                                                        .id(("ss-srv-addr-tip", idx))
                                                         .pl(px(14.))
                                                         .mt_0p5()
                                                         .font_family("Menlo")
@@ -570,6 +577,7 @@ impl Render for ServersView {
                                                         .text_color(theme.muted_foreground)
                                                         .overflow_hidden()
                                                         .whitespace_nowrap()
+                                                        .full_text_tooltip(addr.clone(), true)
                                                         .child(addr),
                                                 )
                                         },
@@ -691,20 +699,28 @@ impl Render for ServersView {
                                         .flex()
                                         .flex_col()
                                         .gap_1()
-                                        .child(
+                                        .child({
+                                            let detail_label = draft.display_label(lang);
                                             div()
+                                                .id("ss-srv-detail-label-tip")
                                                 .text_base()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(theme.foreground)
-                                                .child(draft.display_label(lang)),
-                                        )
-                                        .child(
+                                                .truncate()
+                                                .full_text_tooltip(detail_label.clone(), false)
+                                                .child(detail_label)
+                                        })
+                                        .child({
+                                            let detail_ep = draft.endpoint_summary(lang);
                                             div()
+                                                .id("ss-srv-detail-ep-tip")
                                                 .font_family("Menlo")
                                                 .text_xs()
                                                 .text_color(theme.muted_foreground)
-                                                .child(draft.endpoint_summary(lang)),
-                                        ),
+                                                .truncate()
+                                                .full_text_tooltip(detail_ep.clone(), true)
+                                                .child(detail_ep)
+                                        }),
                                 )
                                 .child(
                                     // Clean full-bleed form body
@@ -720,16 +736,34 @@ impl Render for ServersView {
                                                 .flex()
                                                 .items_start()
                                                 .gap_3()
-                                                .child(div().flex_1().child(field_block(
-                                                    t!(lang, "servers.field.host"),
-                                                    &theme,
-                                                    Input::new(&self.host_input),
-                                                )))
-                                                .child(div().w(px(110.)).child(field_block(
-                                                    t!(lang, "common.port"),
-                                                    &theme,
-                                                    Input::new(&self.port_input),
-                                                ))),
+                                                .child(
+                                                    div().flex_1().child(field_block(
+                                                        t!(lang, "servers.field.host"),
+                                                        &theme,
+                                                        div()
+                                                            .id("ss-srv-host-input-tip")
+                                                            .w_full()
+                                                            .input_value_tooltip(
+                                                                &self.host_input,
+                                                                true,
+                                                            )
+                                                            .child(Input::new(&self.host_input)),
+                                                    )),
+                                                )
+                                                .child(
+                                                    div().w(px(110.)).child(field_block(
+                                                        t!(lang, "common.port"),
+                                                        &theme,
+                                                        div()
+                                                            .id("ss-srv-port-input-tip")
+                                                            .w_full()
+                                                            .input_value_tooltip(
+                                                                &self.port_input,
+                                                                true,
+                                                            )
+                                                            .child(Input::new(&self.port_input)),
+                                                    )),
+                                                ),
                                         )
                                         .child(field_block(
                                             t!(lang, "servers.field.cipher"),
@@ -744,7 +778,11 @@ impl Render for ServersView {
                                         .child(field_block(
                                             t!(lang, "servers.field.remark"),
                                             &theme,
-                                            Input::new(&self.remark_input),
+                                            div()
+                                                .id("ss-srv-remark-input-tip")
+                                                .w_full()
+                                                .input_value_tooltip(&self.remark_input, false)
+                                                .child(Input::new(&self.remark_input)),
                                         )),
                                 )
                             }),

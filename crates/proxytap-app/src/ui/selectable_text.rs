@@ -55,6 +55,35 @@ impl KvSelectionTracker {
     }
 }
 
+/// Collects per-line projected selections during paint for multi-line selectable popovers.
+#[derive(Clone, Default)]
+pub struct LineSelectionTracker {
+    lines: Rc<RefCell<Vec<Option<String>>>>,
+}
+
+impl LineSelectionTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&self, line_count: usize) {
+        let mut lines = self.lines.borrow_mut();
+        lines.clear();
+        lines.resize(line_count, None);
+    }
+
+    pub fn record(&self, line_ix: usize, selected: Option<String>) {
+        let mut lines = self.lines.borrow_mut();
+        if let Some(slot) = lines.get_mut(line_ix) {
+            *slot = selected;
+        }
+    }
+
+    pub fn snapshot(&self) -> Vec<Option<String>> {
+        self.lines.borrow().clone()
+    }
+}
+
 /// Native mouse-drag-selectable text cell participating in `gpui_kit::base::TextSelection`.
 /// Inherits font, size, color, and wrapping from its parent `div`, paints macOS blue
 /// selection quads across single-line and multi-line wrapped text, and never steals clicks.
@@ -66,6 +95,7 @@ pub struct SelectableText {
     selection_color: Hsla,
     force_select_all: bool,
     tracker: Option<(KvSelectionTracker, usize, bool)>,
+    line_tracker: Option<(LineSelectionTracker, usize)>,
 }
 
 impl SelectableText {
@@ -85,6 +115,7 @@ impl SelectableText {
             selection_color,
             force_select_all,
             tracker: None,
+            line_tracker: None,
         }
     }
 
@@ -95,6 +126,11 @@ impl SelectableText {
         is_value: bool,
     ) -> Self {
         self.tracker = Some((tracker, row_ix, is_value));
+        self
+    }
+
+    pub fn with_line_tracker(mut self, tracker: LineSelectionTracker, line_ix: usize) -> Self {
+        self.line_tracker = Some((tracker, line_ix));
         self
     }
 }
@@ -183,6 +219,14 @@ impl Element for SelectableText {
                 .and_then(|r| self.text.get(r.clone()))
                 .map(str::to_string);
             tracker.record(*row_ix, *is_value, slice);
+        }
+
+        if let Some((tracker, line_ix)) = &self.line_tracker {
+            let slice = selected_range
+                .as_ref()
+                .and_then(|r| self.text.get(r.clone()))
+                .map(str::to_string);
+            tracker.record(*line_ix, slice);
         }
 
         if let Some(range) = selected_range {

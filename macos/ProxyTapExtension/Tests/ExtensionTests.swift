@@ -1013,6 +1013,77 @@ func runUrlRulesMitmParityTests() {
     assertTrue(!JsonBodyRewriteActionConfig(enabled: true, path: "bad..path").isActiveCandidate, "Invalid JSON path rejected")
     assertTrue(!JsonBodyRewriteActionConfig(enabled: true, path: "").isActiveCandidate, "Empty JSON path rejected")
     assertTrue(JsonBodyRewriteActionConfig(enabled: true, path: "[2].\"test\"").isActiveCandidate, "Valid quoted JSON path accepted")
+
+    // Cumulative Rewrite vs RETURN (`stop_after_match`):
+    // - Empty Rewrite with `stop_after_match: false` MUST fall through to lower active HTTP rules.
+    // - Empty Rewrite with `stop_after_match: true` (RETURN) MUST shield host from lower active HTTP rules.
+    let chainJson = """
+    {
+      "cmd": "update_config",
+      "proxy_active": true,
+      "mode": "pac",
+      "default_action": "direct",
+      "local_http_host": "127.0.0.1",
+      "local_http_port": 1087,
+      "host_pid": 9999,
+      "rules": [],
+      "mitm": {
+        "enabled": false,
+        "rules": [
+          {
+            "id": "chain",
+            "name": "Chain",
+            "enabled": true,
+            "apps": [],
+            "action": "decrypt",
+            "url_rules": [
+              {
+                "id": "u-return",
+                "enabled": true,
+                "scheme": "http",
+                "host": "safe.example.com",
+                "path": "*",
+                "action": "rewrite",
+                "stop_after_match": true,
+                "header_rewrites": [],
+                "json_rewrites": []
+              },
+              {
+                "id": "u-noop-continue",
+                "enabled": true,
+                "scheme": "http",
+                "host": "fallthrough.example.com",
+                "path": "*",
+                "action": "rewrite",
+                "stop_after_match": false,
+                "header_rewrites": [],
+                "json_rewrites": []
+              },
+              {
+                "id": "u-lower-block",
+                "enabled": true,
+                "scheme": "http",
+                "host": "*.example.com",
+                "path": "*",
+                "action": "block",
+                "stop_after_match": false,
+                "header_rewrites": [],
+                "json_rewrites": []
+              }
+            ]
+          }
+        ]
+      },
+      "mitm_internal_token": "tok-chain"
+    }
+    """
+    let chainSnap = try! JSONDecoder().decode(RuntimeSnapshot.self, from: Data(chainJson.utf8))
+    let chainEngine = RuleEngine()
+    chainEngine.update(snapshot: chainSnap)
+    let safeFlow = FlowInput(pid: 123, appIdentities: ["curl"], hostname: "safe.example.com", remoteIP: "93.184.216.34", remotePort: 80)
+    let fallthroughFlow = FlowInput(pid: 123, appIdentities: ["curl"], hostname: "fallthrough.example.com", remoteIP: "93.184.216.35", remotePort: 80)
+    assertTrue(!chainEngine.shouldHttpRewrite(safeFlow), "RETURN rule shields safe.example.com from lower HTTP Block")
+    assertTrue(chainEngine.shouldHttpRewrite(fallthroughFlow), "Non-RETURN empty Rewrite falls through to lower HTTP Block")
 }
 
 @main

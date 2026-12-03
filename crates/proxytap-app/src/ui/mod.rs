@@ -9,6 +9,7 @@ pub mod servers_view;
 pub mod syntax;
 pub mod tag_input;
 pub mod theme;
+pub mod tooltip;
 pub mod traffic;
 pub mod window_shell;
 

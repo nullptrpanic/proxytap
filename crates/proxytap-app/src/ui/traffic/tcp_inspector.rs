@@ -10,6 +10,7 @@ use proxytap_tray::AppLanguage;
 use crate::platform::{format_byte_size, show_hud_toast, write_clipboard};
 
 use super::super::theme::{section_card_bg, soft_border, soft_pill_bg};
+use super::super::tooltip::HoverTooltipExt;
 use super::kv_panel::{
     KvCardSpec, diagnose_traffic_error, format_headers_text, render_error_banner,
     render_primary_outline_btn, render_primary_solid_btn, render_soft_btn,
@@ -215,15 +216,18 @@ impl TrafficView {
                                             .flex_shrink_0()
                                             .child(format!("#{}", c.conn_id)),
                                     )
-                                    .child(
+                                    .child({
+                                        let conn_target = c.display_target();
                                         div()
+                                            .id(("tcp-insp-conn-target-tip", c.conn_id as usize))
                                             .min_w(px(0.))
                                             .font_family("Menlo")
                                             .text_xs()
                                             .text_color(theme.foreground)
                                             .truncate()
-                                            .child(c.display_target()),
-                                    )
+                                            .full_text_tooltip(conn_target.clone(), true)
+                                            .child(conn_target)
+                                    })
                                     .when_some(c.process.as_ref(), |el, p| {
                                         el.child(
                                             div()
@@ -432,11 +436,13 @@ impl TrafficView {
                                     .gap_2()
                                     .child(
                                         div()
+                                            .id("tcp-insp-target-addr-tip")
                                             .font_family("Menlo")
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme.foreground)
                                             .truncate()
+                                            .full_text_tooltip(target_addr.clone(), true)
                                             .child(target_addr),
                                     )
                                     .when_some(sample_conn.as_ref(), |el, sc| {
@@ -521,21 +527,24 @@ impl TrafficView {
                             .justify_between()
                             .gap_2()
                             .overflow_hidden()
-                            .child(
+                            .child({
+                                let summary = format!(
+                                    "{} {header_domains}   ↑ {}   ↓ {}",
+                                    t!(lang, "traffic.tcp.host_label"),
+                                    format_byte_size(sent_total),
+                                    format_byte_size(recv_total),
+                                );
                                 div()
+                                    .id("tcp-insp-domains-tip")
                                     .flex_1()
                                     .min_w(px(0.))
                                     .truncate()
                                     .font_family("Menlo")
                                     .text_size(px(11.))
                                     .text_color(theme.muted_foreground)
-                                    .child(format!(
-                                        "{} {header_domains}   ↑ {}   ↓ {}",
-                                        t!(lang, "traffic.tcp.host_label"),
-                                        format_byte_size(sent_total),
-                                        format_byte_size(recv_total),
-                                    )),
-                            )
+                                    .full_text_tooltip(header_domains.clone(), true)
+                                    .child(summary)
+                            })
                             .when_some(jump_http_target, |el, (flt, count, is_group_fallback)| {
                                 let label = if is_group_fallback {
                                     tf!(lang, "traffic.tcp.jump_group_http", count = count)

@@ -24,6 +24,7 @@ use super::syntax::{
     JsonLogHighlighter, compute_json_fold_ranges, has_nested_fold_candidate, pretty_format_json,
 };
 use super::theme::active_tab_bg;
+use super::tooltip::HoverTooltipExt;
 use super::{NoticeCallback, SharedController};
 
 const MAX_DISPLAY_LOG_ROWS: usize = 500;
@@ -318,21 +319,25 @@ impl TableDelegate for LogsTableDelegate {
                     .into_any_element()
             }
             2 => div()
+                .id(("logs-tbl-src-tip", row_ix))
                 .w_full()
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .font_family("Menlo")
                 .text_xs()
                 .text_color(theme.muted_foreground)
+                .full_text_tooltip(row.source.clone(), true)
                 .child(row.source.clone())
                 .into_any_element(),
             _ => div()
+                .id(("logs-tbl-msg-tip", row_ix))
                 .w_full()
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .font_family("Menlo")
                 .text_xs()
                 .text_color(theme.foreground)
+                .full_text_tooltip(row.raw.clone(), true)
                 .child(row.raw.clone())
                 .into_any_element(),
         }
@@ -935,7 +940,13 @@ impl Render for LogsView {
                     .border_b_1()
                     .border_color(theme.border)
                     .bg(theme.sidebar)
-                    .child(div().w(px(240.)).child(Input::new(&self.filter_input)))
+                    .child(
+                        div()
+                            .id("logs-filter-input-tip")
+                            .w(px(240.))
+                            .input_value_tooltip(&self.filter_input, false)
+                            .child(Input::new(&self.filter_input)),
+                    )
                     .child(
                         div()
                             .flex()
@@ -1091,9 +1102,11 @@ impl Render for LogsView {
                     .text_color(theme.muted_foreground)
                     .child(
                         div()
+                            .id("logs-file-path-tip")
                             .flex_1()
                             .min_w(px(0.))
                             .truncate()
+                            .full_text_tooltip(self.log_path_display.clone(), true)
                             .child(log_file_label),
                     )
                     .child(div().flex_shrink_0().child(row_summary)),

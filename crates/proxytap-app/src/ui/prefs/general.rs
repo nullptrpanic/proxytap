@@ -15,6 +15,7 @@ use crate::platform::format_byte_size;
 
 use super::super::i18n::format_controller_error;
 use super::super::theme::{section_card_bg, soft_border};
+use super::super::tooltip::HoverTooltipExt;
 use super::super::window_shell::restore_window_focus;
 use super::transparent::ServerSelection;
 use super::widgets::aligned_row;
@@ -273,9 +274,16 @@ impl PrefsView {
                                         .items_center()
                                         .gap_2()
                                         .child(
-                                            div().flex_1().child(
-                                                Input::new(&self.general.log_dir_input).small(),
-                                            ),
+                                            div()
+                                                .id("prefs-general-log-dir-tip")
+                                                .flex_1()
+                                                .input_value_tooltip(
+                                                    &self.general.log_dir_input,
+                                                    true,
+                                                )
+                                                .child(
+                                                    Input::new(&self.general.log_dir_input).small(),
+                                                ),
                                         )
                                         .child(
                                             Button::new("choose-log-dir")
@@ -491,18 +499,38 @@ impl PrefsView {
                                         .flex_1()
                                         .items_center()
                                         .gap_2()
-                                        .child(div().flex_1().child(
-                                            Input::new(&self.general.http_host_input).small(),
-                                        ))
+                                        .child(
+                                            div()
+                                                .id("prefs-http-host-tip")
+                                                .flex_1()
+                                                .input_value_tooltip(
+                                                    &self.general.http_host_input,
+                                                    true,
+                                                )
+                                                .child(
+                                                    Input::new(&self.general.http_host_input)
+                                                        .small(),
+                                                ),
+                                        )
                                         .child(
                                             div()
                                                 .text_xs()
                                                 .text_color(theme.muted_foreground)
                                                 .child(":"),
                                         )
-                                        .child(div().w(px(90.)).child(
-                                            Input::new(&self.general.http_port_input).small(),
-                                        )),
+                                        .child(
+                                            div()
+                                                .id("prefs-http-port-tip")
+                                                .w(px(90.))
+                                                .input_value_tooltip(
+                                                    &self.general.http_port_input,
+                                                    true,
+                                                )
+                                                .child(
+                                                    Input::new(&self.general.http_port_input)
+                                                        .small(),
+                                                ),
+                                        ),
                                 ))
                                 .child(aligned_row(
                                     "",
@@ -647,7 +675,9 @@ impl PrefsView {
                                     t!(lang, "prefs.pac.port"),
                                     theme,
                                     div()
+                                        .id("prefs-pac-port-tip")
                                         .w(px(90.))
+                                        .input_value_tooltip(&self.general.pac_port_input, true)
                                         .child(Input::new(&self.general.pac_port_input).small()),
                                 ))
                                 .child(div().h(px(1.)).bg(soft_border(is_dark)))
@@ -655,7 +685,9 @@ impl PrefsView {
                                     t!(lang, "prefs.pac.gfwlist_url"),
                                     theme,
                                     div()
+                                        .id("prefs-pac-gfwlist-url-tip")
                                         .flex_1()
+                                        .input_value_tooltip(&self.general.gfwlist_url_input, true)
                                         .child(Input::new(&self.general.gfwlist_url_input).small()),
                                 ))
                                 .child(div().h(px(1.)).bg(soft_border(is_dark)))

@@ -1355,11 +1355,23 @@ where
 pub(crate) enum LocalHttpPeekOutcome {
     Http1(Vec<u8>),
     Http2(Vec<u8>),
+    ClosedEmpty,
     NonHttp,
 }
 
+/// Outcome of a local-only HTTP/1.x or HTTP/2 block sink.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlockedSinkOutcome {
+    /// Logged >= 1 real HTTP request.
+    LoggedHttp,
+    /// Client closed cleanly without sending any HTTP request (e.g. idle preconnect).
+    ClosedIdle,
+    /// Non-HTTP error or timeout before receiving a valid HTTP request.
+    FallbackConnect,
+}
+
 /// Peeks initial client bytes locally without any upstream socket to distinguish HTTP/1.x,
-/// HTTP/2 (`PRI * HTTP/2.0`), or non-HTTP binary protocols within a tight timeout.
+/// HTTP/2 (`PRI * HTTP/2.0`), clean empty EOF, or non-HTTP binary protocols within a tight timeout.
 pub(crate) async fn peek_client_http_local<C>(
     client: &mut C,
     timeout: Duration,
@@ -1378,11 +1390,18 @@ where
             return LocalHttpPeekOutcome::NonHttp;
         }
         tokio::select! {
-            _ = cancel.cancelled() => return LocalHttpPeekOutcome::NonHttp,
+            _ = cancel.cancelled() => return LocalHttpPeekOutcome::ClosedEmpty,
             _ = tokio::time::sleep_until(deadline) => return LocalHttpPeekOutcome::NonHttp,
             res = client.read(&mut buf[..want]) => {
                 match res {
-                    Ok(0) | Err(_) => return LocalHttpPeekOutcome::NonHttp,
+                    Ok(0) => {
+                        return if prefix.is_empty() {
+                            LocalHttpPeekOutcome::ClosedEmpty
+                        } else {
+                            LocalHttpPeekOutcome::NonHttp
+                        };
+                    }
+                    Err(_) => return LocalHttpPeekOutcome::NonHttp,
                     Ok(n) => {
                         prefix.extend_from_slice(&buf[..n]);
                         match classify_http_prefix(&prefix, true) {
@@ -1401,8 +1420,6 @@ where
 /// Local-only HTTP/1.x sink for whole-host `*` Block rules: reads the client's real HTTP method,
 /// path, and request headers without dialing upstream, logs the blocked request to Traffic
 /// Dashboard, and immediately aborts the TCP connection with zero HTTP response bytes.
-///
-/// Returns `true` if at least one HTTP request was logged.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_blocked_http1_sink<C>(
     client_stream: C,
@@ -1412,7 +1429,7 @@ pub(crate) async fn serve_blocked_http1_sink<C>(
     blocked: &BlockedConnectMatch,
     telemetry: (u64, TrafficReporter),
     conn_cancel: CancellationToken,
-) -> bool
+) -> BlockedSinkOutcome
 where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1475,21 +1492,28 @@ where
         .max_headers(MAX_HTTP1_HEADERS)
         .serve_connection(TokioIo::new(client_stream), svc);
 
-    tokio::select! {
-        _ = conn_cancel.cancelled() => {}
-        _ = tokio::time::sleep(BLOCK_INSPECT_TIMEOUT) => {}
-        _ = server_conn => {}
-    }
+    let clean_idle = tokio::select! {
+        _ = conn_cancel.cancelled() => true,
+        _ = tokio::time::sleep(BLOCK_INSPECT_TIMEOUT) => false,
+        res = server_conn => match res {
+            Ok(()) => true,
+            Err(ref e) => is_benign_hyper_close(e, false),
+        },
+    };
 
-    logged_any.load(Ordering::Acquire)
+    if logged_any.load(Ordering::Acquire) {
+        BlockedSinkOutcome::LoggedHttp
+    } else if clean_idle {
+        BlockedSinkOutcome::ClosedIdle
+    } else {
+        BlockedSinkOutcome::FallbackConnect
+    }
 }
 
 /// Local-only HTTP/2 sink for whole-host `*` Block rules: reads the client's real HTTP/2
 /// request(s) without dialing upstream, logs each as blocked, immediately resets each stream
 /// (`RST_STREAM`) with zero HTTP response bytes, and closes the connection after a brief drain
 /// window so initial multiplexed requests in the same burst are captured cleanly.
-///
-/// Returns `true` if at least one HTTP/2 request was logged.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_blocked_http2_sink<C>(
     client_stream: C,
@@ -1499,7 +1523,7 @@ pub(crate) async fn serve_blocked_http2_sink<C>(
     blocked: &BlockedConnectMatch,
     telemetry: (u64, TrafficReporter),
     conn_cancel: CancellationToken,
-) -> bool
+) -> BlockedSinkOutcome
 where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1588,14 +1612,24 @@ where
     let hard_deadline = tokio::time::Instant::now() + BLOCK_INSPECT_TIMEOUT;
     let mut drain_deadline: Option<tokio::time::Instant> = None;
     let mut shutdown_initiated = false;
+    let mut clean_idle = false;
 
     loop {
         let next_deadline = drain_deadline
             .map(|d| d.min(hard_deadline))
             .unwrap_or(hard_deadline);
         tokio::select! {
-            _ = conn_cancel.cancelled() => break,
-            _ = &mut server_conn => break,
+            _ = conn_cancel.cancelled() => {
+                clean_idle = true;
+                break;
+            }
+            res = &mut server_conn => {
+                clean_idle = match res {
+                    Ok(()) => true,
+                    Err(ref e) => is_benign_hyper_close(e, shutdown_initiated),
+                };
+                break;
+            }
             _ = first_blocked.notified(), if drain_deadline.is_none() && !shutdown_initiated => {
                 drain_deadline = Some(tokio::time::Instant::now() + BLOCK_H2_DRAIN_WINDOW);
             }
@@ -1616,5 +1650,11 @@ where
         }
     }
 
-    blocked_count.load(Ordering::Acquire) > 0
+    if blocked_count.load(Ordering::Acquire) > 0 {
+        BlockedSinkOutcome::LoggedHttp
+    } else if clean_idle {
+        BlockedSinkOutcome::ClosedIdle
+    } else {
+        BlockedSinkOutcome::FallbackConnect
+    }
 }

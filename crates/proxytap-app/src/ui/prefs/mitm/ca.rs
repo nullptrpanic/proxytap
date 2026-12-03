@@ -16,6 +16,7 @@ use super::super::super::i18n::format_controller_error;
 use super::super::super::theme::{
     elevated_card_bg, section_card_bg, soft_border, soft_pill_bg, success_color, warning_color,
 };
+use super::super::super::tooltip::HoverTooltipExt;
 use super::super::super::window_shell::restore_window_focus;
 use super::super::PrefsView;
 use super::super::widgets::summary_card;
@@ -448,10 +449,12 @@ impl PrefsView {
                                     )
                                     .child(
                                         div()
+                                            .id("mitm-ca-cert-path-tip")
                                             .font_family("Menlo")
                                             .text_size(px(11.))
                                             .text_color(theme.muted_foreground)
                                             .truncate()
+                                            .full_text_tooltip(cert_path_display.clone(), true)
                                             .child(cert_path_display),
                                     ),
                             ),

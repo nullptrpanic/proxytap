@@ -158,9 +158,10 @@ pub fn evaluate_mitm(
 }
 
 /// Checks whether an HTTPS `CONNECT` / TLS ClientHello target hits a whole-host `*` Block rule
-/// before dialing upstream. Only returns `Some` when MITM is enabled and the FIRST matching
-/// enabled HTTPS URL rule is `Block` with an all-paths (`*` or `/*`) pattern (and no earlier
-/// unresolved IP/CIDR rule could override it).
+/// before dialing upstream. Returns `Some` when MITM is enabled and an enabled HTTPS whole-host
+/// `Block` rule is reached with no earlier `Bypass`, `RETURN` (`stop_after_match`), path-specific
+/// `Block`, or unresolved IP/CIDR terminal rule overriding it. Non-terminal `Rewrite` rules above
+/// a whole-host `Block` fall through and are superseded by the `Block`.
 pub fn evaluate_connect_host_block(
     config: &MitmConfig,
     flow: &MitmFlowContext,
@@ -197,19 +198,26 @@ pub fn evaluate_connect_host_block(
                 continue;
             }
             if url_rule_host_matches(u, flow) {
-                if u.action == UrlRuleAction::Block && u.is_all_paths() {
-                    return Some(BlockedConnectMatch {
-                        card_id: rule.id.clone(),
-                        card_name: rule.name.clone(),
-                        rule_id: u.id.clone(),
-                        rule_url: u.formatted_url(),
-                    });
+                if u.action == UrlRuleAction::Block {
+                    if u.is_all_paths() {
+                        return Some(BlockedConnectMatch {
+                            card_id: rule.id.clone(),
+                            card_name: rule.name.clone(),
+                            rule_id: u.id.clone(),
+                            rule_url: u.formatted_url(),
+                        });
+                    }
+                    // Path-specific Block must decrypt and evaluate per HTTP request path.
+                    return None;
                 }
-                // First matching HTTPS rule is path-specific or a Rewrite -> must decrypt and
-                // evaluate per HTTP request path.
-                return None;
+                if u.stop_after_match {
+                    // Earlier RETURN rule stops evaluation on all or some paths of this host.
+                    return None;
+                }
+                // Non-terminal Rewrite continues to subsequent rules (which may still Block).
+                continue;
             }
-            if unresolved_ip && is_ip_cidr_or_range_pattern(&u.host) {
+            if unresolved_ip && u.is_terminal() && is_ip_cidr_or_range_pattern(&u.host) {
                 return None;
             }
         }
@@ -221,8 +229,8 @@ pub fn evaluate_connect_host_block(
 /// - Port 443: delegates to `evaluate_connect_host_block` (HTTPS `*` whole-host Block).
 /// - Port 80: checks plaintext HTTP (`http` / `*`) whole-host Block (independent of MITM toggle
 ///   and active even inside `Bypass` cards).
-/// - Non-80/443 ports: matches ONLY when MITM is enabled and the first matching enabled rule is a
-///   `Decrypt` card's whole-host `*` Block with `UrlScheme::Any` (blocks both HTTP and HTTPS).
+/// - Non-80/443 ports: matches ONLY when MITM is enabled and an enabled `Decrypt` card's
+///   whole-host `*` Block with `UrlScheme::Any` is reached without an earlier `Bypass`/`RETURN`.
 pub fn evaluate_connect_pre_dial_block(
     config: &MitmConfig,
     flow: &MitmFlowContext,
@@ -246,17 +254,23 @@ pub fn evaluate_connect_pre_dial_block(
                     continue;
                 }
                 if url_rule_host_matches(u, flow) {
-                    if u.action == UrlRuleAction::Block && u.is_all_paths() {
-                        return Some(BlockedConnectMatch {
-                            card_id: rule.id.clone(),
-                            card_name: rule.name.clone(),
-                            rule_id: u.id.clone(),
-                            rule_url: u.formatted_url(),
-                        });
+                    if u.action == UrlRuleAction::Block {
+                        if u.is_all_paths() {
+                            return Some(BlockedConnectMatch {
+                                card_id: rule.id.clone(),
+                                card_name: rule.name.clone(),
+                                rule_id: u.id.clone(),
+                                rule_url: u.formatted_url(),
+                            });
+                        }
+                        return None;
                     }
-                    return None;
+                    if u.stop_after_match {
+                        return None;
+                    }
+                    continue;
                 }
-                if unresolved_ip && is_ip_cidr_or_range_pattern(&u.host) {
+                if unresolved_ip && u.is_terminal() && is_ip_cidr_or_range_pattern(&u.host) {
                     return None;
                 }
             }
@@ -291,20 +305,23 @@ pub fn evaluate_connect_pre_dial_block(
         }
         for u in url_rules.iter().filter(|u| u.enabled) {
             if url_rule_host_matches(u, flow) {
-                if u.scheme == UrlScheme::Any
-                    && u.action == UrlRuleAction::Block
-                    && u.is_all_paths()
-                {
-                    return Some(BlockedConnectMatch {
-                        card_id: rule.id.clone(),
-                        card_name: rule.name.clone(),
-                        rule_id: u.id.clone(),
-                        rule_url: u.formatted_url(),
-                    });
+                if u.action == UrlRuleAction::Block {
+                    if u.scheme == UrlScheme::Any && u.is_all_paths() {
+                        return Some(BlockedConnectMatch {
+                            card_id: rule.id.clone(),
+                            card_name: rule.name.clone(),
+                            rule_id: u.id.clone(),
+                            rule_url: u.formatted_url(),
+                        });
+                    }
+                    return None;
                 }
-                return None;
+                if u.stop_after_match {
+                    return None;
+                }
+                continue;
             }
-            if unresolved_ip && is_ip_cidr_or_range_pattern(&u.host) {
+            if unresolved_ip && u.is_terminal() && is_ip_cidr_or_range_pattern(&u.host) {
                 return None;
             }
         }

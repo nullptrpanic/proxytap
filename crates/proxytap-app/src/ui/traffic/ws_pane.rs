@@ -8,6 +8,7 @@ use crate::platform::{format_byte_size, show_hud_toast, write_clipboard};
 
 use super::super::syntax::pretty_format_json;
 use super::super::theme::{segmented_active_bg, segmented_track_bg, soft_border, success_color};
+use super::super::tooltip::HoverTooltipExt;
 use super::kv_panel::render_soft_btn;
 use super::tables::{TimeSort, fmt_time_ms, format_hex_dump};
 use super::{TrafficView, WsDirFilter};
@@ -378,14 +379,20 @@ impl TrafficView {
                                                     .text_color(theme.muted_foreground)
                                                     .child(format_byte_size(f.size_bytes as u64)),
                                             )
-                                            .child(
+                                            .child({
+                                                let preview_tip = f
+                                                    .payload_text
+                                                    .clone()
+                                                    .unwrap_or_else(|| preview.clone());
                                                 div()
+                                                    .id(("ws-frame-preview-tip", i))
                                                     .flex_1()
                                                     .min_w(px(0.))
                                                     .text_color(theme.foreground)
                                                     .truncate()
-                                                    .child(preview),
-                                            )
+                                                    .full_text_tooltip(preview_tip, true)
+                                                    .child(preview)
+                                            })
                                     })),
                             )
                             .vertical_scrollbar(&self.ws_scroll_handle),

@@ -36,6 +36,7 @@ use super::theme::{
     danger_color, segmented_active_bg, segmented_track_bg, soft_border, soft_pill_bg,
     success_color, warning_color,
 };
+use super::tooltip::HoverTooltipExt;
 use super::{SharedController, ToggleMitmCallback};
 use kv_panel::{render_primary_outline_btn, render_primary_solid_btn, render_soft_btn};
 use tables::{
@@ -1478,7 +1479,13 @@ impl Render for TrafficView {
                             .flex()
                             .items_center()
                             .gap_1p5()
-                            .child(div().flex_1().child(Input::new(&self.search_input)))
+                            .child(
+                                div()
+                                    .id("traffic-search-input-tip")
+                                    .flex_1()
+                                    .input_value_tooltip(&self.search_input, false)
+                                    .child(Input::new(&self.search_input)),
+                            )
                             .when_some(
                                 match self.area {
                                     TrafficArea::Tcp => {

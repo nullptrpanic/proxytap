@@ -30,6 +30,7 @@ use super::super::theme::{
     danger_color, section_card_bg, segmented_active_bg, segmented_track_bg, soft_border,
     soft_pill_bg, success_color, warning_color,
 };
+use super::super::tooltip::HoverTooltipExt;
 use super::widgets::count_chip;
 use super::{PrefsView, subscribe_tag_input};
 
@@ -73,6 +74,7 @@ pub struct UrlRuleDraft {
     pub host: String,
     pub path: String,
     pub action: UrlRuleAction,
+    pub stop_after_match: bool,
     pub header_rewrites: Vec<HeaderRewriteAction>,
     pub json_rewrites: Vec<JsonBodyRewriteAction>,
     pub expanded: bool,
@@ -115,6 +117,7 @@ impl UrlRuleDraft {
             host: rule.host,
             path: rule.path,
             action: rule.action,
+            stop_after_match: rule.stop_after_match,
             header_rewrites: rule.header_rewrites,
             json_rewrites: rule.json_rewrites,
             expanded,
@@ -164,6 +167,7 @@ impl UrlRuleDraft {
             host: self.host.trim().to_string(),
             path: self.path.trim().to_string(),
             action: self.action,
+            stop_after_match: self.action == UrlRuleAction::Rewrite && self.stop_after_match,
             header_rewrites: self
                 .header_rewrites
                 .iter()
@@ -214,6 +218,7 @@ impl MitmRuleDraft {
                     host: "*".to_string(),
                     path: "/*".to_string(),
                     action: UrlRuleAction::Rewrite,
+                    stop_after_match: false,
                     header_rewrites: Vec::new(),
                     json_rewrites: Vec::new(),
                 },
@@ -763,6 +768,7 @@ impl PrefsView {
                 host: String::new(),
                 path: String::new(),
                 action: UrlRuleAction::Rewrite,
+                stop_after_match: false,
                 header_rewrites: Vec::new(),
                 json_rewrites: Vec::new(),
                 expanded: true,
@@ -956,6 +962,7 @@ impl PrefsView {
                     host: "*.example.com".to_string(),
                     path: "/*".to_string(),
                     action: UrlRuleAction::Rewrite,
+                    stop_after_match: false,
                     header_rewrites: Vec::new(),
                     json_rewrites: Vec::new(),
                     expanded: true,
@@ -1619,15 +1626,19 @@ impl PrefsView {
                     )
                     .child(
                         div()
+                            .id("mitm-test-app-tip")
                             .w(px(120.))
                             .flex_shrink_0()
+                            .input_value_tooltip(&self.mitm.test_app_input, false)
                             .child(Input::new(&self.mitm.test_app_input).small()),
                     )
                     .child(
                         div()
+                            .id("mitm-test-host-tip")
                             .w(px(240.))
                             .flex_shrink_0()
                             .font_family("Menlo")
+                            .input_value_tooltip(&self.mitm.test_host_input, true)
                             .child(Input::new(&self.mitm.test_host_input).small()),
                     )
                     .child(
@@ -1644,14 +1655,31 @@ impl PrefsView {
                             .gap_1p5()
                             .child(
                                 div()
+                                    .id("mitm-test-hit-tip")
                                     .flex_1()
                                     .min_w(px(0.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.foreground)
                                     .truncate()
+                                    .full_text_tooltip(hit_label.clone(), false)
                                     .child(hit_label),
                             )
                             .child(status_badge)
+                            .when(sim.policy.stopped_early && !is_blocked, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_full()
+                                        .bg(amber.opacity(0.16))
+                                        .font_family("Menlo")
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(amber)
+                                        .child(t!(lang, "prefs.mitm.rules.return_badge")),
+                                )
+                            })
                             .when_some(sim.cert_cn.as_deref(), |el, cn| {
                                 let cert_text = tf!(lang, "prefs.mitm.tester.cert_issued", cn = cn);
                                 el.child(
@@ -1670,7 +1698,7 @@ impl PrefsView {
                     ),
             )
             .when_some(
-                effective_active
+                (effective_active || sim.policy.stopped_early)
                     .then_some(sim.policy.matched_url_rule_pattern.as_deref())
                     .flatten(),
                 |el, url_pat| {
@@ -1684,9 +1712,11 @@ impl PrefsView {
                             .gap_1p5()
                             .child(
                                 div()
+                                    .id("mitm-test-matched-url-tip")
                                     .font_family("Menlo")
                                     .text_size(px(10.5))
                                     .text_color(theme.muted_foreground)
+                                    .full_text_tooltip(url_pat.to_string(), true)
                                     .child(matched_url_text),
                             )
                             .children(op_badges),
@@ -1836,6 +1866,7 @@ mod tests {
             host: host.to_string(),
             path: path.to_string(),
             action: UrlRuleAction::Rewrite,
+            stop_after_match: false,
             header_rewrites: Vec::new(),
             json_rewrites: Vec::new(),
             expanded: true,

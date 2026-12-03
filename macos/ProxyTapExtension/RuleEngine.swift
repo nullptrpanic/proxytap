@@ -249,7 +249,7 @@ final class RuleEngine {
                 if u.hasEnabledActiveAction {
                     return true
                 }
-                if u.isAllPaths {
+                if u.isAllPaths && u.stopAfterMatch {
                     return false
                 }
             }
@@ -268,11 +268,11 @@ final class RuleEngine {
                 switch classifyHostPatterns([u.host]) {
                 case .any:
                     if u.hasEnabledActiveAction { return true }
-                    if u.isAllPaths { return false }
+                    if u.isAllPaths && u.stopAfterMatch { return false }
                 case .ipOrCidrOnly:
                     if matchesSingleHost(u.host, hostname: nil, remoteIP: flow.remoteIP) {
                         if u.hasEnabledActiveAction { return true }
-                        if u.isAllPaths { return false }
+                        if u.isAllPaths && u.stopAfterMatch { return false }
                     }
                 case .containsDomain:
                     if u.hasEnabledActiveAction { return true }

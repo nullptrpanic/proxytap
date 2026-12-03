@@ -10,6 +10,7 @@ use proxytap_i18n::{t, tf};
 use proxytap_tray::config::AppLanguage;
 
 use super::super::super::theme::{elevated_card_bg, section_card_bg, soft_border};
+use super::super::super::tooltip::HoverTooltipExt;
 use super::super::widgets::{field_label, neutral_tag, summary_card, toolbar_icon_btn};
 use super::super::{PrefsTab, PrefsView};
 use super::ServerSelection;
@@ -85,10 +86,15 @@ impl PrefsView {
                                 )
                                 .child(
                                     div()
+                                        .id("tp-srv-builtin-name-tip")
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.foreground)
                                         .truncate()
+                                        .full_text_tooltip(
+                                            t!(lang, "prefs.transparent.builtin_name"),
+                                            false,
+                                        )
                                         .child(t!(lang, "prefs.transparent.builtin_name")),
                                 ),
                         )
@@ -107,7 +113,14 @@ impl PrefsView {
                         .gap_2()
                         .text_size(px(11.))
                         .text_color(theme.muted_foreground)
-                        .child(div().font_family("Menlo").truncate().child(builtin_ep))
+                        .child(
+                            div()
+                                .id("tp-srv-builtin-ep-tip")
+                                .font_family("Menlo")
+                                .truncate()
+                                .full_text_tooltip(builtin_ep.clone(), true)
+                                .child(builtin_ep),
+                        )
                         .child(div().flex_shrink_0().child(builtin_ref_label)),
                 )
                 .into_any_element(),
@@ -164,14 +177,17 @@ impl PrefsView {
                                             .flex_shrink_0()
                                             .bg(theme.primary),
                                     )
-                                    .child(
+                                    .child({
+                                        let srv_name = srv.display_name(lang);
                                         div()
+                                            .id(("tp-srv-name-tip", idx))
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.foreground)
                                             .truncate()
-                                            .child(srv.display_name(lang)),
-                                    ),
+                                            .full_text_tooltip(srv_name.clone(), false)
+                                            .child(srv_name)
+                                    }),
                             )
                             .child(neutral_tag("HTTP", is_dark, theme)),
                     )
@@ -184,12 +200,15 @@ impl PrefsView {
                             .gap_2()
                             .text_size(px(11.))
                             .text_color(theme.muted_foreground)
-                            .child(
+                            .child({
+                                let ep = srv.endpoint_summary(lang);
                                 div()
+                                    .id(("tp-srv-ep-tip", idx))
                                     .font_family("Menlo")
                                     .truncate()
-                                    .child(srv.endpoint_summary(lang)),
-                            )
+                                    .full_text_tooltip(ep.clone(), true)
+                                    .child(ep)
+                            })
                             .child(div().flex_shrink_0().child(ref_label)),
                     )
                     .into_any_element(),
@@ -365,10 +384,15 @@ impl PrefsView {
                                             )
                                             .child(
                                                 div()
+                                                    .id("tp-srv-builtin-detail-title-tip")
                                                     .text_sm()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(theme.foreground)
                                                     .truncate()
+                                                    .full_text_tooltip(
+                                                        t!(lang, "prefs.transparent.builtin_name"),
+                                                        false,
+                                                    )
                                                     .child(t!(lang, "prefs.transparent.builtin_name")),
                                             )
                                             .child(neutral_tag(
@@ -379,10 +403,12 @@ impl PrefsView {
                                     )
                                     .child(
                                         div()
+                                            .id("tp-srv-builtin-detail-ep-tip")
                                             .font_family("Menlo")
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
                                             .truncate()
+                                            .full_text_tooltip(endpoint.clone(), true)
                                             .child(format!("HTTP Proxy · {endpoint}")),
                                     ),
                             )
@@ -531,25 +557,28 @@ impl PrefsView {
                                     .flex()
                                     .flex_col()
                                     .gap_0p5()
-                                    .child(
+                                    .child({
+                                        let srv_title = srv.display_name(lang);
                                         div()
+                                            .id("tp-srv-custom-detail-title-tip")
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme.foreground)
                                             .truncate()
-                                            .child(srv.display_name(lang)),
-                                    )
-                                    .child(
+                                            .full_text_tooltip(srv_title.clone(), false)
+                                            .child(srv_title)
+                                    })
+                                    .child({
+                                        let srv_ep = srv.endpoint_summary(lang);
                                         div()
+                                            .id("tp-srv-custom-detail-ep-tip")
                                             .font_family("Menlo")
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
                                             .truncate()
-                                            .child(format!(
-                                                "HTTP Proxy · {}",
-                                                srv.endpoint_summary(lang)
-                                            )),
-                                    ),
+                                            .full_text_tooltip(srv_ep.clone(), true)
+                                            .child(format!("HTTP Proxy · {srv_ep}"))
+                                    }),
                             )
                             .child(
                                 div()
@@ -582,7 +611,18 @@ impl PrefsView {
                                                 t!(lang, "prefs.transparent.proxies.field_name"),
                                                 theme,
                                             ))
-                                            .child(Input::new(&self.tp.srv_name_input).small()),
+                                            .child(
+                                                div()
+                                                    .id("tp-srv-name-input-tip")
+                                                    .w_full()
+                                                    .input_value_tooltip(
+                                                        &self.tp.srv_name_input,
+                                                        false,
+                                                    )
+                                                    .child(
+                                                        Input::new(&self.tp.srv_name_input).small(),
+                                                    ),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -627,7 +667,17 @@ impl PrefsView {
                                                         theme,
                                                     ))
                                                     .child(
-                                                        Input::new(&self.tp.srv_host_input).small(),
+                                                        div()
+                                                            .id("tp-srv-host-input-tip")
+                                                            .w_full()
+                                                            .input_value_tooltip(
+                                                                &self.tp.srv_host_input,
+                                                                true,
+                                                            )
+                                                            .child(
+                                                                Input::new(&self.tp.srv_host_input)
+                                                                    .small(),
+                                                            ),
                                                     ),
                                             )
                                             .child(
@@ -642,7 +692,17 @@ impl PrefsView {
                                                         theme,
                                                     ))
                                                     .child(
-                                                        Input::new(&self.tp.srv_port_input).small(),
+                                                        div()
+                                                            .id("tp-srv-port-input-tip")
+                                                            .w_full()
+                                                            .input_value_tooltip(
+                                                                &self.tp.srv_port_input,
+                                                                true,
+                                                            )
+                                                            .child(
+                                                                Input::new(&self.tp.srv_port_input)
+                                                                    .small(),
+                                                            ),
                                                     ),
                                             ),
                                     )
@@ -689,10 +749,19 @@ impl PrefsView {
                                                                     theme,
                                                                 ))
                                                                 .child(
-                                                                    Input::new(
-                                                                        &self.tp.srv_user_input,
-                                                                    )
-                                                                    .small(),
+                                                                    div()
+                                                                        .id("tp-srv-user-input-tip")
+                                                                        .w_full()
+                                                                        .input_value_tooltip(
+                                                                            &self.tp.srv_user_input,
+                                                                            true,
+                                                                        )
+                                                                        .child(
+                                                                            Input::new(
+                                                                                &self.tp.srv_user_input,
+                                                                            )
+                                                                            .small(),
+                                                                        ),
                                                                 ),
                                                         )
                                                         .child(

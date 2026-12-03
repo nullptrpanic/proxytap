@@ -18,6 +18,7 @@ use super::super::super::theme::{
     elevated_card_bg, section_card_bg, segmented_active_bg, segmented_track_bg, soft_border,
     soft_pill_bg, success_color,
 };
+use super::super::super::tooltip::HoverTooltipExt;
 use super::super::super::window_shell::restore_window_focus;
 use super::super::PrefsView;
 use super::super::widgets::{
@@ -140,10 +141,15 @@ impl PrefsView {
                                     )
                                     .child(
                                         div()
+                                            .id("tp-builtin-rule-title-tip")
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme.foreground)
                                             .truncate()
+                                            .full_text_tooltip(
+                                                t!(lang, "prefs.transparent.builtin_rule_title"),
+                                                false,
+                                            )
                                             .child(t!(
                                                 lang,
                                                 "prefs.transparent.builtin_rule_title"
@@ -160,11 +166,13 @@ impl PrefsView {
                     )
                     .child(
                         div()
+                            .id("tp-builtin-rule-summary-tip")
                             .pl(px(18.))
                             .font_family("Menlo")
                             .text_size(px(11.))
                             .text_color(theme.muted_foreground)
                             .truncate()
+                            .full_text_tooltip("ProxyTap.app · 127.0.0.1 · localhost · LAN", true)
                             .child("ProxyTap.app · 127.0.0.1 · localhost · LAN"),
                     )
                     .into_any_element(),
@@ -305,27 +313,36 @@ impl PrefsView {
                                             .text_color(theme.muted_foreground)
                                             .child(format!("#{}", idx + 1)),
                                     )
-                                    .child(
+                                    .child({
+                                        let rule_title = rule.display_name(lang);
                                         div()
+                                            .id(("tp-rule-name-tip", idx))
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.foreground)
                                             .truncate()
-                                            .child(rule.display_name(lang)),
-                                    )
+                                            .full_text_tooltip(rule_title.clone(), false)
+                                            .child(rule_title)
+                                    })
                                     .when(hit, |el| {
                                         el.child(hit_badge(t!(lang, "common.hit"), theme.primary))
                                     }),
                             )
-                            .child(soft_badge(badge_label, badge_color)),
+                            .child(
+                                soft_badge(badge_label.clone(), badge_color)
+                                    .id(("tp-rule-badge-tip", idx))
+                                    .full_text_tooltip(badge_label, false),
+                            ),
                     )
                     .child(
                         div()
+                            .id(("tp-rule-summary-tip", idx))
                             .pl_6()
                             .font_family("Menlo")
                             .text_size(px(11.))
                             .text_color(theme.muted_foreground)
                             .truncate()
+                            .full_text_tooltip(summary_line.clone(), true)
                             .child(summary_line),
                     )
                     .into_any_element(),
@@ -407,10 +424,18 @@ impl PrefsView {
                                             )
                                             .child(
                                                 div()
+                                                    .id("tp-default-rule-title-tip")
                                                     .text_xs()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(theme.foreground)
                                                     .truncate()
+                                                    .full_text_tooltip(
+                                                        t!(
+                                                            lang,
+                                                            "prefs.transparent.default_rule_label"
+                                                        ),
+                                                        false,
+                                                    )
                                                     .child(t!(
                                                         lang,
                                                         "prefs.transparent.default_rule_label"
@@ -423,14 +448,20 @@ impl PrefsView {
                                                 ))
                                             }),
                                     )
-                                    .child(soft_badge(def_badge_text, def_badge_color)),
+                                    .child(
+                                        soft_badge(def_badge_text.clone(), def_badge_color)
+                                            .id("tp-default-badge-tip")
+                                            .full_text_tooltip(def_badge_text, false),
+                                    ),
                             )
                             .child(
                                 div()
+                                    .id("tp-default-rule-sub-tip")
                                     .pl(px(18.))
                                     .text_size(px(11.))
                                     .text_color(theme.muted_foreground)
                                     .truncate()
+                                    .full_text_tooltip(def_sub, false)
                                     .child(def_sub),
                             ),
                     )
@@ -467,8 +498,10 @@ impl PrefsView {
                             .gap_2()
                             .child(
                                 div()
+                                    .id("tp-search-input-tip")
                                     .flex_1()
                                     .min_w(px(0.))
+                                    .input_value_tooltip(&self.tp.search_input, false)
                                     .child(Input::new(&self.tp.search_input).small()),
                             )
                             .child(
@@ -1106,10 +1139,15 @@ impl PrefsView {
                                             )
                                             .child(
                                                 div()
+                                                    .id("tp-detail-rule-title-tip")
                                                     .text_sm()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(theme.foreground)
                                                     .truncate()
+                                                    .full_text_tooltip(
+                                                        rule_name_title.clone(),
+                                                        false,
+                                                    )
                                                     .child(rule_name_title),
                                             ),
                                     )
@@ -1156,7 +1194,19 @@ impl PrefsView {
                                             .flex_col()
                                             .gap_1p5()
                                             .child(field_label(t!(lang, "common.rule_name"), theme))
-                                            .child(Input::new(&self.tp.rule_name_input).small()),
+                                            .child(
+                                                div()
+                                                    .id("tp-rule-name-input-tip")
+                                                    .w_full()
+                                                    .input_value_tooltip(
+                                                        &self.tp.rule_name_input,
+                                                        false,
+                                                    )
+                                                    .child(
+                                                        Input::new(&self.tp.rule_name_input)
+                                                            .small(),
+                                                    ),
+                                            ),
                                     )
                                     // Action + Proxy Server Selection
                                     .child(

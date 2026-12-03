@@ -10,6 +10,7 @@ use super::super::syntax::pretty_format_json;
 use super::super::theme::{
     segmented_active_bg, segmented_track_bg, soft_border, soft_pill_bg, success_color,
 };
+use super::super::tooltip::HoverTooltipExt;
 use super::kv_panel::render_soft_btn;
 use super::tables::{TimeSort, render_pulsing_dot};
 use super::{SseViewMode, TrafficView};
@@ -204,18 +205,34 @@ impl TrafficView {
                                                         )
                                                         .child(
                                                             div()
+                                                                .id((
+                                                                    "sse-evt-type-tip",
+                                                                    seq as usize,
+                                                                ))
                                                                 .w(px(74.))
                                                                 .flex_shrink_0()
                                                                 .text_color(green)
                                                                 .truncate()
+                                                                .full_text_tooltip(
+                                                                    e.event_type.clone(),
+                                                                    true,
+                                                                )
                                                                 .child(e.event_type.clone()),
                                                         )
                                                         .child(
                                                             div()
+                                                                .id((
+                                                                    "sse-evt-data-tip",
+                                                                    seq as usize,
+                                                                ))
                                                                 .flex_1()
                                                                 .min_w(px(0.))
                                                                 .text_color(theme.foreground)
                                                                 .truncate()
+                                                                .full_text_tooltip(
+                                                                    e.data.clone(),
+                                                                    true,
+                                                                )
                                                                 .child(e.data.replace('\n', " ")),
                                                         )
                                                 },

@@ -16,6 +16,7 @@ use proxytap_tray::AppLanguage;
 use crate::platform::format_byte_size;
 
 use super::super::theme::{danger_color, soft_pill_bg, success_color, warning_color};
+use super::super::tooltip::HoverTooltipExt;
 
 pub type ToggleGroupCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
@@ -853,11 +854,13 @@ impl TableDelegate for TcpTableDelegate {
                         )
                         .child(
                             div()
+                                .id(("tcp-grp-addr-tip", row_ix))
                                 .flex_1()
                                 .min_w(px(0.))
                                 .overflow_hidden()
                                 .flex()
                                 .items_center()
+                                .full_text_tooltip(format!("{group_addr}:{dest_port}"), true)
                                 .child(
                                     div()
                                         .min_w(px(0.))
@@ -925,17 +928,22 @@ impl TableDelegate for TcpTableDelegate {
                 _ => div().w_full().h_full().into_any_element(),
             },
             TcpTableRow::Conn { conn, .. } => match col_ix {
-                0 => div()
-                    .w_full()
-                    .pl_5()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .font_family("Menlo")
-                    .text_xs()
-                    .text_color(theme.foreground)
-                    .child(conn.display_target())
-                    .into_any_element(),
+                0 => {
+                    let target = conn.display_target();
+                    div()
+                        .id(("tcp-conn-target-tip", row_ix))
+                        .w_full()
+                        .pl_5()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .font_family("Menlo")
+                        .text_xs()
+                        .text_color(theme.foreground)
+                        .full_text_tooltip(target.clone(), true)
+                        .child(target)
+                        .into_any_element()
+                }
                 1 => div()
                     .w_full()
                     .overflow_hidden()
@@ -952,12 +960,14 @@ impl TableDelegate for TcpTableDelegate {
                         .map(|p| p.name.clone())
                         .unwrap_or_else(|| "—".to_string());
                     div()
+                        .id(("tcp-conn-proc-tip", row_ix))
                         .w_full()
                         .overflow_hidden()
                         .text_ellipsis()
                         .whitespace_nowrap()
                         .text_xs()
                         .text_color(theme.muted_foreground)
+                        .full_text_tooltip(proc_name.clone(), false)
                         .child(proc_name)
                         .into_any_element()
                 }
@@ -1006,12 +1016,14 @@ impl TableDelegate for TcpTableDelegate {
                     .child(format_byte_size(conn.recv_bytes))
                     .into_any_element(),
                 _ => div()
+                    .id(("tcp-conn-route-tip", row_ix))
                     .w_full()
                     .text_right()
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_xs()
                     .text_color(theme.muted_foreground)
+                    .full_text_tooltip(conn.route.as_str(), false)
                     .child(conn.route.as_str())
                     .into_any_element(),
             },
@@ -1315,6 +1327,7 @@ impl TableDelegate for HttpDomainTableDelegate {
                         )
                         .child(
                             div()
+                                .id(("http-grp-origin-tip", row_ix))
                                 .flex_1()
                                 .min_w(px(0.))
                                 .overflow_hidden()
@@ -1324,6 +1337,7 @@ impl TableDelegate for HttpDomainTableDelegate {
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.foreground)
+                                .full_text_tooltip(origin.clone(), true)
                                 .child(origin.clone()),
                         )
                         .child(
@@ -1385,6 +1399,11 @@ impl TableDelegate for HttpDomainTableDelegate {
                     } else {
                         theme.foreground
                     };
+                    let path_tip = if !ex.path.is_empty() {
+                        ex.full_url()
+                    } else {
+                        display_path.clone()
+                    };
                     div()
                         .w_full()
                         .pl_5()
@@ -1395,6 +1414,7 @@ impl TableDelegate for HttpDomainTableDelegate {
                         .child(render_method_badge(&ex.method, ex.kind, is_dark))
                         .child(
                             div()
+                                .id(("http-ex-path-tip", row_ix))
                                 .flex_1()
                                 .min_w(px(0.))
                                 .overflow_hidden()
@@ -1403,6 +1423,7 @@ impl TableDelegate for HttpDomainTableDelegate {
                                 .font_family("Menlo")
                                 .text_xs()
                                 .text_color(path_color)
+                                .full_text_tooltip(path_tip, true)
                                 .child(display_path),
                         )
                         .when(ex.rewrite_count > 0, |el| {
@@ -1454,12 +1475,14 @@ impl TableDelegate for HttpDomainTableDelegate {
                         .map(|p| p.name.clone())
                         .unwrap_or_else(|| "—".to_string());
                     div()
+                        .id(("http-ex-proc-tip", row_ix))
                         .w_full()
                         .overflow_hidden()
                         .text_ellipsis()
                         .whitespace_nowrap()
                         .text_xs()
                         .text_color(theme.muted_foreground)
+                        .full_text_tooltip(proc_name.clone(), false)
                         .child(proc_name)
                         .into_any_element()
                 }

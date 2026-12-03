@@ -19,6 +19,7 @@ use crate::platform::show_hud_toast;
 use super::i18n::format_controller_error;
 use super::tag_input::{commit_tag_tokens, extract_delimited_tokens};
 use super::theme::{active_tab_bg, hover_tab_bg, soft_border, success_color};
+use super::tooltip::HoverTooltipExt;
 use super::window_shell::close_window_deferred;
 use super::{NoticeCallback, SharedController};
 use general::{GeneralHttpPacState, language_index};
@@ -625,9 +626,11 @@ impl Render for PrefsView {
                             )
                             .child(
                                 div()
+                                    .id("prefs-footer-hint-tip")
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
                                     .truncate()
+                                    .full_text_tooltip(footer_hint.to_string(), false)
                                     .child(footer_hint),
                             ),
                     )

@@ -81,11 +81,14 @@ fn main() {
     engine.attach_mitm_runtime(controller.create_mitm_runtime());
     engine.attach_traffic_reporter(controller.traffic_reporter());
 
+    let initial_lang = initial_cfg.language;
     let app_controller = Arc::clone(&controller);
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
+            crate::ui::tooltip::bind_keys(cx);
+            crate::ui::tooltip::set_active_ui_language(initial_lang, cx);
             sync_macos_theme(None, cx);
             cx.set_activation_policy(ActivationPolicy::Accessory);
 

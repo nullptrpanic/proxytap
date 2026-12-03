@@ -704,6 +704,7 @@ fn generate_pac_with_url_rules_supports_bypass_https_with_active_http_rewrite_in
                     host: "*.apple.com".to_string(),
                     path: "/config*".to_string(),
                     action: UrlRuleAction::Rewrite,
+                    stop_after_match: false,
                     header_rewrites: vec![HeaderRewriteAction {
                         id: "h1".to_string(),
                         enabled: true,
@@ -721,16 +722,41 @@ fn generate_pac_with_url_rules_supports_bypass_https_with_active_http_rewrite_in
                 name: "HTTP Only Block".to_string(),
                 enabled: true,
                 action: MitmRuleAction::Decrypt,
-                url_rules: vec![UrlRewriteRule {
-                    id: "u2".to_string(),
-                    enabled: true,
-                    scheme: UrlScheme::Http,
-                    host: "ads.example.org".to_string(),
-                    path: "/*".to_string(),
-                    action: UrlRuleAction::Block,
-                    header_rewrites: Vec::new(),
-                    json_rewrites: Vec::new(),
-                }],
+                url_rules: vec![
+                    UrlRewriteRule {
+                        id: "u-ret".to_string(),
+                        enabled: true,
+                        scheme: UrlScheme::Http,
+                        host: "safe.example.org".to_string(),
+                        path: "/*".to_string(),
+                        action: UrlRuleAction::Rewrite,
+                        stop_after_match: true,
+                        header_rewrites: Vec::new(),
+                        json_rewrites: Vec::new(),
+                    },
+                    UrlRewriteRule {
+                        id: "u-fall".to_string(),
+                        enabled: true,
+                        scheme: UrlScheme::Http,
+                        host: "fallthrough.example.org".to_string(),
+                        path: "/*".to_string(),
+                        action: UrlRuleAction::Rewrite,
+                        stop_after_match: false,
+                        header_rewrites: Vec::new(),
+                        json_rewrites: Vec::new(),
+                    },
+                    UrlRewriteRule {
+                        id: "u2".to_string(),
+                        enabled: true,
+                        scheme: UrlScheme::Http,
+                        host: "*.example.org".to_string(),
+                        path: "/*".to_string(),
+                        action: UrlRuleAction::Block,
+                        stop_after_match: false,
+                        header_rewrites: Vec::new(),
+                        json_rewrites: Vec::new(),
+                    },
+                ],
                 ..Default::default()
             },
         ],
@@ -744,7 +770,9 @@ fn generate_pac_with_url_rules_supports_bypass_https_with_active_http_rewrite_in
             FindProxyForURL('http://swscan.apple.com/download/huge.pkg', 'swscan.apple.com'),\
             FindProxyForURL('http://swscan.apple.com/Config', 'swscan.apple.com'),\
             FindProxyForURL('https://ads.example.org/', 'ads.example.org'),\
-            FindProxyForURL('http://ads.example.org/banner', 'ads.example.org')\
+            FindProxyForURL('http://ads.example.org/banner', 'ads.example.org'),\
+            FindProxyForURL('http://safe.example.org/home', 'safe.example.org'),\
+            FindProxyForURL('http://fallthrough.example.org/home', 'fallthrough.example.org')\
         ]);\n"
     );
     let output = Command::new("/usr/bin/osascript")
@@ -767,6 +795,8 @@ fn generate_pac_with_url_rules_supports_bypass_https_with_active_http_rewrite_in
             "DIRECT",                       // Case-sensitive /Config does NOT match /config*
             "DIRECT",                       // http-only Block rule does NOT force HTTPS MITM
             "PROXY 127.0.0.1:1087; DIRECT", // http://ads.example.org routed to proxy for Block
+            "DIRECT",                       // RETURN rule shields safe.example.org from lower Block
+            "PROXY 127.0.0.1:1087; DIRECT", // Non-RETURN Rewrite falls through to lower Block
         ]
     );
 }

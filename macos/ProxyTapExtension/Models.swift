@@ -161,11 +161,13 @@ struct UrlRewriteRuleConfig: Codable, Equatable {
     let host: String
     let path: String
     let action: UrlRuleAction
+    let stopAfterMatch: Bool
     let headerRewrites: [HeaderRewriteActionConfig]
     let jsonRewrites: [JsonBodyRewriteActionConfig]
 
     enum CodingKeys: String, CodingKey {
         case id, enabled, scheme, host, path, action
+        case stopAfterMatch = "stop_after_match"
         case headerRewrites = "header_rewrites"
         case jsonRewrites = "json_rewrites"
     }
@@ -177,6 +179,7 @@ struct UrlRewriteRuleConfig: Codable, Equatable {
         host: String = "*",
         path: String = "*",
         action: UrlRuleAction = .rewrite,
+        stopAfterMatch: Bool = false,
         headerRewrites: [HeaderRewriteActionConfig] = [],
         jsonRewrites: [JsonBodyRewriteActionConfig] = []
     ) {
@@ -186,6 +189,7 @@ struct UrlRewriteRuleConfig: Codable, Equatable {
         self.host = host
         self.path = path
         self.action = action
+        self.stopAfterMatch = stopAfterMatch
         self.headerRewrites = headerRewrites
         self.jsonRewrites = jsonRewrites
     }
@@ -198,6 +202,7 @@ struct UrlRewriteRuleConfig: Codable, Equatable {
         host = try c.decodeIfPresent(String.self, forKey: .host) ?? "*"
         path = try c.decodeIfPresent(String.self, forKey: .path) ?? "*"
         action = try c.decodeIfPresent(UrlRuleAction.self, forKey: .action) ?? .rewrite
+        stopAfterMatch = try c.decodeIfPresent(Bool.self, forKey: .stopAfterMatch) ?? false
         headerRewrites = try c.decodeIfPresent([HeaderRewriteActionConfig].self, forKey: .headerRewrites) ?? []
         jsonRewrites = try c.decodeIfPresent([JsonBodyRewriteActionConfig].self, forKey: .jsonRewrites) ?? []
     }
@@ -424,6 +429,7 @@ struct MitmRuleConfig: Codable, Equatable {
         }
         let effectiveHosts = hosts.isEmpty ? ["*"] : hosts
         let defaultScheme: UrlScheme = (action == .bypass) ? .http : .any
+        let defaultStop = (action == .bypass) && headerRewrites.isEmpty
         return effectiveHosts.enumerated().map { idx, h in
             UrlRewriteRuleConfig(
                 id: "\(id)-u\(idx + 1)",
@@ -432,6 +438,7 @@ struct MitmRuleConfig: Codable, Equatable {
                 host: h,
                 path: "*",
                 action: .rewrite,
+                stopAfterMatch: defaultStop,
                 headerRewrites: headerRewrites,
                 jsonRewrites: []
             )

@@ -1154,6 +1154,7 @@ async fn url_block_drops_h1_with_zero_bytes_and_isolates_h2_blocked_stream_from_
                 host: "api.example.test".to_string(),
                 path: "/track/*".to_string(),
                 action: UrlRuleAction::Block,
+                stop_after_match: false,
                 header_rewrites: Vec::new(),
                 json_rewrites: Vec::new(),
             }],
@@ -1353,6 +1354,7 @@ async fn json_body_rewrite_handles_zstd_request_gzip_response_type_coercion_and_
                 host: "json.example.test".to_string(),
                 path: "/api/*".to_string(),
                 action: UrlRuleAction::Rewrite,
+                stop_after_match: false,
                 header_rewrites: Vec::new(),
                 json_rewrites: vec![
                     // Request JSON rewrites
@@ -1650,6 +1652,7 @@ async fn h1_https_misdirected_host_returns_421_and_mid_body_revocation_suppresse
                 host: "api.example.com".to_string(),
                 path: "/*".to_string(),
                 action: UrlRuleAction::Rewrite,
+                stop_after_match: false,
                 header_rewrites: vec![
                     HeaderRewriteAction {
                         id: "h-req".to_string(),
@@ -1867,6 +1870,7 @@ async fn json_body_rewrite_preserves_huge_numbers_skips_206_strips_etag_and_stre
                 host: "api.local".to_string(),
                 path: "/*".to_string(),
                 action: UrlRuleAction::Rewrite,
+                stop_after_match: false,
                 header_rewrites: Vec::new(),
                 json_rewrites: vec![
                     JsonBodyRewriteAction {

@@ -20,6 +20,7 @@ use super::super::theme::{
     danger_color, elevated_card_bg, section_card_bg, segmented_active_bg, segmented_track_bg,
     soft_border, success_color, warning_color,
 };
+use super::super::tooltip::HoverTooltipExt;
 use super::kv_panel::{
     KvCardSpec, diagnose_traffic_error, format_headers_text, parse_query_params,
     render_error_banner_with_hint, render_primary_outline_btn, render_soft_btn,
@@ -637,6 +638,7 @@ impl TrafficView {
                                     )
                                     .child(
                                         div()
+                                            .id("http-insp-full-url-tip")
                                             .min_w(px(0.))
                                             .flex_1()
                                             .overflow_hidden()
@@ -646,6 +648,7 @@ impl TrafficView {
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.foreground)
+                                            .full_text_tooltip(full_url.clone(), true)
                                             .child(full_url),
                                     ),
                             )
@@ -724,22 +727,25 @@ impl TrafficView {
                             .justify_between()
                             .gap_2()
                             .overflow_hidden()
-                            .child(
+                            .child({
+                                let meta_summary = format!(
+                                    "{}   ↑ {}   ↓ {}   {ttfb_label} · {}",
+                                    ex.protocol,
+                                    format_byte_size(ex.req_bytes),
+                                    format_byte_size(ex.resp_bytes),
+                                    fmt_duration(ex.duration_ms(now_ms)),
+                                );
                                 div()
+                                    .id("http-insp-meta-tip")
                                     .flex_1()
                                     .min_w(px(0.))
                                     .truncate()
                                     .font_family("Menlo")
                                     .text_size(px(11.))
                                     .text_color(theme.muted_foreground)
-                                    .child(format!(
-                                        "{}   ↑ {}   ↓ {}   {ttfb_label} · {}",
-                                        ex.protocol,
-                                        format_byte_size(ex.req_bytes),
-                                        format_byte_size(ex.resp_bytes),
-                                        fmt_duration(ex.duration_ms(now_ms)),
-                                    )),
-                            )
+                                    .full_text_tooltip(meta_summary.clone(), true)
+                                    .child(meta_summary)
+                            })
                             .child(
                                 render_primary_outline_btn(
                                     "http-jump-tcp",
@@ -1674,11 +1680,16 @@ fn wrap_body_editor_with_rewrite_info(
                     })
                     .child(
                         div()
+                            .id((
+                                SharedString::from(format!("{id_prefix}-jdiff-detail-tip")),
+                                i,
+                            ))
                             .flex_1()
                             .min_w(px(0.))
                             .truncate()
                             .font_family("Menlo")
                             .text_color(theme.muted_foreground)
+                            .full_text_tooltip(detail_str.clone(), true)
                             .child(detail_str),
                     )
                     .into_any_element()

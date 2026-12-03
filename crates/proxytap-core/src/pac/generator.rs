@@ -93,12 +93,14 @@ pub fn generate_pac_with_mitm(
                     } else {
                         "false"
                     };
+                    let stop = if u.is_terminal() { "true" } else { "false" };
                     format!(
-                        "{{ scheme: \"{}\", host: \"{}\", path: \"{}\", active: {} }}",
+                        "{{ scheme: \"{}\", host: \"{}\", path: \"{}\", active: {}, stop: {} }}",
                         scheme_str,
                         escape_js(u.host.trim()),
                         escape_js(u.path.trim()),
-                        active_http
+                        active_http,
+                        stop
                     )
                 })
                 .collect();
@@ -340,7 +342,8 @@ function mitmShouldIntercept(url, h) {
         if ((u.scheme === "*" || u.scheme === "http")
             && mitmHostMatches([u.host], h)
             && mitmPathMatches(u.path, pathAndQuery)) {
-          return !!u.active;
+          if (u.active) return true;
+          if (u.stop) return false;
         }
       }
     }

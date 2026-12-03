@@ -303,6 +303,7 @@ impl WindowShell {
     /// without clobbering unsaved user drafts.
     pub fn sync_from_controller(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let lang = self.controller.config().language;
+        crate::ui::tooltip::set_active_ui_language(lang, cx);
         if !matches!(self.content, WindowContent::Alert(_)) {
             window.set_window_title(self.win_id.title(lang));
         }

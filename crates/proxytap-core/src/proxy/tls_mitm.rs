@@ -32,8 +32,8 @@ use super::dial::{
     read_tls_client_hello_record,
 };
 use super::http_relay::{
-    BLOCK_INSPECT_TIMEOUT, LocalHttpPeekOutcome, PlainHttpPeekOutcome, peek_client_http_local,
-    peek_for_http, serve_blocked_http1_sink, serve_blocked_http2_sink,
+    BLOCK_INSPECT_TIMEOUT, BlockedSinkOutcome, LocalHttpPeekOutcome, PlainHttpPeekOutcome,
+    peek_client_http_local, peek_for_http, serve_blocked_http1_sink, serve_blocked_http2_sink,
     serve_http1_tunnel_with_rewrites, serve_http2_tunnel_with_rewrites,
 };
 use super::plain_http::{
@@ -777,7 +777,7 @@ async fn run_mitm_connect_tunnel<S: AsyncRead + AsyncWrite + Unpin + Send + 'sta
                 });
             }
             let replayed_client = PrefixedStream::new(ch_bytes, client_stream);
-            let logged = inspect_blocked_tls_locally(
+            let outcome = inspect_blocked_tls_locally(
                 replayed_client,
                 effective_sni_host,
                 parsed.port,
@@ -788,7 +788,7 @@ async fn run_mitm_connect_tunnel<S: AsyncRead + AsyncWrite + Unpin + Send + 'sta
                 &conn_cancel,
             )
             .await;
-            if !logged {
+            if outcome == BlockedSinkOutcome::FallbackConnect {
                 emit_blocked_connect_exchange(
                     &traffic_reporter,
                     established.conn_id,
@@ -1286,9 +1286,10 @@ fn select_local_block_alpn(offered_alpns: &[Vec<u8>]) -> Option<&'static [u8]> {
 /// bytes) so a whole-host `*` Block rule can record the client's real HTTP method, path, and
 /// headers before immediately resetting/closing the connection with zero response bytes.
 ///
-/// Returns `true` if at least one real HTTP/1.x or HTTP/2 request was logged; returns `false`
-/// on TLS handshake rejection (e.g., certificate pinning), non-HTTP payloads, timeout, or cancel
-/// so the caller can fall back to `emit_blocked_connect_exchange` (`CONNECT /`).
+/// Returns `LoggedHttp` when >=1 HTTP request was logged, `ClosedIdle` when a trusted client
+/// closed cleanly without sending any HTTP request (e.g. speculative preconnect — no synthetic
+/// `CONNECT /` row in HTTP view), or `FallbackConnect` on TLS rejection (e.g., cert pinning),
+/// non-HTTP payload, or timeout.
 #[allow(clippy::too_many_arguments)]
 async fn inspect_blocked_tls_locally<C>(
     client_stream: C,
@@ -1299,20 +1300,20 @@ async fn inspect_blocked_tls_locally<C>(
     traffic_reporter: &TrafficReporter,
     blocked: &BlockedConnectMatch,
     conn_cancel: &CancellationToken,
-) -> bool
+) -> BlockedSinkOutcome
 where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let tapped_hello = ClientHelloWireTap::new(client_stream, conn_id, traffic_reporter.clone());
     let start_handshake = tokio::select! {
-        _ = conn_cancel.cancelled() => return false,
+        _ = conn_cancel.cancelled() => return BlockedSinkOutcome::ClosedIdle,
         res = tokio::time::timeout(
             BLOCK_INSPECT_TIMEOUT,
             LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tapped_hello),
         ) => {
             match res {
                 Ok(Ok(sh)) => sh,
-                _ => return false,
+                _ => return BlockedSinkOutcome::FallbackConnect,
             }
         }
     };
@@ -1354,25 +1355,25 @@ where
             .await
             {
                 Ok(Ok(k)) => k,
-                _ => return false,
+                _ => return BlockedSinkOutcome::FallbackConnect,
             }
         }
     };
     let Ok((server_cfg, _cert_cn)) =
         mitm.build_downstream_server_config_with_key(resolved_key, chosen_alpn, has_sni)
     else {
-        return false;
+        return BlockedSinkOutcome::FallbackConnect;
     };
 
     let mut client_tls = tokio::select! {
-        _ = conn_cancel.cancelled() => return false,
+        _ = conn_cancel.cancelled() => return BlockedSinkOutcome::ClosedIdle,
         res = tokio::time::timeout(
             BLOCK_INSPECT_TIMEOUT,
             start_handshake.into_stream(server_cfg),
         ) => {
             match res {
                 Ok(Ok(s)) => s,
-                _ => return false,
+                _ => return BlockedSinkOutcome::FallbackConnect,
             }
         }
     };
@@ -1430,7 +1431,8 @@ where
                     )
                     .await
                 }
-                LocalHttpPeekOutcome::NonHttp => false,
+                LocalHttpPeekOutcome::ClosedEmpty => BlockedSinkOutcome::ClosedIdle,
+                LocalHttpPeekOutcome::NonHttp => BlockedSinkOutcome::FallbackConnect,
             }
         }
     }
@@ -1524,14 +1526,29 @@ async fn handle_pre_dial_blocked_connect<S>(
     let mut client_tunnel = PrefixedStream::new(leftover, stream);
     let mut peek = [0u8; 2];
     let mut peek_len = 0usize;
+    let mut closed_empty = false;
     let deadline = tokio::time::Instant::now() + BLOCK_INSPECT_TIMEOUT;
     while peek_len < 2 {
         tokio::select! {
-            _ = conn_cancel.cancelled() => break,
+            _ = conn_cancel.cancelled() => {
+                closed_empty = true;
+                break;
+            }
             _ = tokio::time::sleep_until(deadline) => break,
             res = client_tunnel.read(&mut peek[peek_len..]) => {
                 match res {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => {
+                        if peek_len == 0 {
+                            closed_empty = true;
+                        }
+                        break;
+                    }
+                    Err(e) => {
+                        if peek_len == 0 && is_benign_close_msg(&e.to_string()) {
+                            closed_empty = true;
+                        }
+                        break;
+                    }
                     Ok(n) => {
                         peek_len += n;
                         if peek[0] != 0x16 {
@@ -1543,7 +1560,7 @@ async fn handle_pre_dial_blocked_connect<S>(
         }
     }
 
-    let logged = if peek_len == 2 && peek[0] == 0x16 && peek[1] == 0x03 {
+    let outcome = if peek_len == 2 && peek[0] == 0x16 && peek[1] == 0x03 {
         if let Some(mitm) = mitm_runtime.filter(|rt| rt.is_enabled()) {
             let replayed = PrefixedStream::new(peek.to_vec(), client_tunnel);
             inspect_blocked_tls_locally(
@@ -1558,7 +1575,7 @@ async fn handle_pre_dial_blocked_connect<S>(
             )
             .await
         } else {
-            false
+            BlockedSinkOutcome::FallbackConnect
         }
     } else if peek_len > 0 {
         let mut plain = PrefixedStream::new(peek[..peek_len].to_vec(), client_tunnel);
@@ -1588,13 +1605,16 @@ async fn handle_pre_dial_blocked_connect<S>(
                 )
                 .await
             }
-            LocalHttpPeekOutcome::NonHttp => false,
+            LocalHttpPeekOutcome::ClosedEmpty => BlockedSinkOutcome::ClosedIdle,
+            LocalHttpPeekOutcome::NonHttp => BlockedSinkOutcome::FallbackConnect,
         }
+    } else if closed_empty {
+        BlockedSinkOutcome::ClosedIdle
     } else {
-        false
+        BlockedSinkOutcome::FallbackConnect
     };
 
-    if !logged {
+    if outcome == BlockedSinkOutcome::FallbackConnect {
         emit_blocked_connect_exchange(
             &traffic_reporter,
             conn_id,

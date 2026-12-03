@@ -3301,6 +3301,7 @@ async fn ip_connect_with_domain_only_https_block_peeks_sni_and_drops_without_ups
                     host: "ads.blocked.example".to_string(),
                     path: "*".to_string(),
                     action: UrlRuleAction::Block,
+                    stop_after_match: false,
                     header_rewrites: Vec::new(),
                     json_rewrites: Vec::new(),
                 }],
@@ -3413,6 +3414,7 @@ async fn whole_host_block_inspects_real_h1_h2_and_plain_http_locally_with_zero_u
                         host: "blocked-sec.test".to_string(),
                         path: "*".to_string(),
                         action: UrlRuleAction::Block,
+                        stop_after_match: false,
                         header_rewrites: Vec::new(),
                         json_rewrites: Vec::new(),
                     },
@@ -3423,6 +3425,7 @@ async fn whole_host_block_inspects_real_h1_h2_and_plain_http_locally_with_zero_u
                         host: "blocked-plain.test".to_string(),
                         path: "*".to_string(),
                         action: UrlRuleAction::Block,
+                        stop_after_match: false,
                         header_rewrites: Vec::new(),
                         json_rewrites: Vec::new(),
                     },
@@ -3565,6 +3568,28 @@ async fn whole_host_block_inspects_real_h1_h2_and_plain_http_locally_with_zero_u
         assert!(res.is_err(), "untrusted CA client must fail TLS handshake");
     }
 
+    // 3b. Idle speculative preconnect (trusted TLS handshake then clean close with 0 HTTP requests)
+    // must NOT emit a synthetic `CONNECT /` noise row in the HTTP view.
+    {
+        let mut tcp = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        tcp.write_all(
+            b"CONNECT blocked-sec.test:443 HTTP/1.1\r\nHost: blocked-sec.test:443\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp = [0u8; 64];
+        let n = tcp.read(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp[..n]).starts_with("HTTP/1.1 200"));
+
+        let sni: rustls::pki_types::ServerName<'static> =
+            "blocked-sec.test".to_string().try_into().unwrap();
+        let mut tls = build_trusted_tls(vec![b"http/1.1".to_vec()])
+            .connect(sni, tcp)
+            .await
+            .expect("idle preconnect TLS handshake should succeed");
+        let _ = tls.shutdown().await;
+    }
+
     // 4. Plaintext HTTP port-80 CONNECT Block -> logs real `GET /track?p=1` locally, 0 response bytes.
     {
         let mut tcp = TcpStream::connect(proxy.local_addr()).await.unwrap();
@@ -3613,11 +3638,14 @@ async fn whole_host_block_inspects_real_h1_h2_and_plain_http_locally_with_zero_u
             .any(|e| e.method == "GET" && e.path == "/v2/beta?q=2" && e.protocol == "HTTP/2"),
         "expected H2 GET /v2/beta?q=2 in blocked exchanges: {blocked:?}"
     );
-    assert!(
-        blocked
-            .iter()
-            .any(|e| e.method == "CONNECT" && e.path == "/" && e.host == "blocked-sec.test"),
-        "expected CONNECT / fallback for pinned client in blocked exchanges: {blocked:?}"
+    let connect_fallbacks: Vec<_> = blocked
+        .iter()
+        .filter(|e| e.method == "CONNECT" && e.path == "/" && e.host == "blocked-sec.test")
+        .collect();
+    assert_eq!(
+        connect_fallbacks.len(),
+        1,
+        "only the pinned TLS failure should fall back to CONNECT / (idle preconnect must not): {blocked:?}"
     );
     assert!(
         blocked

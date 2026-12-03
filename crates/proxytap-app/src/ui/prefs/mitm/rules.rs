@@ -26,6 +26,7 @@ use super::super::super::theme::{
     danger_color, elevated_card_bg, section_card_bg, segmented_active_bg, segmented_track_bg,
     soft_border, soft_pill_bg, success_color, warning_color,
 };
+use super::super::super::tooltip::HoverTooltipExt;
 use super::super::super::window_shell::restore_window_focus;
 use super::super::PrefsView;
 use super::super::widgets::{count_chip, field_label, hit_badge, soft_badge, toolbar_icon_btn};
@@ -328,14 +329,17 @@ impl PrefsView {
                                             .text_color(theme.muted_foreground)
                                             .child(format!("#{}", idx + 1)),
                                     )
-                                    .child(
+                                    .child({
+                                        let rule_title = rule.display_name(lang);
                                         div()
+                                            .id(("mitm-rule-name-tip", idx))
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.foreground)
                                             .truncate()
-                                            .child(rule.display_name(lang)),
-                                    )
+                                            .full_text_tooltip(rule_title.clone(), false)
+                                            .child(rule_title)
+                                    })
                                     .when(hit, |el| {
                                         el.child(hit_badge(t!(lang, "common.hit"), amber))
                                     }),
@@ -367,11 +371,13 @@ impl PrefsView {
                     )
                     .child(
                         div()
+                            .id(("mitm-rule-summary-tip", idx))
                             .pl_6()
                             .font_family("Menlo")
                             .text_size(px(11.))
                             .text_color(theme.muted_foreground)
                             .truncate()
+                            .full_text_tooltip(summary_line.clone(), true)
                             .child(summary_line),
                     )
                     .into_any_element(),
@@ -428,11 +434,16 @@ impl PrefsView {
                                 )
                                 .child(
                                     div()
+                                        .id("mitm-ca-untrusted-banner-tip")
                                         .flex_1()
                                         .min_w(px(0.))
                                         .text_xs()
                                         .text_color(theme.foreground)
                                         .truncate()
+                                        .full_text_tooltip(
+                                            t!(lang, "prefs.mitm.banner.ca_untrusted"),
+                                            false,
+                                        )
                                         .child(t!(lang, "prefs.mitm.banner.ca_untrusted")),
                                 ),
                         )
@@ -490,8 +501,10 @@ impl PrefsView {
                                     .gap_2()
                                     .child(
                                         div()
+                                            .id("mitm-search-input-tip")
                                             .flex_1()
                                             .min_w(px(0.))
+                                            .input_value_tooltip(&self.mitm.search_input, false)
                                             .child(Input::new(&self.mitm.search_input).small()),
                                     )
                                     .child(
@@ -708,8 +721,10 @@ impl PrefsView {
                             )
                             .child(
                                 div()
+                                    .id("mitm-rule-name-input-tip")
                                     .flex_1()
                                     .min_w(px(120.))
+                                    .input_value_tooltip(&self.mitm.rule_name_input, false)
                                     .child(Input::new(&self.mitm.rule_name_input).small()),
                             ),
                     )
@@ -1035,6 +1050,7 @@ impl PrefsView {
     ) -> AnyElement {
         let is_dark = theme.is_dark();
         let red = danger_color(is_dark);
+        let amber = warning_color(is_dark);
 
         let uid_cb = ur.id.clone();
         let uid_toggle = ur.id.clone();
@@ -1042,9 +1058,12 @@ impl PrefsView {
         let uid_down = ur.id.clone();
         let uid_del = ur.id.clone();
         let uid_act_rw = ur.id.clone();
+        let uid_act_ret = ur.id.clone();
         let uid_act_blk = ur.id.clone();
 
         let is_block = ur.action == UrlRuleAction::Block;
+        let is_return = !is_block && ur.stop_after_match;
+        let is_rewrite_continue = !is_block && !ur.stop_after_match;
         let can_up = u_idx > 0;
         let can_down = u_idx + 1 < total_urls;
         let can_del = total_urls > 1;
@@ -1052,6 +1071,15 @@ impl PrefsView {
 
         let status_pill = if is_block {
             soft_badge(t!(lang, "prefs.mitm.rules.block_badge").to_string(), red)
+        } else if is_return {
+            if rw_count > 0 {
+                soft_badge(
+                    tf!(lang, "prefs.mitm.rules.rw_return_badge", count = rw_count),
+                    amber,
+                )
+            } else {
+                soft_badge(t!(lang, "prefs.mitm.rules.return_badge").to_string(), amber)
+            }
         } else if rw_count > 0 {
             soft_badge(
                 tf!(lang, "prefs.mitm.rules.rw_badge", count = rw_count),
@@ -1093,6 +1121,8 @@ impl PrefsView {
             .border_1()
             .border_color(if is_block && ur.enabled {
                 red.opacity(0.35)
+            } else if is_return && ur.enabled {
+                amber.opacity(0.35)
             } else {
                 soft_border(is_dark)
             })
@@ -1170,8 +1200,10 @@ impl PrefsView {
                                         .size(px(13.))
                                         .text_color(theme.muted_foreground),
                                     )
-                                    .child(
+                                    .child({
+                                        let formatted_url = ur.formatted_url();
                                         div()
+                                            .id(("mitm-url-title-tip", u_idx))
                                             .flex_1()
                                             .min_w(px(0.))
                                             .font_family("Menlo")
@@ -1187,8 +1219,9 @@ impl PrefsView {
                                                 },
                                             )
                                             .truncate()
-                                            .child(ur.formatted_url()),
-                                    ),
+                                            .full_text_tooltip(formatted_url.clone(), true)
+                                            .child(formatted_url)
+                                    }),
                             ),
                     )
                     .child(
@@ -1440,18 +1473,22 @@ impl PrefsView {
                                                 )
                                                 .child(
                                                     div()
+                                                        .id(("mitm-url-host-tip", u_idx))
                                                         .flex_1()
                                                         .min_w(px(150.))
                                                         .font_family("Menlo")
+                                                        .input_value_tooltip(&url_inputs.host, true)
                                                         .child(
                                                             Input::new(&url_inputs.host).small(),
                                                         ),
                                                 )
                                                 .child(
                                                     div()
+                                                        .id(("mitm-url-path-tip", u_idx))
                                                         .flex_1()
                                                         .min_w(px(150.))
                                                         .font_family("Menlo")
+                                                        .input_value_tooltip(&url_inputs.path, true)
                                                         .child(
                                                             Input::new(&url_inputs.path).small(),
                                                         ),
@@ -1462,7 +1499,7 @@ impl PrefsView {
                                     el.child(div().text_size(px(11.)).text_color(red).child(msg))
                                 }),
                         )
-                        // Hit Action Row (Rewrite vs Block — HoverCards on buttons, zero standalone red box!)
+                        // Hit Action Row (Rewrite & Continue | Rewrite & RETURN | Block)
                         .child(
                             div()
                                 .flex()
@@ -1491,15 +1528,15 @@ impl PrefsView {
                                                 .px_2p5()
                                                 .py_1()
                                                 .rounded(px(6.))
-                                                .bg(if !is_block {
+                                                .bg(if is_rewrite_continue {
                                                     segmented_active_bg(is_dark)
                                                 } else {
                                                     gpui_kit::transparent_black()
                                                 })
-                                                .when(!is_block, |el| el.shadow_xs())
+                                                .when(is_rewrite_continue, |el| el.shadow_xs())
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .text_color(if !is_block {
+                                                .text_color(if is_rewrite_continue {
                                                     theme.primary
                                                 } else {
                                                     theme.muted_foreground
@@ -1514,6 +1551,7 @@ impl PrefsView {
                                                                 .find(|x| x.id == uid_act_rw)
                                                         {
                                                             u.action = UrlRuleAction::Rewrite;
+                                                            u.stop_after_match = false;
                                                             cx.notify();
                                                         }
                                                     },
@@ -1521,6 +1559,50 @@ impl PrefsView {
                                                 .child(t!(
                                                     lang,
                                                     "prefs.mitm.rules.hit_action_rewrite"
+                                                )),
+                                            theme,
+                                        ))
+                                        .child(wrap_with_hover_hint(
+                                            ("mitm-uact-ret-hover", u_idx),
+                                            Anchor::TopRight,
+                                            t!(lang, "prefs.mitm.rules.hit_action_return_hover"),
+                                            div()
+                                                .id(("mitm-uact-ret", u_idx))
+                                                .cursor_pointer()
+                                                .px_2p5()
+                                                .py_1()
+                                                .rounded(px(6.))
+                                                .bg(if is_return {
+                                                    amber.opacity(0.18)
+                                                } else {
+                                                    gpui_kit::transparent_black()
+                                                })
+                                                .when(is_return, |el| el.shadow_xs())
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if is_return {
+                                                    amber
+                                                } else {
+                                                    theme.muted_foreground
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _, _window, cx| {
+                                                        if let Some(r) =
+                                                            this.selected_mitm_rule_mut()
+                                                            && let Some(u) = r
+                                                                .url_rules
+                                                                .iter_mut()
+                                                                .find(|x| x.id == uid_act_ret)
+                                                        {
+                                                            u.action = UrlRuleAction::Rewrite;
+                                                            u.stop_after_match = true;
+                                                            cx.notify();
+                                                        }
+                                                    },
+                                                ))
+                                                .child(t!(
+                                                    lang,
+                                                    "prefs.mitm.rules.hit_action_return"
                                                 )),
                                             theme,
                                         ))
@@ -1557,6 +1639,7 @@ impl PrefsView {
                                                                 .find(|x| x.id == uid_act_blk)
                                                         {
                                                             u.action = UrlRuleAction::Block;
+                                                            u.stop_after_match = false;
                                                             cx.notify();
                                                         }
                                                     },
@@ -1957,9 +2040,16 @@ impl PrefsView {
                                         )
                                         .child(
                                             div()
+                                                .id((
+                                                    SharedString::from(format!(
+                                                        "mitm-hdr-name-tip-{u_idx}-{target_tag}"
+                                                    )),
+                                                    row_idx,
+                                                ))
                                                 .w(px(148.))
                                                 .flex_shrink_0()
                                                 .font_family("Menlo")
+                                                .input_value_tooltip(&inputs.name, true)
                                                 .child(Input::new(&inputs.name).small()),
                                         )
                                         .child(if is_del {
@@ -1981,9 +2071,16 @@ impl PrefsView {
                                                 .into_any_element()
                                         } else {
                                             div()
+                                                .id((
+                                                    SharedString::from(format!(
+                                                        "mitm-hdr-val-tip-{u_idx}-{target_tag}"
+                                                    )),
+                                                    row_idx,
+                                                ))
                                                 .flex_1()
                                                 .min_w(px(140.))
                                                 .font_family("Menlo")
+                                                .input_value_tooltip(&inputs.value, true)
                                                 .child(Input::new(&inputs.value).small())
                                                 .into_any_element()
                                         })
@@ -2254,9 +2351,16 @@ impl PrefsView {
                                         // JSON Path Input
                                         .child(
                                             div()
+                                                .id((
+                                                    SharedString::from(format!(
+                                                        "mitm-json-path-tip-{u_idx}-{target_tag}"
+                                                    )),
+                                                    row_idx,
+                                                ))
                                                 .flex_1()
                                                 .min_w(px(150.))
                                                 .font_family("Menlo")
+                                                .input_value_tooltip(&inputs.path, true)
                                                 .child(Input::new(&inputs.path).small()),
                                         )
                                         // Raw Value Input (NO type-guess badge — coerced at runtime!)
@@ -2279,9 +2383,16 @@ impl PrefsView {
                                                 .into_any_element()
                                         } else {
                                             div()
+                                                .id((
+                                                    SharedString::from(format!(
+                                                        "mitm-json-val-tip-{u_idx}-{target_tag}"
+                                                    )),
+                                                    row_idx,
+                                                ))
                                                 .flex_1()
                                                 .min_w(px(150.))
                                                 .font_family("Menlo")
+                                                .input_value_tooltip(&inputs.value, true)
                                                 .child(Input::new(&inputs.value).small())
                                                 .into_any_element()
                                         })

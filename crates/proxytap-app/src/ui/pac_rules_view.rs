@@ -19,6 +19,7 @@ use crate::platform::{show_hud_toast, write_clipboard};
 
 use super::i18n::format_controller_error;
 use super::theme::{active_tab_bg, hover_tab_bg};
+use super::tooltip::HoverTooltipExt;
 use super::window_shell::close_window_deferred;
 use super::{NoticeCallback, SharedController};
 
@@ -352,23 +353,30 @@ impl TableDelegate for PacTableDelegate {
                     .into_any_element()
             }
             2 => div()
+                .id(("pac-tbl-domain-tip", row_ix))
                 .w_full()
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .font_family("Menlo")
                 .text_xs()
                 .text_color(theme.foreground)
+                .full_text_tooltip(entry.domain.clone(), true)
                 .child(entry.domain.clone())
                 .into_any_element(),
-            3 => div()
-                .w_full()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .font_family("Menlo")
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(entry.expression())
-                .into_any_element(),
+            3 => {
+                let expr = entry.expression();
+                div()
+                    .id(("pac-tbl-expr-tip", row_ix))
+                    .w_full()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .font_family("Menlo")
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .full_text_tooltip(expr.clone(), true)
+                    .child(expr)
+                    .into_any_element()
+            }
             4 => {
                 let (label, bg, fg): (&str, Hsla, Hsla) = match entry.source {
                     PacRuleSource::User => (
@@ -899,7 +907,13 @@ impl PacRulesView {
                             .flex()
                             .items_center()
                             .gap_2p5()
-                            .child(div().flex_1().child(Input::new(&self.search_input)))
+                            .child(
+                                div()
+                                    .id("pac-search-input-tip")
+                                    .flex_1()
+                                    .input_value_tooltip(&self.search_input, false)
+                                    .child(Input::new(&self.search_input)),
+                            )
                             .child(
                                 div()
                                     .flex()
@@ -980,11 +994,13 @@ impl PacRulesView {
                     .gap_2()
                     .child(
                         div()
+                            .id("pac-footer-text-tip")
                             .flex_1()
                             .min_w(px(0.))
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .truncate()
+                            .full_text_tooltip(footer_text.clone(), false)
                             .child(footer_text),
                     )
                     .child(
@@ -1102,12 +1118,14 @@ impl PacRulesView {
                     .gap_2()
                     .child(
                         div()
+                            .id("pac-script-header-tip")
                             .flex_1()
                             .min_w(px(0.))
                             .text_xs()
                             .font_family("Menlo")
                             .text_color(theme.muted_foreground)
                             .truncate()
+                            .full_text_tooltip(header_text.clone(), true)
                             .child(header_text),
                     )
                     .child(

@@ -75,6 +75,11 @@ pub struct UrlRewriteRule {
     pub path: String,
     #[serde(default)]
     pub action: UrlRuleAction,
+    /// When `true` (`RETURN`), stop evaluating subsequent URL rules and lower cards immediately
+    /// after applying this rule. When `false` (default), `Rewrite` rules accumulate and continue
+    /// evaluating subsequent matching rules. (`Block` is always terminal regardless of this flag.)
+    #[serde(default)]
+    pub stop_after_match: bool,
     #[serde(default)]
     pub header_rewrites: Vec<HeaderRewriteAction>,
     #[serde(default)]
@@ -90,6 +95,7 @@ impl Default for UrlRewriteRule {
             host: "*".to_string(),
             path: "*".to_string(),
             action: UrlRuleAction::Rewrite,
+            stop_after_match: false,
             header_rewrites: Vec::new(),
             json_rewrites: Vec::new(),
         }
@@ -97,6 +103,9 @@ impl Default for UrlRewriteRule {
 }
 
 impl UrlRewriteRule {
+    pub fn is_terminal(&self) -> bool {
+        self.action == UrlRuleAction::Block || self.stop_after_match
+    }
     pub fn is_all_paths(&self) -> bool {
         let p = self.path.trim();
         p == "*" || p == "/*"
@@ -200,6 +209,8 @@ impl MitmRule {
             MitmRuleAction::Decrypt => UrlScheme::Any,
         };
         let multi_host = hosts.len() > 1;
+        let stop_after_match =
+            self.action == MitmRuleAction::Bypass && self.header_rewrites.is_empty();
         let migrated = hosts
             .into_iter()
             .enumerate()
@@ -210,6 +221,7 @@ impl MitmRule {
                 host,
                 path: "*".to_string(),
                 action: UrlRuleAction::Rewrite,
+                stop_after_match,
                 header_rewrites: self
                     .header_rewrites
                     .iter()
@@ -313,6 +325,7 @@ impl MitmConfig {
                         host: (*host).to_string(),
                         path: "*".to_string(),
                         action: UrlRuleAction::Rewrite,
+                        stop_after_match: true,
                         header_rewrites: Vec::new(),
                         json_rewrites: Vec::new(),
                     })
@@ -333,6 +346,7 @@ impl MitmConfig {
                     host: "*".to_string(),
                     path: "*".to_string(),
                     action: UrlRuleAction::Rewrite,
+                    stop_after_match: false,
                     header_rewrites: Vec::new(),
                     json_rewrites: Vec::new(),
                 }],

@@ -4,6 +4,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::super::theme::{elevated_card_bg, soft_border, soft_pill_bg};
+use super::super::tooltip::HoverTooltipExt;
 
 pub(super) fn aligned_row(
     label: &'static str,
@@ -114,6 +115,8 @@ pub(super) fn summary_card(
     is_dark: bool,
     theme: &gpui_kit::component::Theme,
 ) -> Div {
+    let val: SharedString = value.into();
+    let val_tip = val.to_string();
     div()
         .flex_1()
         .min_w(px(0.))
@@ -133,12 +136,14 @@ pub(super) fn summary_card(
         )
         .child(
             div()
+                .id(SharedString::from(format!("summary-card-val-{label}")))
                 .font_family("Menlo")
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
                 .truncate()
-                .child(value.into()),
+                .full_text_tooltip(val_tip, true)
+                .child(val),
         )
 }
 

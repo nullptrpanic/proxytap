@@ -8,6 +8,7 @@ use proxytap_transparent::{
 use proxytap_tray::config::AppLanguage;
 
 use super::theme::{elevated_card_bg, soft_border, soft_pill_bg};
+use super::tooltip::HoverTooltipExt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TagKind {
@@ -201,6 +202,7 @@ pub fn render_tag_input_box<V: 'static>(
             theme.danger
         };
 
+        let tok_id = SharedString::from(format!("{id_prefix}-tok-{idx}"));
         let mut card = div()
             .h(px(24.))
             .pl_2()
@@ -214,9 +216,11 @@ pub fn render_tag_input_box<V: 'static>(
             .gap_1p5()
             .child(
                 div()
+                    .id(tok_id)
                     .font_family("Menlo")
                     .text_size(px(11.5))
                     .text_color(text_col)
+                    .full_text_tooltip(tok.clone(), true)
                     .child(tok.clone()),
             );
 
@@ -252,8 +256,10 @@ pub fn render_tag_input_box<V: 'static>(
     // Inline borderless compact input right inside the chip box
     chip_elements.push(
         div()
+            .id(SharedString::from(format!("{id_prefix}-input-tip")))
             .flex_1()
             .min_w(px(160.))
+            .input_value_tooltip(input_state, true)
             .child(
                 Input::new(input_state)
                     .small()

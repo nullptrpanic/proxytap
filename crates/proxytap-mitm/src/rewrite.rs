@@ -211,7 +211,7 @@ pub fn validate_header_action(action: &HeaderRewriteAction) -> Result<(), Header
     Ok(())
 }
 
-/// Unified policy plan evaluated for a single HTTP/HTTPS request (Block OR Header + JSON rewrites).
+/// Unified policy plan evaluated for a single HTTP/HTTPS request (Block OR accumulated Header + JSON rewrites).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HttpRequestPolicy {
     pub matched_rule_index: Option<usize>,
@@ -219,8 +219,10 @@ pub struct HttpRequestPolicy {
     pub matched_rule_name: Option<String>,
     pub matched_url_rule_id: Option<String>,
     pub matched_url_rule_pattern: Option<String>,
-    /// True when the first matching URL rule is `Block` (drop connection immediately; all rewrites ignored).
+    /// True when a matching `Block` URL rule terminated evaluation (drop immediately; all rewrites ignored).
     pub blocked: bool,
+    /// True when a matching `Rewrite` URL rule with `stop_after_match = true` (`RETURN`) stopped evaluation early.
+    pub stopped_early: bool,
     pub request_ops: Vec<HeaderRewriteAction>,
     pub response_ops: Vec<HeaderRewriteAction>,
     pub request_json_ops: Vec<JsonBodyRewriteAction>,
@@ -248,13 +250,18 @@ impl HttpRequestPolicy {
 /// Legacy type alias kept for callers expecting `HeaderRewritePlan`.
 pub type HeaderRewritePlan = HttpRequestPolicy;
 
-/// Evaluates which URL rule policy (Block or Header + JSON Body rewrites) applies to an
-/// HTTP/HTTPS request (cards top-to-bottom, URL rules inside each card top-to-bottom; first match wins).
+/// Evaluates which URL rule policy (Block or accumulated Header + JSON Body rewrites) applies to
+/// an HTTP/HTTPS request (cards top-to-bottom, URL rules inside each card top-to-bottom):
 ///
-/// - For `https://`: a `Bypass` card matching the host terminates evaluation immediately (returning
-///   an empty pass-through policy so lower cards cannot override an explicit HTTPS bypass).
+/// - `Block`: terminal — discards any earlier accumulated rewrites and drops immediately.
+/// - `Rewrite` (`stop_after_match == false`): accumulates Header & JSON Body rewrites in order
+///   and continues evaluating subsequent matching URL rules and lower enabled cards.
+/// - `Rewrite` (`stop_after_match == true`, i.e. `RETURN`): applies this rule's rewrites (if any)
+///   and terminates evaluation immediately so no lower rules or cards execute.
+/// - For `https://`: a `Bypass` card matching the host terminates evaluation immediately (leaving
+///   any higher-priority `Decrypt` rewrites intact and preventing lower cards from executing).
 /// - For `http://`: `Bypass` cards STILL evaluate their enabled `http` / `*` URL rules, enabling
-///   plaintext HTTP rewrites & blocks even while HTTPS is skipped or global MITM is disabled.
+///   plaintext HTTP rewrites, `RETURN`, and blocks even while HTTPS is skipped or MITM is off.
 pub fn evaluate_request_policy(
     config: &MitmConfig,
     flow: &MitmFlowContext,
@@ -266,14 +273,8 @@ pub fn evaluate_request_policy(
 }
 
 /// Evaluates an HTTP/HTTPS request policy AND indicates (`needs_ip_resolution == true`) when
-/// `flow.remote_ip` is currently `None` while at least one higher-priority (or unreached) enabled
-/// rule matching `(apps, scheme, path)` depends on an IP/CIDR/IP-range pattern.
-///
-/// Callers in pre-dial plaintext HTTP paths use this flag to:
-/// 1. Avoid prematurely applying a lower-priority domain `Block` rule when an earlier IP/CIDR
-///    allow/rewrite rule might match once DNS resolves; and
-/// 2. Resolve DNS before TCP `connect()` when an enabled IP/CIDR `Block` rule could drop the flow
-///    with zero TCP SYN packets sent upstream.
+/// `flow.remote_ip` is currently `None` while at least one unreached/skipped enabled rule matching
+/// `(apps, scheme, path)` depends on an IP/CIDR/IP-range pattern before evaluation terminates.
 pub fn evaluate_request_policy_pre_resolve(
     config: &MitmConfig,
     flow: &MitmFlowContext,
@@ -291,7 +292,11 @@ pub fn evaluate_request_policy_pre_resolve(
     let unresolved_ip = flow.remote_ip.is_none();
     let mut saw_unresolved_ip_rule = false;
 
-    for (index, rule) in config.rules.iter().enumerate() {
+    let mut acc = HttpRequestPolicy::default();
+    let mut matched_card_names: Vec<String> = Vec::new();
+    let mut matched_url_patterns: Vec<String> = Vec::new();
+
+    'cards: for (index, rule) in config.rules.iter().enumerate() {
         if !rule.enabled || !card_apps_match(rule, flow) {
             continue;
         }
@@ -301,7 +306,7 @@ pub fn evaluate_request_policy_pre_resolve(
                 .iter()
                 .any(|u| u.enabled && url_rule_host_matches(u, flow))
             {
-                return (HttpRequestPolicy::default(), saw_unresolved_ip_rule);
+                break 'cards;
             }
             if unresolved_ip
                 && url_rules
@@ -343,8 +348,7 @@ pub fn evaluate_request_policy_pre_resolve(
                 );
             }
 
-            let mut request_ops = Vec::new();
-            let mut response_ops = Vec::new();
+            let mut added_any = false;
             for action in &url_rule.header_rewrites {
                 if !action.is_active_and_valid() {
                     continue;
@@ -358,13 +362,12 @@ pub fn evaluate_request_policy_pre_resolve(
                     value: action.value.clone(),
                 };
                 match normalized.target {
-                    HeaderRewriteTarget::Request => request_ops.push(normalized),
-                    HeaderRewriteTarget::Response => response_ops.push(normalized),
+                    HeaderRewriteTarget::Request => acc.request_ops.push(normalized),
+                    HeaderRewriteTarget::Response => acc.response_ops.push(normalized),
                 }
+                added_any = true;
             }
 
-            let mut request_json_ops = Vec::new();
-            let mut response_json_ops = Vec::new();
             for action in &url_rule.json_rewrites {
                 if !action.is_active_and_valid() {
                     continue;
@@ -378,38 +381,50 @@ pub fn evaluate_request_policy_pre_resolve(
                     value: action.value.clone(),
                 };
                 match normalized.target {
-                    HeaderRewriteTarget::Request => request_json_ops.push(normalized),
-                    HeaderRewriteTarget::Response => response_json_ops.push(normalized),
+                    HeaderRewriteTarget::Request => acc.request_json_ops.push(normalized),
+                    HeaderRewriteTarget::Response => acc.response_json_ops.push(normalized),
+                }
+                added_any = true;
+            }
+
+            if added_any || url_rule.stop_after_match {
+                if acc.matched_rule_index.is_none() {
+                    acc.matched_rule_index = Some(index);
+                    acc.matched_rule_id = Some(rule.id.clone());
+                    acc.matched_url_rule_id = Some(url_rule.id.clone());
+                }
+                if added_any {
+                    if !rule.name.is_empty() && !matched_card_names.contains(&rule.name) {
+                        matched_card_names.push(rule.name.clone());
+                    }
+                    let pat = url_rule.formatted_url();
+                    if !matched_url_patterns.contains(&pat) {
+                        matched_url_patterns.push(pat);
+                    }
                 }
             }
 
-            if request_ops.is_empty()
-                && response_ops.is_empty()
-                && request_json_ops.is_empty()
-                && response_json_ops.is_empty()
-            {
-                return (HttpRequestPolicy::default(), saw_unresolved_ip_rule);
+            if url_rule.stop_after_match {
+                acc.stopped_early = true;
+                if matched_card_names.is_empty() && !rule.name.is_empty() {
+                    matched_card_names.push(rule.name.clone());
+                }
+                if matched_url_patterns.is_empty() {
+                    matched_url_patterns.push(url_rule.formatted_url());
+                }
+                break 'cards;
             }
-
-            return (
-                HttpRequestPolicy {
-                    matched_rule_index: Some(index),
-                    matched_rule_id: Some(rule.id.clone()),
-                    matched_rule_name: Some(rule.name.clone()),
-                    matched_url_rule_id: Some(url_rule.id.clone()),
-                    matched_url_rule_pattern: Some(url_rule.formatted_url()),
-                    blocked: false,
-                    request_ops,
-                    response_ops,
-                    request_json_ops,
-                    response_json_ops,
-                },
-                saw_unresolved_ip_rule,
-            );
         }
     }
 
-    (HttpRequestPolicy::default(), saw_unresolved_ip_rule)
+    if !matched_card_names.is_empty() {
+        acc.matched_rule_name = Some(matched_card_names.join(" + "));
+    }
+    if !matched_url_patterns.is_empty() {
+        acc.matched_url_rule_pattern = Some(matched_url_patterns.join(" + "));
+    }
+
+    (acc, saw_unresolved_ip_rule)
 }
 
 /// Legacy host-only rewrite evaluation wrapper (defaults to `http` + `/`).
@@ -450,7 +465,7 @@ pub fn evaluate_pac_http_rewrite_host(config: &MitmConfig, host: &str) -> bool {
             if u.has_enabled_active_action() {
                 return true;
             }
-            if u.is_all_paths() {
+            if u.is_all_paths() && u.stop_after_match {
                 return false;
             }
         }
@@ -655,10 +670,10 @@ mod tests {
             ..MitmConfig::default()
         };
 
-        // First match wins: Apple hits r1 (0 rewrites) and does NOT fall through to r3 (*).
+        // Apple hits r1 (Bypass -> stop_after_match=true) and does NOT fall through to r3 (*).
         assert!(!evaluate_pac_http_rewrite_host(&cfg, "id.apple.com"));
 
-        // Lark hits r2 even though MITM is disabled!
+        // Lark hits r2 even though MITM is disabled, and accumulates r3 (*) below it!
         let lark_plan = evaluate_header_rewrite(
             &cfg,
             &MitmFlowContext {
@@ -668,9 +683,11 @@ mod tests {
             0,
         );
         assert_eq!(lark_plan.matched_rule_id.as_deref(), Some("r2"));
-        assert_eq!(lark_plan.request_ops.len(), 1);
+        assert_eq!(lark_plan.request_ops.len(), 2);
         assert_eq!(lark_plan.request_ops[0].name, "X-Debug");
         assert_eq!(lark_plan.request_ops[0].value, "Canary");
+        assert_eq!(lark_plan.request_ops[1].name, "X-Global");
+        assert_eq!(lark_plan.request_ops[1].value, "1");
         assert_eq!(lark_plan.response_ops.len(), 1);
         assert_eq!(lark_plan.response_ops[0].op, HeaderRewriteOp::Append);
 
@@ -785,6 +802,7 @@ mod tests {
                             host: "*.baidu.com".to_string(),
                             path: "/track/*".to_string(),
                             action: UrlRuleAction::Block,
+                            stop_after_match: false,
                             // Residual rewrite ops must be ignored when action == Block
                             header_rewrites: vec![sample_action(
                                 "h-ignored",
@@ -809,6 +827,7 @@ mod tests {
                             host: "api.baidu.com".to_string(),
                             path: "/v1/*".to_string(),
                             action: UrlRuleAction::Rewrite,
+                            stop_after_match: false,
                             header_rewrites: vec![sample_action(
                                 "h1",
                                 HeaderRewriteTarget::Request,
@@ -850,6 +869,7 @@ mod tests {
                             host: "api.baidu.com".to_string(),
                             path: "/".to_string(),
                             action: UrlRuleAction::Rewrite,
+                            stop_after_match: false,
                             header_rewrites: vec![sample_action(
                                 "h-root",
                                 HeaderRewriteTarget::Response,
@@ -874,6 +894,7 @@ mod tests {
                         host: "*.apple.com".to_string(),
                         path: "/config*".to_string(),
                         action: UrlRuleAction::Rewrite,
+                        stop_after_match: false,
                         header_rewrites: vec![sample_action(
                             "h-apple",
                             HeaderRewriteTarget::Request,
@@ -968,7 +989,7 @@ mod tests {
         assert_eq!(eff.len(), 2);
         assert_ne!(eff[0].header_rewrites[0].id, eff[1].header_rewrites[0].id);
 
-        // 8. Pre-resolve IP deferral: earlier CIDR allow/rewrite prevents premature domain Block.
+        // 8. Pre-resolve IP deferral: earlier CIDR RETURN prevents premature domain Block.
         let cidr_first_cfg = MitmConfig {
             enabled: true,
             rules: vec![
@@ -984,6 +1005,7 @@ mod tests {
                         host: "10.0.0.0/8".to_string(),
                         path: "*".to_string(),
                         action: UrlRuleAction::Rewrite,
+                        stop_after_match: true,
                         header_rewrites: vec![sample_action(
                             "h-lan",
                             HeaderRewriteTarget::Request,
@@ -1024,7 +1046,7 @@ mod tests {
         assert!(pre_pol.blocked);
         assert!(
             needs_ip,
-            "earlier CIDR rule must defer pre-dial domain Block until IP is resolved"
+            "earlier CIDR RETURN rule must defer pre-dial domain Block until IP is resolved"
         );
         let resolved_lan = MitmFlowContext {
             hostname: Some("api.corp.internal".to_string()),
@@ -1033,6 +1055,195 @@ mod tests {
         };
         let post_pol = evaluate_request_policy(&cidr_first_cfg, &resolved_lan, "http", "/", 0);
         assert!(!post_pol.blocked);
+        assert!(post_pol.stopped_early);
         assert_eq!(post_pol.matched_url_rule_id.as_deref(), Some("u-cidr"));
+    }
+
+    #[test]
+    fn rewrite_accumulates_across_rules_block_terminates_and_return_stops_subsequent_rules() {
+        use crate::json_rewrite::{JsonBodyRewriteAction, JsonRewriteOp};
+        use crate::matcher::evaluate_connect_host_block;
+        use crate::model::{UrlRewriteRule, UrlRuleAction, UrlScheme};
+
+        let cfg = MitmConfig {
+            enabled: true,
+            rules: vec![MitmRule {
+                id: "c-chain".to_string(),
+                name: "Chain Suite".to_string(),
+                enabled: true,
+                action: MitmRuleAction::Decrypt,
+                url_rules: vec![
+                    // 1. Specific path RETURN (empty rewrite = whitelist shield)
+                    UrlRewriteRule {
+                        id: "u-allow-health".to_string(),
+                        enabled: true,
+                        scheme: UrlScheme::Https,
+                        host: "sec.larkoffice.com".to_string(),
+                        path: "/health*".to_string(),
+                        action: UrlRuleAction::Rewrite,
+                        stop_after_match: true,
+                        header_rewrites: Vec::new(),
+                        json_rewrites: Vec::new(),
+                    },
+                    // 2. Rewrite & continue (accumulates with #4)
+                    UrlRewriteRule {
+                        id: "u-rw-specific".to_string(),
+                        enabled: true,
+                        scheme: UrlScheme::Any,
+                        host: "*.larkoffice.com".to_string(),
+                        path: "/api/*".to_string(),
+                        action: UrlRuleAction::Rewrite,
+                        stop_after_match: false,
+                        header_rewrites: vec![sample_action(
+                            "h-spec",
+                            HeaderRewriteTarget::Request,
+                            HeaderRewriteOp::Set,
+                            "X-Specific",
+                            "1",
+                        )],
+                        json_rewrites: vec![JsonBodyRewriteAction {
+                            id: "j-spec".to_string(),
+                            enabled: true,
+                            target: HeaderRewriteTarget::Request,
+                            op: JsonRewriteOp::Edit,
+                            path: "a".to_string(),
+                            value: "1".to_string(),
+                        }],
+                    },
+                    // 3. Rewrite & RETURN (applies #2 + #3, skips #4 and #5!)
+                    UrlRewriteRule {
+                        id: "u-rw-return".to_string(),
+                        enabled: true,
+                        scheme: UrlScheme::Https,
+                        host: "vip.larkoffice.com".to_string(),
+                        path: "*".to_string(),
+                        action: UrlRuleAction::Rewrite,
+                        stop_after_match: true,
+                        header_rewrites: vec![sample_action(
+                            "h-vip",
+                            HeaderRewriteTarget::Request,
+                            HeaderRewriteOp::Set,
+                            "X-Vip",
+                            "yes",
+                        )],
+                        json_rewrites: Vec::new(),
+                    },
+                    // 4. Broad wildcard Rewrite & continue
+                    UrlRewriteRule {
+                        id: "u-rw-broad".to_string(),
+                        enabled: true,
+                        scheme: UrlScheme::Any,
+                        host: "*.larkoffice.com".to_string(),
+                        path: "*".to_string(),
+                        action: UrlRuleAction::Rewrite,
+                        stop_after_match: false,
+                        header_rewrites: vec![sample_action(
+                            "h-broad",
+                            HeaderRewriteTarget::Request,
+                            HeaderRewriteOp::Set,
+                            "X-Broad",
+                            "2",
+                        )],
+                        json_rewrites: vec![JsonBodyRewriteAction {
+                            id: "j-broad".to_string(),
+                            enabled: true,
+                            target: HeaderRewriteTarget::Response,
+                            op: JsonRewriteOp::Edit,
+                            path: "b".to_string(),
+                            value: "2".to_string(),
+                        }],
+                    },
+                    // 5. Block rule BELOW broad Rewrite: still blocks non-RETURN hosts!
+                    UrlRewriteRule {
+                        id: "u-block-sec".to_string(),
+                        enabled: true,
+                        scheme: UrlScheme::Https,
+                        host: "sec.larkoffice.com".to_string(),
+                        path: "*".to_string(),
+                        action: UrlRuleAction::Block,
+                        stop_after_match: false,
+                        header_rewrites: Vec::new(),
+                        json_rewrites: Vec::new(),
+                    },
+                    // 6. Another whole-host Block below non-RETURN rewrites (no earlier RETURN!)
+                    UrlRewriteRule {
+                        id: "u-block-bad".to_string(),
+                        enabled: true,
+                        scheme: UrlScheme::Https,
+                        host: "bad.larkoffice.com".to_string(),
+                        path: "*".to_string(),
+                        action: UrlRuleAction::Block,
+                        stop_after_match: false,
+                        header_rewrites: Vec::new(),
+                        json_rewrites: Vec::new(),
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..MitmConfig::default()
+        };
+
+        // Case A: open.larkoffice.com/api/v1 accumulates #2 AND #4 in order!
+        let open_flow = MitmFlowContext {
+            hostname: Some("open.larkoffice.com".to_string()),
+            ..Default::default()
+        };
+        let open_pol = evaluate_request_policy(&cfg, &open_flow, "https", "/api/v1", 0);
+        assert!(!open_pol.blocked);
+        assert!(!open_pol.stopped_early);
+        assert_eq!(open_pol.request_ops.len(), 2);
+        assert_eq!(open_pol.request_ops[0].name, "X-Specific");
+        assert_eq!(open_pol.request_ops[1].name, "X-Broad");
+        assert_eq!(open_pol.request_json_ops.len(), 1);
+        assert_eq!(open_pol.response_json_ops.len(), 1);
+        assert_eq!(
+            open_pol.matched_url_rule_pattern.as_deref(),
+            Some("*://*.larkoffice.com/api/* + *://*.larkoffice.com/*")
+        );
+
+        // Case B: vip.larkoffice.com/api/v1 accumulates #2 + #3, then STOPS on RETURN (skips #4!)
+        let vip_flow = MitmFlowContext {
+            hostname: Some("vip.larkoffice.com".to_string()),
+            ..Default::default()
+        };
+        let vip_pol = evaluate_request_policy(&cfg, &vip_flow, "https", "/api/v1", 0);
+        assert!(!vip_pol.blocked);
+        assert!(vip_pol.stopped_early);
+        assert_eq!(vip_pol.request_ops.len(), 2);
+        assert_eq!(vip_pol.request_ops[0].name, "X-Specific");
+        assert_eq!(vip_pol.request_ops[1].name, "X-Vip");
+        assert!(vip_pol.response_json_ops.is_empty());
+
+        // Case C: sec.larkoffice.com/health hits #1 RETURN (whitelisted, skips #2/#4/#5 Block!)
+        let sec_flow = MitmFlowContext {
+            hostname: Some("sec.larkoffice.com".to_string()),
+            ..Default::default()
+        };
+        let sec_health = evaluate_request_policy(&cfg, &sec_flow, "https", "/healthz", 0);
+        assert!(!sec_health.blocked);
+        assert!(sec_health.stopped_early);
+        assert!(sec_health.is_empty());
+
+        // Case D: sec.larkoffice.com/api/report accumulates #2/#4 then hits #5 Block -> BLOCKED with 0 rewrites!
+        let sec_report = evaluate_request_policy(&cfg, &sec_flow, "https", "/api/report", 0);
+        assert!(sec_report.blocked);
+        assert!(sec_report.request_ops.is_empty());
+        assert!(sec_report.request_json_ops.is_empty());
+        assert_eq!(
+            sec_report.matched_url_rule_id.as_deref(),
+            Some("u-block-sec")
+        );
+
+        // Case E: Pre-dial host block:
+        // - `sec.larkoffice.com` has an earlier path-specific RETURN (#1) -> must NOT pre-dial block!
+        assert!(evaluate_connect_host_block(&cfg, &sec_flow, 0).is_none());
+        // - `bad.larkoffice.com` only has non-RETURN Rewrites (#2, #4) above #6 whole-host Block -> MUST pre-dial block!
+        let bad_flow = MitmFlowContext {
+            hostname: Some("bad.larkoffice.com".to_string()),
+            ..Default::default()
+        };
+        let bad_pre = evaluate_connect_host_block(&cfg, &bad_flow, 0)
+            .expect("non-RETURN rewrites above whole-host Block must not shadow pre-dial Block");
+        assert_eq!(bad_pre.rule_id, "u-block-bad");
     }
 }

@@ -28,6 +28,7 @@ use super::super::theme::{
     section_card_bg, segmented_active_bg, segmented_track_bg, soft_border, soft_pill_bg,
     success_color, warning_color,
 };
+use super::super::tooltip::HoverTooltipExt;
 use super::widgets::count_chip;
 use super::{PrefsTab, PrefsView, subscribe_tag_input};
 
@@ -1279,15 +1280,19 @@ impl PrefsView {
             )
             .child(
                 div()
+                    .id("tp-test-app-tip")
                     .w(px(148.))
                     .flex_shrink_0()
+                    .input_value_tooltip(&self.tp.test_app_input, false)
                     .child(Input::new(&self.tp.test_app_input).small()),
             )
             .child(
                 div()
+                    .id("tp-test-host-tip")
                     .w(px(184.))
                     .flex_shrink_0()
                     .font_family("Menlo")
+                    .input_value_tooltip(&self.tp.test_host_input, true)
                     .child(Input::new(&self.tp.test_host_input).small()),
             )
             .child(
@@ -1304,15 +1309,18 @@ impl PrefsView {
                     .gap_1p5()
                     .child(
                         div()
+                            .id("tp-test-hit-tip")
                             .flex_1()
                             .min_w(px(0.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
                             .truncate()
+                            .full_text_tooltip(hit_label.clone(), false)
                             .child(hit_label),
                     )
                     .child(
                         div()
+                            .id("tp-test-pill-tip")
                             .flex_shrink_0()
                             .max_w(px(240.))
                             .px_2()
@@ -1323,6 +1331,7 @@ impl PrefsView {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(pill_color)
                             .truncate()
+                            .full_text_tooltip(pill_text.clone(), false)
                             .child(pill_text),
                     )
                     .when(mitm_decrypt, |el| {
