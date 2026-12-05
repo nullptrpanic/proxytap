@@ -452,7 +452,7 @@ impl TrafficStore {
         self.http_exchanges.len()
     }
 
-    pub fn snapshot(&self, version: u64, recording: bool, dropped_events: u64) -> TrafficSnapshot {
+    fn build_tcp_groups(&self) -> (Vec<TcpGroupSnapshot>, usize, usize) {
         // Group visible TCP connections strictly by (group_addr, dest_port).
         let mut grouped: BTreeMap<(String, u16), Vec<TcpConnectionSnapshot>> = BTreeMap::new();
         let mut active_tcp_connections = 0usize;
@@ -523,6 +523,11 @@ impl TrafficStore {
                 b_ts.cmp(&a_ts)
             })
         });
+        (tcp_groups, active_tcp_connections, visible_tcp_connections)
+    }
+
+    pub fn snapshot(&self, version: u64, recording: bool, dropped_events: u64) -> TrafficSnapshot {
+        let (tcp_groups, active_tcp_connections, visible_tcp_connections) = self.build_tcp_groups();
 
         // Lightweight summary rows only (no bodies/headers/SSE/WS payload cloning during list refresh).
         let http_exchanges: Vec<HttpExchangeSummary> = self
@@ -546,6 +551,25 @@ impl TrafficStore {
             total_tcp_connections: visible_tcp_connections,
             max_http_exchanges: self.config.max_http_exchanges,
             max_body_bytes: self.config.max_body_bytes,
+            tcp_groups,
+            http_exchanges,
+        }
+    }
+
+    /// Captures all visible TCP groups and all full HTTP exchanges (with headers, bodies, and
+    /// stream events) in a single atomic read pass for ZIP export.
+    pub fn export_snapshot(&self, exported_at_ms: i64) -> crate::TrafficExportSnapshot {
+        let (tcp_groups, _, _) = self.build_tcp_groups();
+        let http_exchanges = self
+            .http_order
+            .iter()
+            .rev()
+            .filter_map(|id| self.http_exchanges.get(id).cloned())
+            .collect();
+        crate::TrafficExportSnapshot {
+            exported_at_ms,
+            total_sent_bytes: self.total_sent_bytes,
+            total_recv_bytes: self.total_recv_bytes,
             tcp_groups,
             http_exchanges,
         }

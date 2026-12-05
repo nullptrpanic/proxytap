@@ -12,8 +12,7 @@ use hyper::{Request, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
 use proxytap_logger::{LoggerEntry, warn};
 use proxytap_traffic::{
-    HttpAction, HttpKind, ProcessInfo, TrafficEvent, TrafficReporter, TrafficRoute, TrafficSource,
-    now_unix_ms,
+    HttpAction, HttpKind, TrafficEvent, TrafficReporter, TrafficRoute, TrafficSource, now_unix_ms,
 };
 use shadowsocks_service::local::context::ServiceContext;
 use shadowsocks_service::local::loadbalancing::PingBalancer;
@@ -21,7 +20,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::sync::CancellationToken;
 
 use crate::dns_resolve::RemoteDnsCache;
-use crate::process::resolve_local_tcp_process;
+use crate::process::{ResolvedLocalProcess, resolve_local_tcp_process_with_identities};
 use crate::traffic_tap::{ConnTelemetryGuard, MeteredTapStream};
 
 use super::body_rewrite::{MAX_JSON_REWRITE_BODY_BYTES, maybe_rewrite_json_body};
@@ -39,7 +38,7 @@ use super::telemetry_body::{
     has_content_encoding, headers_to_pairs, is_blocked_service_error, is_upgrade_request,
     strip_hop_by_hop_headers_preserving_upgrade,
 };
-use super::tls_mitm::LOCAL_PROCESS_RESOLVE_SEM;
+use super::tls_mitm::{LOCAL_PROCESS_RESOLVE_SEM, resolve_local_process_with_identities_async};
 use super::ws_bridge::bridge_upgraded_websocket;
 
 const MAX_PENDING_PROC_CONNS: usize = 64;
@@ -47,8 +46,129 @@ const MAX_PENDING_PROC_CONNS: usize = 64;
 pub(crate) enum PlainClientProcess {
     NotStarted,
     Pending(Vec<u64>),
-    Resolved(ProcessInfo),
+    Resolved(ResolvedLocalProcess),
     Unavailable,
+}
+
+async fn resolve_plain_app_identities(
+    tracker: &Arc<Mutex<PlainClientProcess>>,
+    peer_addr: SocketAddr,
+    local_port: u16,
+    mitm_runtime: Option<&Arc<MitmRuntime>>,
+    traffic_reporter: &TrafficReporter,
+) -> Vec<String> {
+    if !mitm_runtime.is_some_and(|rt| rt.has_enabled_app_filters()) {
+        return Vec::new();
+    }
+    if let Ok(guard) = tracker.lock() {
+        match &*guard {
+            PlainClientProcess::Resolved(r) => return r.identities.clone(),
+            PlainClientProcess::Unavailable => return Vec::new(),
+            PlainClientProcess::NotStarted | PlainClientProcess::Pending(_) => {}
+        }
+    }
+    match resolve_local_process_with_identities_async(peer_addr, local_port).await {
+        Some(resolved) => {
+            let ids = resolved.identities.clone();
+            let info = resolved.info.clone();
+            let pending = tracker
+                .lock()
+                .ok()
+                .map(|mut guard| {
+                    match std::mem::replace(&mut *guard, PlainClientProcess::Resolved(resolved)) {
+                        PlainClientProcess::Pending(conns) => conns,
+                        _ => Vec::new(),
+                    }
+                })
+                .unwrap_or_default();
+            for conn_id in pending {
+                traffic_reporter.emit(TrafficEvent::ConnMetaUpdated {
+                    conn_id,
+                    dest_ip: None,
+                    dns_reference_ip: None,
+                    dest_host: None,
+                    route: None,
+                    process: Some(info.clone()),
+                });
+            }
+            ids
+        }
+        None => {
+            if let Ok(mut guard) = tracker.lock()
+                && !matches!(*guard, PlainClientProcess::Resolved(_))
+            {
+                *guard = PlainClientProcess::Unavailable;
+            }
+            Vec::new()
+        }
+    }
+}
+
+/// Emits `ConnOpened` and registers `conn_id` for deferred `ConnMetaUpdated` backfill if the
+/// async `libproc` lookup has not finished yet (emitting `ConnOpened` first preserves queue order).
+#[allow(clippy::too_many_arguments)]
+fn emit_plain_conn_opened(
+    traffic_reporter: &TrafficReporter,
+    tracker: &Arc<Mutex<PlainClientProcess>>,
+    conn_id: u64,
+    started_at_ms: i64,
+    dest_host: String,
+    dest_ip: Option<String>,
+    dest_port: u16,
+    route: TrafficRoute,
+    peer_addr: SocketAddr,
+    local_port: u16,
+) {
+    let process = tracker.lock().ok().and_then(|g| match &*g {
+        PlainClientProcess::Resolved(r) => Some(r.info.clone()),
+        _ => None,
+    });
+    let needs_backfill = process.is_none();
+    traffic_reporter.emit(TrafficEvent::ConnOpened {
+        conn_id,
+        started_at_ms,
+        dest_host,
+        dest_ip,
+        dest_port,
+        route,
+        source: TrafficSource::SystemProxy,
+        process,
+    });
+    if !needs_backfill {
+        return;
+    }
+
+    let need_spawn = tracker
+        .lock()
+        .is_ok_and(|g| matches!(*g, PlainClientProcess::NotStarted));
+    if need_spawn {
+        spawn_plain_client_proc_lookup(
+            Arc::clone(tracker),
+            peer_addr,
+            local_port,
+            traffic_reporter.clone(),
+        );
+    }
+    let late_resolved = tracker.lock().ok().and_then(|mut g| match &mut *g {
+        PlainClientProcess::Resolved(r) => Some(r.info.clone()),
+        PlainClientProcess::Pending(conns) => {
+            if conns.len() < MAX_PENDING_PROC_CONNS {
+                conns.push(conn_id);
+            }
+            None
+        }
+        PlainClientProcess::Unavailable | PlainClientProcess::NotStarted => None,
+    });
+    if let Some(p) = late_resolved {
+        traffic_reporter.emit(TrafficEvent::ConnMetaUpdated {
+            conn_id,
+            dest_ip: None,
+            dns_reference_ip: None,
+            dest_host: None,
+            route: None,
+            process: Some(p),
+        });
+    }
 }
 
 pub(crate) fn spawn_plain_client_proc_lookup(
@@ -74,17 +194,17 @@ pub(crate) fn spawn_plain_client_proc_lookup(
         let Ok(_permit) = LOCAL_PROCESS_RESOLVE_SEM.acquire().await else {
             return;
         };
-        let proc_info = tokio::task::spawn_blocking(move || {
-            resolve_local_tcp_process(peer_addr, local_http_port)
+        let resolved = tokio::task::spawn_blocking(move || {
+            resolve_local_tcp_process_with_identities(peer_addr, local_http_port)
         })
         .await
         .ok()
         .flatten();
-        match proc_info {
-            Some(p) => {
+        match resolved {
+            Some(r) => {
+                let info = r.info.clone();
                 let pending = if let Ok(mut guard) = tracker.lock() {
-                    let prev =
-                        std::mem::replace(&mut *guard, PlainClientProcess::Resolved(p.clone()));
+                    let prev = std::mem::replace(&mut *guard, PlainClientProcess::Resolved(r));
                     match prev {
                         PlainClientProcess::Pending(conns) => conns,
                         _ => Vec::new(),
@@ -99,14 +219,16 @@ pub(crate) fn spawn_plain_client_proc_lookup(
                         dns_reference_ip: None,
                         dest_host: None,
                         route: None,
-                        process: Some(p.clone()),
+                        process: Some(info.clone()),
                     });
                 }
             }
             None => {
                 // Explicitly transition to `Unavailable` and release any queued conn IDs so LAN
                 // clients or unresolvable sockets never accumulate `pending_conns` unboundedly.
-                if let Ok(mut guard) = tracker.lock() {
+                if let Ok(mut guard) = tracker.lock()
+                    && !matches!(*guard, PlainClientProcess::Resolved(_))
+                {
                     *guard = PlainClientProcess::Unavailable;
                 }
             }
@@ -299,13 +421,22 @@ async fn forward_single_plain_http_request(
     // touch the upstream server. If an earlier enabled IP/CIDR rule could override or block once
     // DNS resolves locally, resolve DNS first and evaluate against the exact target IP before
     // initiating any TCP SYN.
+    let app_identities = resolve_plain_app_identities(
+        &proc_tracker,
+        peer_addr,
+        local_addr.port(),
+        mitm_runtime.as_ref(),
+        &traffic_reporter,
+    )
+    .await;
+
     let can_resolve_ip_locally =
         matches!(dial_mode, UpstreamDialMode::Direct) || ss_balancer.is_empty();
     let (pre_dial_plan, needs_ip_resolution) = mitm_runtime
         .as_ref()
         .map(|rt| {
             let literal_ip = literal_or_loopback_ip(&host);
-            let flow = build_host_flow_context(&host, literal_ip.as_deref(), &[], false);
+            let flow = build_host_flow_context(&host, literal_ip.as_deref(), &app_identities, true);
             rt.plan_http_request_policy_pre_resolve(&flow, "http", &origin_path)
         })
         .unwrap_or_default();
@@ -313,20 +444,18 @@ async fn forward_single_plain_http_request(
         if traffic_reporter.is_recording() {
             let req_conn_id = traffic_reporter.next_conn_id();
             let now = now_unix_ms();
-            let process = proc_tracker.lock().ok().and_then(|g| match &*g {
-                PlainClientProcess::Resolved(p) => Some(p.clone()),
-                _ => None,
-            });
-            traffic_reporter.emit(TrafficEvent::ConnOpened {
-                conn_id: req_conn_id,
-                started_at_ms: now,
-                dest_host: host.clone(),
-                dest_ip: literal_or_loopback_ip(&host),
-                dest_port: port,
+            emit_plain_conn_opened(
+                &traffic_reporter,
+                &proc_tracker,
+                req_conn_id,
+                now,
+                host.clone(),
+                literal_or_loopback_ip(&host),
+                port,
                 route,
-                source: TrafficSource::SystemProxy,
-                process,
-            });
+                peer_addr,
+                local_addr.port(),
+            );
             let tel = (req_conn_id, traffic_reporter.clone());
             emit_blocked_request_action(
                 Some(&tel),
@@ -359,7 +488,8 @@ async fn forward_single_plain_http_request(
                 if let Some(rt) = mitm_runtime.as_ref() {
                     for sock in candidates {
                         let ip_str = sock.ip().to_string();
-                        let flow = build_host_flow_context(&host, Some(&ip_str), &[], false);
+                        let flow =
+                            build_host_flow_context(&host, Some(&ip_str), &app_identities, true);
                         let pol = rt.plan_http_request_policy(&flow, "http", &origin_path);
                         if pol.blocked {
                             if first_blocked.is_none() {
@@ -382,20 +512,18 @@ async fn forward_single_plain_http_request(
                     if traffic_reporter.is_recording() {
                         let req_conn_id = traffic_reporter.next_conn_id();
                         let now = now_unix_ms();
-                        let process = proc_tracker.lock().ok().and_then(|g| match &*g {
-                            PlainClientProcess::Resolved(p) => Some(p.clone()),
-                            _ => None,
-                        });
-                        traffic_reporter.emit(TrafficEvent::ConnOpened {
-                            conn_id: req_conn_id,
-                            started_at_ms: now,
-                            dest_host: host.clone(),
-                            dest_ip: Some(blocked_ip),
-                            dest_port: port,
+                        emit_plain_conn_opened(
+                            &traffic_reporter,
+                            &proc_tracker,
+                            req_conn_id,
+                            now,
+                            host.clone(),
+                            Some(blocked_ip),
+                            port,
                             route,
-                            source: TrafficSource::SystemProxy,
-                            process,
-                        });
+                            peer_addr,
+                            local_addr.port(),
+                        );
                         let tel = (req_conn_id, traffic_reporter.clone());
                         emit_blocked_request_action(
                             Some(&tel),
@@ -462,20 +590,18 @@ async fn forward_single_plain_http_request(
             if traffic_reporter.is_recording() {
                 let req_conn_id = traffic_reporter.next_conn_id();
                 let now = now_unix_ms();
-                let process = proc_tracker.lock().ok().and_then(|g| match &*g {
-                    PlainClientProcess::Resolved(p) => Some(p.clone()),
-                    _ => None,
-                });
-                traffic_reporter.emit(TrafficEvent::ConnOpened {
-                    conn_id: req_conn_id,
-                    started_at_ms: now,
-                    dest_host: host.clone(),
-                    dest_ip: literal_or_loopback_ip(&host),
-                    dest_port: port,
+                emit_plain_conn_opened(
+                    &traffic_reporter,
+                    &proc_tracker,
+                    req_conn_id,
+                    now,
+                    host.clone(),
+                    literal_or_loopback_ip(&host),
+                    port,
                     route,
-                    source: TrafficSource::SystemProxy,
-                    process,
-                });
+                    peer_addr,
+                    local_addr.port(),
+                );
                 let started = traffic_reporter.try_emit(TrafficEvent::HttpDirectAction {
                     conn_id: req_conn_id,
                     action: HttpAction::RequestStarted {
@@ -538,49 +664,18 @@ async fn forward_single_plain_http_request(
         let initial_ip = resolved_ip
             .clone()
             .or_else(|| literal_or_loopback_ip(&host));
-        let mut need_lazy_proc_lookup = false;
-        let process = if let Ok(mut guard) = proc_tracker.lock() {
-            match &mut *guard {
-                PlainClientProcess::Resolved(p) => Some(p.clone()),
-                PlainClientProcess::Pending(conns) => {
-                    if conns.len() < MAX_PENDING_PROC_CONNS {
-                        conns.push(req_conn_id);
-                    }
-                    None
-                }
-                PlainClientProcess::Unavailable => None,
-                PlainClientProcess::NotStarted => {
-                    need_lazy_proc_lookup = true;
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        if need_lazy_proc_lookup {
-            spawn_plain_client_proc_lookup(
-                Arc::clone(&proc_tracker),
-                peer_addr,
-                local_addr.port(),
-                traffic_reporter.clone(),
-            );
-            if let Ok(mut guard) = proc_tracker.lock()
-                && let PlainClientProcess::Pending(conns) = &mut *guard
-                && conns.len() < MAX_PENDING_PROC_CONNS
-            {
-                conns.push(req_conn_id);
-            }
-        }
-        traffic_reporter.emit(TrafficEvent::ConnOpened {
-            conn_id: req_conn_id,
-            started_at_ms: now_unix_ms(),
-            dest_host: host.clone(),
-            dest_ip: initial_ip.clone(),
-            dest_port: port,
+        emit_plain_conn_opened(
+            &traffic_reporter,
+            &proc_tracker,
+            req_conn_id,
+            now_unix_ms(),
+            host.clone(),
+            initial_ip.clone(),
+            port,
             route,
-            source: TrafficSource::SystemProxy,
-            process,
-        });
+            peer_addr,
+            local_addr.port(),
+        );
         if initial_ip.is_none() && !dial_direct {
             dns_cache.resolve_in_background(
                 host.clone(),
@@ -610,7 +705,8 @@ async fn forward_single_plain_http_request(
     let plan = mitm_runtime
         .as_ref()
         .map(|rt| {
-            let flow = build_host_flow_context(&host, resolved_ip.as_deref(), &[], false);
+            let flow =
+                build_host_flow_context(&host, resolved_ip.as_deref(), &app_identities, true);
             rt.plan_http_request_policy(&flow, "http", &origin_path)
         })
         .unwrap_or_default();

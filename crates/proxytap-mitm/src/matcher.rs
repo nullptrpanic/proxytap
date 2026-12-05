@@ -413,6 +413,33 @@ mod tests {
     use crate::model::UrlScheme;
 
     #[test]
+    fn mitm_config_detects_enabled_app_filters_ignoring_disabled_or_wildcard_cards() {
+        let mut cfg = MitmConfig::default();
+        assert!(!cfg.has_enabled_app_filters());
+
+        cfg.rules.push(MitmRule {
+            id: "r-star".to_string(),
+            name: "Wildcard".to_string(),
+            enabled: true,
+            apps: vec!["*".to_string()],
+            ..MitmRule::default()
+        });
+        assert!(!cfg.has_enabled_app_filters());
+
+        cfg.rules.push(MitmRule {
+            id: "r-off".to_string(),
+            name: "Disabled Lark".to_string(),
+            enabled: false,
+            apps: vec!["Lark".to_string()],
+            ..MitmRule::default()
+        });
+        assert!(!cfg.has_enabled_app_filters());
+
+        cfg.rules.last_mut().unwrap().enabled = true;
+        assert!(cfg.has_enabled_app_filters());
+    }
+
+    #[test]
     fn url_path_matcher_enforces_root_wildcard_and_query_rules() {
         // Empty or `/` matches ONLY exact root `/` (no query string).
         assert!(matches_url_path("", "/"));

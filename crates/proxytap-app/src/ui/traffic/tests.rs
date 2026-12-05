@@ -9,8 +9,8 @@ use proxytap_tray::AppLanguage;
 
 use super::kv_panel::{diagnose_traffic_error, match_header_rewrite_annotations};
 use super::{
-    HttpConnFilter, ResolvedHttpSelection, resolve_http_selection, scroll_offset_is_at_latest,
-    table_scroll_is_at_latest,
+    HttpConnFilter, ResolvedHttpSelection, ensure_zip_extension, resolve_http_selection,
+    scroll_offset_is_at_latest, table_scroll_is_at_latest,
 };
 
 #[test]
@@ -266,4 +266,25 @@ fn resolve_http_selection_falls_back_to_evicted_summary_instead_of_blank() {
         Some(ResolvedHttpSelection::EvictedSummary(s)) => assert_eq!(s.id, 10),
         other => panic!("expected EvictedSummary(10), got {other:?}"),
     }
+}
+
+#[test]
+fn ensure_zip_extension_preserves_zip_and_appends_without_clobbering_dots() {
+    use std::path::PathBuf;
+    assert_eq!(
+        ensure_zip_extension(PathBuf::from("/tmp/capture.zip")),
+        PathBuf::from("/tmp/capture.zip")
+    );
+    assert_eq!(
+        ensure_zip_extension(PathBuf::from("/tmp/capture.ZIP")),
+        PathBuf::from("/tmp/capture.ZIP")
+    );
+    assert_eq!(
+        ensure_zip_extension(PathBuf::from("/tmp/capture")),
+        PathBuf::from("/tmp/capture.zip")
+    );
+    assert_eq!(
+        ensure_zip_extension(PathBuf::from("/tmp/capture.2026-12-05")),
+        PathBuf::from("/tmp/capture.2026-12-05.zip")
+    );
 }

@@ -23,8 +23,14 @@ final class ProcessIdentityResolver {
         return status == errSecSuccess ? req : nil
     }()
 
+    private struct ProcessCacheKey: Hashable {
+        let pid: pid_t
+        let pidVersion: Int32?
+    }
+
     private struct CacheEntry {
-        let identities: [String]
+        let leaf: [String]
+        let ancestors: [String]
         let expiresAt: CFAbsoluteTime
     }
 
@@ -33,10 +39,24 @@ final class ProcessIdentityResolver {
         let expiresAt: CFAbsoluteTime
     }
 
+    private let pidPathProvider: (pid_t) -> String?
+    private let parentPidProvider: (pid_t) -> pid_t?
+    private let bundleIdProvider: ((String) -> String?)?
+
     private let lock = NSLock()
-    private var pidCache: [pid_t: CacheEntry] = [:]
+    private var pidCache: [ProcessCacheKey: CacheEntry] = [:]
     private var bundleIdCache: [String: String] = [:]
     private var selfVerifyCache: [Data: SelfVerifyEntry] = [:]
+
+    init(
+        pidPathProvider: ((pid_t) -> String?)? = nil,
+        parentPidProvider: ((pid_t) -> pid_t?)? = nil,
+        bundleIdProvider: ((String) -> String?)? = nil
+    ) {
+        self.pidPathProvider = pidPathProvider ?? Self.defaultPidPath
+        self.parentPidProvider = parentPidProvider ?? Self.defaultParentPid
+        self.bundleIdProvider = bundleIdProvider
+    }
 
     /// Cryptographically verifies whether the flow's kernel audit token belongs to an authentic
     /// ProxyTap component signed by our Apple Developer Team ID (`3U9S9CK5PJ`) with an exact
@@ -84,37 +104,58 @@ final class ProcessIdentityResolver {
     }
 
     func extractPid(from auditTokenData: Data?) -> pid_t? {
+        extractPidAndVersion(from: auditTokenData)?.pid
+    }
+
+    func extractPidAndVersion(from auditTokenData: Data?) -> (pid: pid_t, pidVersion: Int32)? {
         guard let data = auditTokenData, data.count == MemoryLayout<audit_token_t>.size else {
             return nil
         }
-        // In Darwin's `audit_token_t` (`uint32_t val[8]`), index 5 is the process PID.
+        // In Darwin's `audit_token_t` (`uint32_t val[8]`), index 5 is PID and index 7 is pidversion.
         let pidOffset = 5 * MemoryLayout<Int32>.stride
-        return data.withUnsafeBytes { rawBuf -> pid_t? in
-            guard rawBuf.count >= pidOffset + MemoryLayout<Int32>.size else { return nil }
+        let versionOffset = 7 * MemoryLayout<Int32>.stride
+        return data.withUnsafeBytes { rawBuf -> (pid: pid_t, pidVersion: Int32)? in
+            guard rawBuf.count >= versionOffset + MemoryLayout<Int32>.size else { return nil }
             let pid = pid_t(rawBuf.loadUnaligned(fromByteOffset: pidOffset, as: Int32.self))
-            return pid > 0 ? pid : nil
+            guard pid > 0 else { return nil }
+            let pidVersion = rawBuf.loadUnaligned(fromByteOffset: versionOffset, as: Int32.self)
+            return (pid, pidVersion)
         }
+    }
+
+    private static func appendUnique(_ raw: String?, into list: inout [String], seen: inout Set<String>) {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              seen.insert(trimmed).inserted else {
+            return
+        }
+        list.append(trimmed)
     }
 
     func resolveIdentities(signingIdentifier: String?, auditTokenData: Data?) -> (pid: pid_t?, identities: [String]) {
-        let pid = extractPid(from: auditTokenData)
-        var set = Set<String>()
-        if let sig = signingIdentifier, !sig.isEmpty {
-            set.insert(sig)
+        let parsed = extractPidAndVersion(from: auditTokenData)
+        var ordered: [String] = []
+        var seen = Set<String>()
+        if let parsed = parsed {
+            let chain = cachedProcessChainIdentities(for: parsed.pid, pidVersion: parsed.pidVersion)
+            chain.leaf.forEach { Self.appendUnique($0, into: &ordered, seen: &seen) }
+            Self.appendUnique(signingIdentifier, into: &ordered, seen: &seen)
+            chain.ancestors.forEach { Self.appendUnique($0, into: &ordered, seen: &seen) }
+        } else {
+            Self.appendUnique(signingIdentifier, into: &ordered, seen: &seen)
         }
-        if let pid = pid {
-            for id in cachedProcessChainIdentities(for: pid) {
-                set.insert(id)
-            }
-        }
-        return (pid, Array(set))
+        return (parsed?.pid, ordered)
     }
 
-    private func cachedProcessChainIdentities(for pid: pid_t) -> [String] {
+    private func cachedProcessChainIdentities(
+        for pid: pid_t,
+        pidVersion: Int32?
+    ) -> (leaf: [String], ancestors: [String]) {
+        let key = ProcessCacheKey(pid: pid, pidVersion: pidVersion)
         let now = CFAbsoluteTimeGetCurrent()
         lock.lock()
-        if let entry = pidCache[pid], entry.expiresAt > now {
-            let result = entry.identities
+        if let entry = pidCache[key], entry.expiresAt > now {
+            let result = (entry.leaf, entry.ancestors)
             lock.unlock()
             return result
         }
@@ -123,49 +164,58 @@ final class ProcessIdentityResolver {
         }
         lock.unlock()
 
-        var identities = Set<String>()
+        var leaf: [String] = []
+        var ancestorCompact: [String] = []
+        var ancestorPaths: [String] = []
+        var seen = Set<String>()
+
         var currentPid = pid
         var depth = 0
         while currentPid > 1 && depth < 8 {
-            if let path = pidPath(currentPid) {
-                identities.insert(path)
+            if let path = pidPathProvider(currentPid) {
                 let base = (path as NSString).lastPathComponent
-                if !base.isEmpty {
-                    identities.insert(base)
-                }
-                if let appBundlePath = enclosingAppBundlePath(for: path) {
-                    let appDirName = (appBundlePath as NSString).lastPathComponent
-                    identities.insert(appDirName)
-                    if appDirName.hasSuffix(".app") {
-                        identities.insert(String(appDirName.dropLast(4)))
+                let appBundlePath = enclosingAppBundlePath(for: path)
+                let appDirName = appBundlePath.map { ($0 as NSString).lastPathComponent }
+                let appShortName = appDirName.flatMap { $0.hasSuffix(".app") ? String($0.dropLast(4)) : nil }
+                let bundleId = appBundlePath.flatMap { bundleIdentifier(forAppPath: $0) }
+
+                if depth == 0 {
+                    // Leaf executable path MUST remain index 0 for deterministic attribution.
+                    for tok in [path, appShortName, appDirName, bundleId, base] {
+                        Self.appendUnique(tok, into: &leaf, seen: &seen)
                     }
-                    if let bundleId = bundleIdentifier(forAppPath: appBundlePath) {
-                        identities.insert(bundleId)
+                } else {
+                    // Compact ancestor tokens precede long paths so 512B header budgets keep app names.
+                    for tok in [appShortName, bundleId, appDirName, base] {
+                        Self.appendUnique(tok, into: &ancestorCompact, seen: &seen)
                     }
+                    Self.appendUnique(path, into: &ancestorPaths, seen: &seen)
                 }
             }
-            guard let parent = parentPid(of: currentPid), parent > 1, parent != currentPid else {
+            guard let parent = parentPidProvider(currentPid), parent > 1, parent != currentPid else {
                 break
             }
             currentPid = parent
             depth += 1
         }
 
-        let list = Array(identities)
-        lock.lock()
-        pidCache[pid] = CacheEntry(identities: list, expiresAt: now + 5.0)
-        lock.unlock()
-        return list
+        let ancestors = ancestorCompact + ancestorPaths
+        if !leaf.isEmpty || !ancestors.isEmpty {
+            lock.lock()
+            pidCache[key] = CacheEntry(leaf: leaf, ancestors: ancestors, expiresAt: now + 5.0)
+            lock.unlock()
+        }
+        return (leaf, ancestors)
     }
 
-    private func pidPath(_ pid: pid_t) -> String? {
+    private static func defaultPidPath(_ pid: pid_t) -> String? {
         var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
         let ret = proc_pidpath(pid, &buf, UInt32(buf.count))
         guard ret > 0 else { return nil }
         return String(cString: buf)
     }
 
-    private func parentPid(of pid: pid_t) -> pid_t? {
+    private static func defaultParentPid(_ pid: pid_t) -> pid_t? {
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.size)
         let ret = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)
@@ -181,6 +231,9 @@ final class ProcessIdentityResolver {
     }
 
     private func bundleIdentifier(forAppPath appPath: String) -> String? {
+        if let provider = bundleIdProvider {
+            return provider(appPath)
+        }
         lock.lock()
         if let cached = bundleIdCache[appPath] {
             lock.unlock()

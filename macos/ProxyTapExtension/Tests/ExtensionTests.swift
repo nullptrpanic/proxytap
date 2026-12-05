@@ -692,6 +692,20 @@ func runHttpRewriteExtensionTests() {
     assertTrue(chainedReq.contains("X-ProxyTap-Remote-IP: 180.184.1.2\r\n"), "Chained remote IP header")
     assertTrue(!chainedReq.contains("Proxy-Authorization:"), "Local hop must not leak upstream Proxy-Authorization")
 
+    // Oversized ancestor path in appIdentities must not truncate subsequent short ancestor tokens.
+    let longAncestorPath = "/Applications/" + String(repeating: "VeryLongNestedHelper/", count: 24) + "Helper"
+    let budgetReq = RelaySession.buildHttpConnectRequest(
+        plan: chainedPlan,
+        connectHost: "example.com",
+        remotePort: 443,
+        remoteIP: "93.184.216.34",
+        appIdentities: ["/usr/bin/curl", "curl", "com.apple.curl", longAncestorPath, "Cursor", "com.todesktop.cursor"]
+    ) ?? ""
+    assertTrue(
+        budgetReq.contains("X-ProxyTap-App: /usr/bin/curl|curl|com.apple.curl|Cursor|com.todesktop.cursor\r\n"),
+        "Oversized ancestor path must be skipped without dropping trailing short tokens"
+    )
+
     // M10: Reject CRLF / whitespace / control-character injection in connectHost and upstream.host.
     assertTrue(
         RelaySession.buildHttpConnectRequest(
@@ -877,11 +891,73 @@ func runSettingsCoordinatorAndAuditTokenTests() {
     // Case 4: Unaligned audit_token_t Data slice PID extraction.
     do {
         var raw = Data([0xFF]) // 1-byte prefix forces non-4-byte alignment on slice
-        let words: [Int32] = [0, 0, 0, 0, 0, 4242, 0, 0]
+        let words: [Int32] = [0, 0, 0, 0, 0, 4242, 0, 7]
         words.withUnsafeBytes { raw.append(contentsOf: $0) }
         let unalignedSlice = raw.dropFirst()
         let resolver = ProcessIdentityResolver()
         assertEqual(resolver.extractPid(from: unalignedSlice), 4242, "unaligned audit_token slice extracts PID safely")
+    }
+
+    // Case 5: Ordered leaf-first process identity chain and pidversion-keyed cache isolation.
+    do {
+        func makeAuditToken(pid: Int32, pidVersion: Int32) -> Data {
+            var data = Data()
+            let words: [Int32] = [0, 0, 0, 0, 0, pid, 0, pidVersion]
+            words.withUnsafeBytes { data.append(contentsOf: $0) }
+            return data
+        }
+
+        let paths: [pid_t: String] = [
+            500: "/usr/bin/curl",
+            400: "/bin/zsh",
+            300: "/Applications/Cursor.app/Contents/Frameworks/Cursor Helper.app/Contents/MacOS/Cursor Helper",
+            200: "/Applications/Cursor.app/Contents/MacOS/Cursor"
+        ]
+        let parents: [pid_t: pid_t] = [
+            500: 400,
+            400: 300,
+            300: 200,
+            200: 1
+        ]
+        let bundles: [String: String] = [
+            "/Applications/Cursor.app": "com.todesktop.230313mzl4w4u92"
+        ]
+
+        let resolver = ProcessIdentityResolver(
+            pidPathProvider: { paths[$0] },
+            parentPidProvider: { parents[$0] },
+            bundleIdProvider: { bundles[$0] }
+        )
+        let (pid, ids) = resolver.resolveIdentities(
+            signingIdentifier: "com.apple.curl",
+            auditTokenData: makeAuditToken(pid: 500, pidVersion: 1)
+        )
+        assertEqual(pid, 500, "resolved PID matches audit token")
+        assertEqual(ids.first, "/usr/bin/curl", "leaf executable path must always be index 0")
+        assertTrue(ids.contains("Cursor"), "ancestor app name must be preserved for app filtering")
+        assertTrue(ids.contains("com.todesktop.230313mzl4w4u92"), "ancestor bundle ID must be preserved")
+        let idxCursor = ids.firstIndex(of: "Cursor") ?? Int.max
+        let idxCursorHelperPath = ids.firstIndex(of: paths[300]!) ?? Int.max
+        assertTrue(idxCursor < idxCursorHelperPath, "compact ancestor tokens must precede long ancestor paths")
+
+        // PID reuse safety: same PID with a new pidversion must NOT reuse the old cache entry.
+        var dynamicPath = "/usr/bin/curl"
+        let reuseResolver = ProcessIdentityResolver(
+            pidPathProvider: { $0 == 600 ? dynamicPath : nil },
+            parentPidProvider: { _ in 1 },
+            bundleIdProvider: { _ in nil }
+        )
+        let tokenV1 = makeAuditToken(pid: 600, pidVersion: 11)
+        let tokenV2 = makeAuditToken(pid: 600, pidVersion: 12)
+        let (_, idsV1) = reuseResolver.resolveIdentities(signingIdentifier: "com.apple.curl", auditTokenData: tokenV1)
+        assertEqual(idsV1.first, "/usr/bin/curl", "initial pidversion caches curl")
+
+        dynamicPath = "/opt/homebrew/bin/python3"
+        let (_, idsV1Cached) = reuseResolver.resolveIdentities(signingIdentifier: "com.apple.curl", auditTokenData: tokenV1)
+        assertEqual(idsV1Cached.first, "/usr/bin/curl", "same pidversion hits cache")
+
+        let (_, idsV2) = reuseResolver.resolveIdentities(signingIdentifier: "org.python.python", auditTokenData: tokenV2)
+        assertEqual(idsV2.first, "/opt/homebrew/bin/python3", "new pidversion must bypass stale cache for reused PID")
     }
 }
 

@@ -402,4 +402,17 @@ impl TrafficHub {
     pub fn http_exchange(&self, id: u64) -> Option<HttpExchangeSnapshot> {
         self.store.read().ok().and_then(|g| g.http_exchange(id))
     }
+
+    /// Snapshots all visible TCP groups and all full HTTP exchanges in one atomic read lock for
+    /// ZIP export.
+    pub fn export_snapshot(&self) -> crate::TrafficExportSnapshot {
+        let now = now_unix_ms();
+        match self.store.read() {
+            Ok(guard) => guard.export_snapshot(now),
+            Err(_) => crate::TrafficExportSnapshot {
+                exported_at_ms: now,
+                ..crate::TrafficExportSnapshot::default()
+            },
+        }
+    }
 }

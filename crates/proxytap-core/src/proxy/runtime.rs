@@ -472,6 +472,13 @@ impl MitmRuntime {
             .unwrap_or(false)
     }
 
+    pub fn has_enabled_app_filters(&self) -> bool {
+        self.config
+            .read()
+            .map(|c| c.has_enabled_app_filters())
+            .unwrap_or(false)
+    }
+
     pub fn has_enabled_header_rewrites(&self) -> bool {
         self.has_enabled_http_actions()
     }

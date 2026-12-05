@@ -150,4 +150,16 @@ int proxytap_find_tcp_socket_pid(
     free(pids);
     return result != 0 ? result : self_hit;
 }
+
+int proxytap_parent_pid(int pid) {
+    if (pid <= 1) {
+        return 0;
+    }
+    struct proc_bsdinfo info;
+    int r = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, (int)sizeof(info));
+    if (r < (int)sizeof(info)) {
+        return 0;
+    }
+    return (int)info.pbi_ppid;
+}
 #endif

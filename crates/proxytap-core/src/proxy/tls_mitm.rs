@@ -19,7 +19,10 @@ use tokio_rustls::{LazyConfigAcceptor, TlsConnector};
 use tokio_util::sync::CancellationToken;
 
 use crate::dns_resolve::RemoteDnsCache;
-use crate::process::{process_from_transparent_identities, resolve_local_tcp_process};
+use crate::process::{
+    ResolvedLocalProcess, process_from_transparent_identities, resolve_local_tcp_process,
+    resolve_local_tcp_process_with_identities,
+};
 use crate::traffic_tap::{ClientHelloWireTap, ConnTelemetryGuard, MeteredTapStream};
 
 use super::connect::{
@@ -45,6 +48,21 @@ use super::runtime::{HEADER_READ_TIMEOUT, MitmRuntime, TLS_HANDSHAKE_TIMEOUT};
 /// saturate the blocking thread pool or delay CONNECT/TLS handshakes.
 pub(crate) static LOCAL_PROCESS_RESOLVE_SEM: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(4);
+
+pub(crate) async fn resolve_local_process_with_identities_async(
+    peer_addr: SocketAddr,
+    local_http_port: u16,
+) -> Option<ResolvedLocalProcess> {
+    let Ok(_permit) = LOCAL_PROCESS_RESOLVE_SEM.acquire().await else {
+        return None;
+    };
+    tokio::task::spawn_blocking(move || {
+        resolve_local_tcp_process_with_identities(peer_addr, local_http_port)
+    })
+    .await
+    .ok()
+    .flatten()
+}
 
 fn spawn_detached_process_lookup(
     peer_addr: SocketAddr,
@@ -136,7 +154,18 @@ where
     // hot-apply newly added header rewrite rules, record exact per-upstream TCP endpoints,
     // and stream arbitrary binary bodies safely.
     if !is_connect_candidate {
-        let proc_tracker = Arc::new(Mutex::new(PlainClientProcess::NotStarted));
+        let initial_proc = if mitm_runtime
+            .as_ref()
+            .is_some_and(|rt| rt.has_enabled_app_filters() && rt.has_enabled_http_actions())
+        {
+            match resolve_local_process_with_identities_async(peer_addr, local_http_port).await {
+                Some(resolved) => PlainClientProcess::Resolved(resolved),
+                None => PlainClientProcess::Unavailable,
+            }
+        } else {
+            PlainClientProcess::NotStarted
+        };
+        let proc_tracker = Arc::new(Mutex::new(initial_proc));
         if traffic_reporter.is_recording() {
             spawn_plain_client_proc_lookup(
                 Arc::clone(&proc_tracker),
@@ -173,7 +202,7 @@ where
         )
         .await;
     };
-    let Some(parsed) = parse_connect_request(&head_buf[..header_end], expected_token) else {
+    let Some(mut parsed) = parse_connect_request(&head_buf[..header_end], expected_token) else {
         return reject_connect(
             &mut stream,
             b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -194,6 +223,22 @@ where
             b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         )
         .await;
+    }
+
+    // Unified ingress process attribution for System Proxy when any enabled MITM card filters
+    // by application: resolve once before policy evaluation and reuse for Traffic Dashboard.
+    if !parsed.from_transparent
+        && mitm_runtime.as_ref().is_some_and(|rt| {
+            rt.has_enabled_app_filters() && (rt.is_enabled() || rt.has_enabled_http_actions())
+        })
+    {
+        parsed.process_lookup_attempted = true;
+        if let Some(resolved) =
+            resolve_local_process_with_identities_async(peer_addr, local_http_port).await
+        {
+            parsed.app_identities = resolved.identities;
+            parsed.resolved_process = Some(resolved.info);
+        }
     }
 
     let flow_ctx = build_flow_context(&parsed);
@@ -328,7 +373,7 @@ async fn reject_connect<S: AsyncWrite + Unpin>(
     Ok(())
 }
 
-fn select_connect_dial_mode(
+pub(crate) fn select_connect_dial_mode(
     parsed: &ParsedConnect,
     should_decrypt: bool,
     mitm_runtime: Option<&MitmRuntime>,
@@ -341,7 +386,9 @@ fn select_connect_dial_mode(
         } else {
             UpstreamDialMode::Shadowsocks
         }
-    } else if should_decrypt || mitm_runtime.is_some_and(|rt| rt.has_enabled_http_actions()) {
+    } else if should_decrypt
+        || mitm_runtime.is_some_and(|rt| rt.is_enabled() || rt.has_enabled_http_actions())
+    {
         if mitm_runtime.is_some_and(|rt| rt.should_pac_dial_direct(&parsed.host)) {
             UpstreamDialMode::Direct
         } else {
@@ -386,7 +433,7 @@ async fn establish_connect_tunnel<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
         let process = if parsed.from_transparent {
             process_from_transparent_identities(&parsed.app_identities)
         } else {
-            None
+            parsed.resolved_process.clone()
         };
         let source = if parsed.from_transparent {
             TrafficSource::TransparentProxy
@@ -407,7 +454,7 @@ async fn establish_connect_tunnel<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
             source,
             process,
         });
-        if !parsed.from_transparent {
+        if !parsed.from_transparent && !parsed.process_lookup_attempted {
             spawn_detached_process_lookup(
                 peer_addr,
                 local_addr.port(),
@@ -726,7 +773,7 @@ async fn run_mitm_connect_tunnel<S: AsyncRead + AsyncWrite + Unpin + Send + 'sta
             .effective_remote_ip
             .clone()
             .or_else(|| literal_or_loopback_ip(&parsed.host)),
-        enforce_app_filter: parsed.from_transparent,
+        enforce_app_filter: true,
     };
     if !mitm.should_decrypt(&effective_sni_flow) {
         if recording
@@ -1166,7 +1213,7 @@ where
             parsed.port,
             effective_remote_ip,
             parsed.app_identities.clone(),
-            parsed.from_transparent,
+            true,
             mitm,
             tel,
             conn_cancel,
@@ -1181,7 +1228,7 @@ where
             parsed.port,
             effective_remote_ip,
             parsed.app_identities.clone(),
-            parsed.from_transparent,
+            true,
             mitm,
             None,
             conn_cancel,
@@ -1222,7 +1269,7 @@ where
             parsed.port,
             effective_remote_ip,
             parsed.app_identities.clone(),
-            parsed.from_transparent,
+            true,
             mitm,
             tel,
             telemetry_guard,
@@ -1238,7 +1285,7 @@ where
             parsed.port,
             effective_remote_ip,
             parsed.app_identities.clone(),
-            parsed.from_transparent,
+            true,
             mitm,
             None,
             None,
@@ -1468,7 +1515,7 @@ async fn handle_pre_dial_blocked_connect<S>(
     let process = if parsed.from_transparent {
         process_from_transparent_identities(&parsed.app_identities)
     } else {
-        None
+        parsed.resolved_process.clone()
     };
     let source = if parsed.from_transparent {
         TrafficSource::TransparentProxy
@@ -1493,7 +1540,7 @@ async fn handle_pre_dial_blocked_connect<S>(
         source,
         process,
     });
-    if !parsed.from_transparent {
+    if !parsed.from_transparent && !parsed.process_lookup_attempted {
         spawn_detached_process_lookup(
             peer_addr,
             local_addr.port(),

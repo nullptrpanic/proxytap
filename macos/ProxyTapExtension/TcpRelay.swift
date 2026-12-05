@@ -605,8 +605,11 @@ final class RelaySession {
                 .replacingOccurrences(of: "|", with: "_")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty { continue }
-            if totalLen + trimmed.count + 1 > 512 || cleaned.count >= 16 {
+            if cleaned.count >= 16 {
                 break
+            }
+            if totalLen + trimmed.count + 1 > 512 {
+                continue
             }
             cleaned.append(trimmed)
             totalLen += trimmed.count + 1

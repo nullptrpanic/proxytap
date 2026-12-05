@@ -2087,3 +2087,284 @@ async fn json_body_rewrite_preserves_huge_numbers_skips_206_strips_etag_and_stre
         let _ = up_task.await;
     }
 }
+
+#[tokio::test]
+async fn plain_http_blocked_and_502_register_pending_process_backfill() {
+    use super::plain_http::{PlainClientProcess, serve_plain_http_connection};
+    use crate::dns_resolve::RemoteDnsCache;
+    use proxytap_mitm::{
+        MitmCaManager, MitmConfig, MitmRule, MitmRuleAction, UrlRewriteRule, UrlRuleAction,
+        UrlScheme,
+    };
+    use proxytap_traffic::{ProcessInfo, TrafficConfig, TrafficHub};
+    use shadowsocks::config::Mode;
+    use shadowsocks_service::local::context::ServiceContext;
+    use shadowsocks_service::local::loadbalancing::PingBalancerBuilder;
+    use std::net::SocketAddr;
+    use std::sync::Mutex;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Arc::new(MitmCaManager::new(dir.path().to_path_buf()));
+    let cfg = MitmConfig {
+        enabled: false,
+        rules_initialized: true,
+        rules: vec![MitmRule {
+            id: "r-blk".to_string(),
+            name: "Block Ads".to_string(),
+            enabled: true,
+            apps: Vec::new(),
+            hosts: Vec::new(),
+            action: MitmRuleAction::Decrypt,
+            header_rewrites: Vec::new(),
+            url_rules: vec![UrlRewriteRule {
+                id: "u-blk".to_string(),
+                enabled: true,
+                scheme: UrlScheme::Http,
+                host: "blocked.local".to_string(),
+                path: "*".to_string(),
+                action: UrlRuleAction::Block,
+                stop_after_match: true,
+                header_rewrites: Vec::new(),
+                json_rewrites: Vec::new(),
+            }],
+        }],
+    };
+    let mitm = MitmRuntime::new(ca, cfg, "tok".to_string());
+    let ss_ctx = Arc::new(ServiceContext::new());
+    let balancer = PingBalancerBuilder::new(Arc::clone(&ss_ctx), Mode::TcpOnly)
+        .build()
+        .await
+        .unwrap();
+    let dns_cache = RemoteDnsCache::new();
+    let peer: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+    let local: SocketAddr = "127.0.0.1:1087".parse().unwrap();
+
+    // Case 1: Pre-dial blocked plain HTTP request while process lookup is still Pending.
+    {
+        let hub = TrafficHub::new(TrafficConfig::default());
+        hub.set_recording(true);
+        let reporter = hub.reporter();
+        let tracker = Arc::new(Mutex::new(PlainClientProcess::Pending(Vec::new())));
+        let (mut client, proxy_side) = tokio::io::duplex(16 * 1024);
+
+        let srv = tokio::spawn(serve_plain_http_connection(
+            proxy_side,
+            peer,
+            local,
+            Arc::clone(&ss_ctx),
+            balancer.clone(),
+            Some(Arc::clone(&mitm)),
+            reporter.clone(),
+            Arc::clone(&dns_cache),
+            Arc::clone(&tracker),
+            CancellationToken::new(),
+        ));
+
+        client
+            .write_all(b"GET http://blocked.local/ad HTTP/1.1\r\nHost: blocked.local\r\n\r\n")
+            .await
+            .unwrap();
+        let mut sink = Vec::new();
+        let _ = client.read_to_end(&mut sink).await;
+        let _ = srv.await;
+
+        let pending_ids = match &*tracker.lock().unwrap() {
+            PlainClientProcess::Pending(ids) => ids.clone(),
+            _ => Vec::new(),
+        };
+        assert_eq!(
+            pending_ids.len(),
+            1,
+            "blocked plain HTTP request must register conn_id in Pending process tracker"
+        );
+        let proc_info = ProcessInfo {
+            pid: Some(7777),
+            name: "curl".to_string(),
+            detail: Some("/usr/bin/curl".to_string()),
+        };
+        reporter.emit(TrafficEvent::ConnMetaUpdated {
+            conn_id: pending_ids[0],
+            dest_ip: None,
+            dns_reference_ip: None,
+            dest_host: None,
+            route: None,
+            process: Some(proc_info.clone()),
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let snap = hub.snapshot();
+        assert_eq!(snap.http_exchanges.len(), 1);
+        assert_eq!(snap.http_exchanges[0].process, Some(proc_info));
+    }
+
+    // Case 2: Plain HTTP 502 upstream connect failure while process lookup is still Pending.
+    {
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+
+        let hub = TrafficHub::new(TrafficConfig::default());
+        hub.set_recording(true);
+        let reporter = hub.reporter();
+        let tracker = Arc::new(Mutex::new(PlainClientProcess::Pending(Vec::new())));
+        let (mut client, proxy_side) = tokio::io::duplex(16 * 1024);
+
+        let srv = tokio::spawn(serve_plain_http_connection(
+            proxy_side,
+            peer,
+            local,
+            Arc::clone(&ss_ctx),
+            balancer.clone(),
+            Some(Arc::clone(&mitm)),
+            reporter.clone(),
+            Arc::clone(&dns_cache),
+            Arc::clone(&tracker),
+            CancellationToken::new(),
+        ));
+
+        let req = format!(
+            "GET http://127.0.0.1:{closed_port}/health HTTP/1.1\r\nHost: 127.0.0.1:{closed_port}\r\nConnection: close\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut resp_bytes = Vec::new();
+        let _ = client.read_to_end(&mut resp_bytes).await;
+        let _ = srv.await;
+        assert!(
+            String::from_utf8_lossy(&resp_bytes).contains("502 Bad Gateway"),
+            "expected 502 response, got {}",
+            String::from_utf8_lossy(&resp_bytes)
+        );
+
+        let pending_ids = match &*tracker.lock().unwrap() {
+            PlainClientProcess::Pending(ids) => ids.clone(),
+            _ => Vec::new(),
+        };
+        assert_eq!(
+            pending_ids.len(),
+            1,
+            "502 plain HTTP request must register conn_id in Pending process tracker"
+        );
+        let proc_info = ProcessInfo {
+            pid: Some(8888),
+            name: "curl".to_string(),
+            detail: Some("/usr/bin/curl".to_string()),
+        };
+        reporter.emit(TrafficEvent::ConnMetaUpdated {
+            conn_id: pending_ids[0],
+            dest_ip: None,
+            dns_reference_ip: None,
+            dest_host: None,
+            route: None,
+            process: Some(proc_info.clone()),
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let snap = hub.snapshot();
+        assert_eq!(snap.http_exchanges.len(), 1);
+        assert_eq!(snap.http_exchanges[0].process, Some(proc_info));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn system_proxy_plain_http_enforces_app_filter_via_libproc() {
+    use proxytap_mitm::{
+        MitmCaManager, MitmConfig, MitmRule, MitmRuleAction, UrlRewriteRule, UrlRuleAction,
+        UrlScheme,
+    };
+
+    let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_port = origin.local_addr().unwrap().port();
+    let origin_task = tokio::spawn(async move {
+        let (mut tcp, _) = origin.accept().await.unwrap();
+        let mut buf = [0u8; 512];
+        let _ = tcp.read(&mut buf).await;
+        tcp.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello-plain",
+        )
+        .await
+        .unwrap();
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Arc::new(MitmCaManager::new(dir.path().to_path_buf()));
+    let make_cfg = |app_pattern: &str| MitmConfig {
+        enabled: false,
+        rules_initialized: true,
+        rules: vec![MitmRule {
+            id: "plain-app-block".to_string(),
+            name: "Block Specific App".to_string(),
+            enabled: true,
+            apps: vec![app_pattern.to_string()],
+            hosts: Vec::new(),
+            action: MitmRuleAction::Decrypt,
+            header_rewrites: Vec::new(),
+            url_rules: vec![UrlRewriteRule {
+                id: "u1".to_string(),
+                enabled: true,
+                scheme: UrlScheme::Http,
+                host: "127.0.0.1".to_string(),
+                path: "*".to_string(),
+                action: UrlRuleAction::Block,
+                stop_after_match: true,
+                header_rewrites: Vec::new(),
+                json_rewrites: Vec::new(),
+            }],
+        }],
+    };
+    let mitm = MitmRuntime::new(ca, make_cfg("DefinitelyNotThisProcess"), "tok".to_string());
+    let proxy = crate::shadowsocks::ShadowsocksHttpServer::start_with_mitm(
+        "127.0.0.1",
+        0,
+        &crate::shadowsocks::EndpointConfig {
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            cipher: crate::shadowsocks::ShadowsocksCipher::Aes128Gcm,
+            password: "test-password".to_string(),
+        },
+        CancellationToken::new(),
+        Some(Arc::clone(&mitm)),
+    )
+    .await
+    .expect("start proxy");
+
+    // 1. Non-matching app: MUST NOT be blocked by the app-scoped plain HTTP Block rule.
+    {
+        let mut conn = tokio::net::TcpStream::connect(proxy.local_addr())
+            .await
+            .unwrap();
+        let req = format!(
+            "GET http://127.0.0.1:{origin_port}/ok HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nConnection: close\r\n\r\n"
+        );
+        conn.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        conn.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(
+            text.contains("200 OK") && text.contains("hello-plain"),
+            "non-matching app must pass through plain HTTP rule, got: {text:?}"
+        );
+    }
+
+    // 2. Matching current test binary: MUST be blocked with zero HTTP response bytes.
+    let own_exe = std::env::current_exe().unwrap();
+    let own_name = own_exe.file_name().unwrap().to_string_lossy().to_string();
+    mitm.update_config(make_cfg(&own_name));
+    {
+        let mut conn = tokio::net::TcpStream::connect(proxy.local_addr())
+            .await
+            .unwrap();
+        let req = format!(
+            "GET http://127.0.0.1:{origin_port}/blocked HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nConnection: close\r\n\r\n"
+        );
+        conn.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        let _ = conn.read_to_end(&mut resp).await;
+        assert!(
+            resp.is_empty(),
+            "matching app must be blocked with zero response bytes, got: {:?}",
+            String::from_utf8_lossy(&resp)
+        );
+    }
+
+    origin_task.await.unwrap();
+    proxy.shutdown().await;
+}

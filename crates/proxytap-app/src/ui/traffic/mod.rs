@@ -8,6 +8,7 @@ mod tests;
 mod ws_pane;
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,7 +25,8 @@ use gpui_kit::*;
 use proxytap_i18n::{t, tf};
 use proxytap_traffic::{
     Direction, HttpExchangeSnapshot, HttpExchangeSummary, HttpKind, TcpConnectionSnapshot,
-    TcpGroupSnapshot, TcpProtocol, TrafficHub, TrafficSnapshot, now_unix_ms,
+    TcpGroupSnapshot, TcpProtocol, TrafficHub, TrafficSnapshot, export_traffic_to_zip_file,
+    now_unix_ms,
 };
 use proxytap_tray::AppLanguage;
 
@@ -37,6 +39,7 @@ use super::theme::{
     success_color, warning_color,
 };
 use super::tooltip::HoverTooltipExt;
+use super::window_shell::restore_window_focus;
 use super::{SharedController, ToggleMitmCallback};
 use kv_panel::{render_primary_outline_btn, render_primary_solid_btn, render_soft_btn};
 use tables::{
@@ -278,6 +281,7 @@ pub struct TrafficView {
     selected_sse_seq: Option<u64>,
     ws_filter: WsDirFilter,
     selected_ws_seq: Option<u64>,
+    exporting: bool,
 
     _subs: Vec<Subscription>,
     _poll_task: Task<()>,
@@ -535,6 +539,7 @@ impl TrafficView {
             selected_sse_seq: None,
             ws_filter: WsDirFilter::All,
             selected_ws_seq: None,
+            exporting: false,
             _subs: subs,
             _poll_task: poll_task,
         };
@@ -563,6 +568,91 @@ impl TrafficView {
             });
         }
         cx.notify();
+    }
+
+    fn start_export_traffic_zip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.exporting {
+            return;
+        }
+        let lang = self.lang;
+        if self.snapshot.tcp_groups.is_empty() && self.snapshot.http_exchanges.is_empty() {
+            show_hud_toast(t!(lang, "traffic.toast.export_empty"), cx);
+            return;
+        }
+
+        let default_dir = default_export_dir();
+        let suggested = format!(
+            "proxytap-traffic-{}.zip",
+            chrono::Local::now().format("%Y%m%d-%H%M%S")
+        );
+        self.exporting = true;
+        cx.notify();
+
+        let receiver = cx.prompt_for_new_path(&default_dir, Some(&suggested));
+        cx.spawn_in(window, async move |weak, cx| {
+            let prompt_res = receiver.await;
+            let selected_path = match prompt_res {
+                Ok(Ok(Some(path))) => Some(ensure_zip_extension(path)),
+                _ => None,
+            };
+
+            let Some(dest_path) = selected_path else {
+                let _ = weak.update_in(cx, |this, window, cx| {
+                    this.exporting = false;
+                    restore_window_focus(window, cx);
+                    cx.notify();
+                });
+                return;
+            };
+
+            let export_ctx = weak
+                .update_in(cx, |this, window, cx| {
+                    restore_window_focus(window, cx);
+                    (Arc::clone(&this.hub), this.lang)
+                })
+                .ok();
+            let Some((hub, lang)) = export_ctx else {
+                return;
+            };
+
+            let dest_for_write = dest_path.clone();
+            let write_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let snapshot = hub.export_snapshot();
+                    if snapshot.is_empty() {
+                        return Ok(None);
+                    }
+                    let stats = export_traffic_to_zip_file(&snapshot, &dest_for_write)?;
+                    Ok::<_, std::io::Error>(Some(stats))
+                })
+                .await;
+
+            let _ = weak.update_in(cx, |this, _window, cx| {
+                this.exporting = false;
+                match write_res {
+                    Ok(Some(stats)) => {
+                        let msg = tf!(
+                            lang,
+                            "traffic.toast.exported",
+                            http = stats.http_exchange_count,
+                            tcp = stats.tcp_connection_count,
+                            path = dest_path.display()
+                        );
+                        show_hud_toast(&msg, cx);
+                    }
+                    Ok(None) => {
+                        show_hud_toast(t!(lang, "traffic.toast.export_empty"), cx);
+                    }
+                    Err(err) => {
+                        let msg = tf!(lang, "traffic.toast.export_failed", error = err);
+                        show_hud_toast(&msg, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn set_tcp_time_sort(&mut self, sort: TimeSort, window: &mut Window, cx: &mut Context<Self>) {
@@ -1557,7 +1647,7 @@ impl Render for TrafficView {
                             ),
                     )
                     .child(
-                        // Right Controls: MITM Toggle + Pulsing Record/Pause + Clear (all 28px aligned)
+                        // Right Controls: MITM Toggle + Pulsing Record/Pause + Export + Clear (all 28px aligned)
                         div()
                             .flex()
                             .items_center()
@@ -1658,6 +1748,25 @@ impl Render for TrafficView {
                                     .when(!recording, |el| {
                                         el.child("▶").child(t!(lang, "traffic.toolbar.paused"))
                                     }),
+                            )
+                            .child(
+                                render_soft_btn(
+                                    "traffic-export",
+                                    if self.exporting {
+                                        t!(lang, "traffic.toolbar.exporting")
+                                    } else {
+                                        t!(lang, "traffic.toolbar.export")
+                                    },
+                                    28.0,
+                                    self.exporting,
+                                    is_dark,
+                                    &theme,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.start_export_traffic_zip(window, cx);
+                                    },
+                                )),
                             )
                             .child(
                                 render_soft_btn(
@@ -2205,4 +2314,31 @@ fn is_table_scroll_at_latest(row_count: usize, handle: &ScrollHandle, newest_fir
     let scrolled_y: f32 = (-handle.offset().y).into();
     let max_y: f32 = handle.max_offset().y.into();
     table_scroll_is_at_latest(row_count, scrolled_y, max_y, newest_first)
+}
+
+fn default_export_dir() -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let downloads = home.join("Downloads");
+        if downloads.is_dir() {
+            return downloads;
+        }
+        if home.is_dir() {
+            return home;
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+pub(super) fn ensure_zip_extension(path: PathBuf) -> PathBuf {
+    let has_zip = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    if has_zip {
+        path
+    } else {
+        let mut os = path.into_os_string();
+        os.push(".zip");
+        PathBuf::from(os)
+    }
 }

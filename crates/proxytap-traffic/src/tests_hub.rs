@@ -708,3 +708,271 @@ fn live_http_count_tracks_retention_eviction_and_clear() {
     hub.clear();
     assert_eq!(hub.live_http_count(), 0);
 }
+
+#[test]
+fn export_zip_groups_tcp_by_ip_and_http_by_domain_under_proxytap_traffic_root() {
+    use std::process::Command;
+
+    let hub = TrafficHub::new(TrafficConfig::default());
+    let rep = hub.reporter();
+
+    // Two TCP connections to the same IP:port (grouped together) + one to another IP.
+    let c1 = rep.next_conn_id();
+    let c2 = rep.next_conn_id();
+    let c3 = rep.next_conn_id();
+    for (cid, host, ip, port) in [
+        (c1, "api.example.com", "93.184.216.34", 443),
+        (c2, "cdn.example.com", "93.184.216.34", 443),
+        (c3, "other.test", "198.51.100.7", 80),
+    ] {
+        rep.emit(TrafficEvent::ConnOpened {
+            conn_id: cid,
+            started_at_ms: 1_700_000_000_000 + cid as i64,
+            dest_host: host.to_string(),
+            dest_ip: Some(ip.to_string()),
+            dest_port: port,
+            route: TrafficRoute::Proxy,
+            source: TrafficSource::TransparentProxy,
+            process: Some(ProcessInfo {
+                pid: Some(1234),
+                name: "Cursor".to_string(),
+                detail: Some("/Applications/Cursor.app/Contents/MacOS/Cursor".to_string()),
+            }),
+        });
+    }
+
+    // Two HTTP exchanges under `https://api.example.com`, plus one hostile path under `http://other.test`.
+    rep.emit(TrafficEvent::HttpDirectAction {
+        conn_id: c1,
+        action: HttpAction::RequestStarted {
+            exchange_id: 1,
+            stream_id: Some(1),
+            method: "POST".to_string(),
+            scheme: "https".to_string(),
+            host: "api.example.com".to_string(),
+            port: 443,
+            path: "/v1/chat?model=gpt".to_string(),
+            protocol: "HTTP/2".to_string(),
+            headers: vec![
+                ("content-type".to_string(), "application/json".to_string()),
+                ("authorization".to_string(), "Bearer secret-tok".to_string()),
+            ],
+            header_bytes: 80,
+            timestamp_ms: 1_700_000_001_000,
+        },
+        rewrite: None,
+    });
+    rep.emit(TrafficEvent::HttpDirectAction {
+        conn_id: c1,
+        action: HttpAction::RequestBodyChunk {
+            exchange_id: 1,
+            data: br#"{"prompt":"hi"}"#.to_vec(),
+            wire_bytes: 15,
+        },
+        rewrite: None,
+    });
+    rep.emit(TrafficEvent::HttpDirectAction {
+        conn_id: c1,
+        action: HttpAction::ResponseStarted {
+            exchange_id: 1,
+            status: 200,
+            status_text: "OK".to_string(),
+            protocol: "HTTP/2".to_string(),
+            headers: vec![("content-type".to_string(), "application/json".to_string())],
+            header_bytes: 40,
+            kind: HttpKind::Http,
+            timestamp_ms: 1_700_000_001_050,
+        },
+        rewrite: None,
+    });
+    rep.emit(TrafficEvent::HttpDirectAction {
+        conn_id: c1,
+        action: HttpAction::ResponseBodyChunk {
+            exchange_id: 1,
+            data: br#"{"reply":"hello"}"#.to_vec(),
+            wire_bytes: 17,
+            sse_events: Vec::new(),
+            sse_truncated: false,
+        },
+        rewrite: None,
+    });
+    rep.emit(TrafficEvent::HttpDirectAction {
+        conn_id: c1,
+        action: HttpAction::ResponseFinished {
+            exchange_id: 1,
+            sse_events: Vec::new(),
+            sse_truncated: false,
+            error: None,
+            aborted: false,
+            timestamp_ms: 1_700_000_001_100,
+        },
+        rewrite: None,
+    });
+
+    // Second exchange on a hostile traversal path under `http://other.test`.
+    rep.emit(TrafficEvent::HttpDirectAction {
+        conn_id: c3,
+        action: HttpAction::RequestStarted {
+            exchange_id: 2,
+            stream_id: None,
+            method: "GET".to_string(),
+            scheme: "http".to_string(),
+            host: "other.test".to_string(),
+            port: 80,
+            path: "/../../etc/passwd?a=1&b=2".to_string(),
+            protocol: "HTTP/1.1".to_string(),
+            headers: vec![("host".to_string(), "other.test".to_string())],
+            header_bytes: 20,
+            timestamp_ms: 1_700_000_002_000,
+        },
+        rewrite: None,
+    });
+    rep.emit(TrafficEvent::HttpDirectAction {
+        conn_id: c3,
+        action: HttpAction::ResponseStarted {
+            exchange_id: 2,
+            status: 200,
+            status_text: "OK".to_string(),
+            protocol: "HTTP/1.1".to_string(),
+            headers: vec![("content-type".to_string(), "text/event-stream".to_string())],
+            header_bytes: 36,
+            kind: HttpKind::Sse,
+            timestamp_ms: 1_700_000_002_020,
+        },
+        rewrite: None,
+    });
+    rep.emit(TrafficEvent::HttpDirectAction {
+        conn_id: c3,
+        action: HttpAction::ResponseFinished {
+            exchange_id: 2,
+            sse_events: vec![SseEvent {
+                seq: 1,
+                offset_ms: 10,
+                event_type: "message".to_string(),
+                id: None,
+                retry_ms: None,
+                data: "chunk-1".to_string(),
+            }],
+            sse_truncated: false,
+            error: None,
+            aborted: false,
+            timestamp_ms: 1_700_000_002_050,
+        },
+        rewrite: None,
+    });
+
+    for _ in 0..60 {
+        let snap = hub.export_snapshot();
+        if snap.http_exchanges.len() == 2
+            && snap.http_exchanges.iter().all(|e| !e.active)
+            && snap.tcp_groups.len() == 2
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let export_snap = hub.export_snapshot();
+    assert_eq!(export_snap.tcp_groups.len(), 2);
+    assert_eq!(export_snap.http_exchanges.len(), 2);
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "proxytap-export-test-{}-{}",
+        std::process::id(),
+        now_unix_ms()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let zip_path = tmp_dir.join("capture.zip");
+    let stats = crate::export_traffic_to_zip_file(&export_snap, &zip_path).expect("write zip");
+    assert_eq!(stats.tcp_group_count, 2);
+    assert_eq!(stats.tcp_connection_count, 3);
+    assert_eq!(stats.http_domain_count, 2);
+    assert_eq!(stats.http_exchange_count, 2);
+    assert!(stats.zip_bytes > 0);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&zip_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "exported traffic zip must be owner-only 0600");
+    }
+
+    // Verify archive integrity and inspect entry list with real system `unzip`.
+    let test_out = Command::new("unzip")
+        .arg("-t")
+        .arg(&zip_path)
+        .output()
+        .expect("run unzip -t");
+    assert!(
+        test_out.status.success(),
+        "unzip -t failed: {}",
+        String::from_utf8_lossy(&test_out.stderr)
+    );
+
+    let extract_dir = tmp_dir.join("out");
+    std::fs::create_dir_all(&extract_dir).unwrap();
+    let ex_out = Command::new("unzip")
+        .arg("-q")
+        .arg(&zip_path)
+        .arg("-d")
+        .arg(&extract_dir)
+        .output()
+        .expect("extract zip");
+    assert!(
+        ex_out.status.success(),
+        "unzip failed: {}",
+        String::from_utf8_lossy(&ex_out.stderr)
+    );
+
+    let root = extract_dir.join("proxytap_traffic");
+    assert!(root.join("index.json").is_file());
+    assert!(root.join("tcp/93.184.216.34_443/group.json").is_file());
+    assert!(root.join("tcp/198.51.100.7_80/group.json").is_file());
+    assert!(root.join("http/https_api.example.com/group.json").is_file());
+    assert!(root.join("http/http_other.test/group.json").is_file());
+
+    // Confirm HTTP request/response headers, bodies, raw HTTP messages, and SSE events exist and match.
+    let api_entries: Vec<_> = std::fs::read_dir(root.join("http/https_api.example.com"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .collect();
+    assert_eq!(api_entries.len(), 1);
+    let req_dir = api_entries[0].path();
+    let meta: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(req_dir.join("meta.json")).unwrap()).unwrap();
+    assert_eq!(meta["url"], "https://api.example.com/v1/chat?model=gpt");
+    let raw_req = std::fs::read_to_string(req_dir.join("request.http")).unwrap();
+    assert!(raw_req.contains("POST /v1/chat?model=gpt HTTP/2"));
+    assert!(raw_req.contains("Bearer secret-tok"));
+    assert!(raw_req.contains(r#"{"prompt":"hi"}"#));
+    let raw_resp = std::fs::read_to_string(req_dir.join("response.http")).unwrap();
+    assert!(raw_resp.contains("HTTP/2 200 OK"));
+    assert!(raw_resp.contains(r#"{"reply":"hello"}"#));
+    assert_eq!(
+        std::fs::read_to_string(req_dir.join("request_body.json")).unwrap(),
+        r#"{"prompt":"hi"}"#
+    );
+    assert_eq!(
+        std::fs::read_to_string(req_dir.join("response_body.json")).unwrap(),
+        r#"{"reply":"hello"}"#
+    );
+    assert!(req_dir.join("request_headers.json").is_file());
+    assert!(req_dir.join("response_headers.json").is_file());
+
+    let other_entries: Vec<_> = std::fs::read_dir(root.join("http/http_other.test"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .collect();
+    assert_eq!(other_entries.len(), 1);
+    let sse_dir = other_entries[0].path();
+    let sse_name = sse_dir.file_name().unwrap().to_string_lossy();
+    assert!(
+        !sse_name.contains(".."),
+        "path traversal must be sanitized: {sse_name}"
+    );
+    assert!(sse_dir.join("sse_events.json").is_file());
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

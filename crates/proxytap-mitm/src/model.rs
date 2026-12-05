@@ -361,6 +361,18 @@ impl MitmConfig {
             .any(|rule| rule.enabled && rule.has_enabled_http_actions())
     }
 
+    /// Returns true when at least one enabled card filters by specific non-wildcard app patterns.
+    pub fn has_enabled_app_filters(&self) -> bool {
+        self.rules.iter().any(|rule| {
+            rule.enabled
+                && !rule.apps.is_empty()
+                && !rule
+                    .apps
+                    .iter()
+                    .any(|p| p.trim().is_empty() || p.trim() == "*")
+        })
+    }
+
     /// Backwards-compatible alias used by PAC & proxy checks for any active HTTP action.
     pub fn has_enabled_header_rewrites(&self) -> bool {
         self.has_enabled_http_actions()

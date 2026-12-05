@@ -7,8 +7,6 @@ version.workspace = true
 flate2 = { workspace = true }
 ruzstd = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 sha2 = { workspace = true }
 x509-parser = { workspace = true }
-
-[dev-dependencies]
-serde_json = { workspace = true }

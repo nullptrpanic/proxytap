@@ -49,6 +49,203 @@ fn parse_connect_authenticates_internal_transparent_headers() {
     assert!(spoofed.app_identities.is_empty());
 }
 
+#[test]
+fn select_connect_dial_mode_preserves_pac_direct_for_unmatched_app_when_mitm_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Arc::new(MitmCaManager::new(dir.path().to_path_buf()));
+    let mitm_cfg = MitmConfig {
+        enabled: true,
+        rules: vec![MitmRule {
+            id: "only-lark".to_string(),
+            name: "Only Lark".to_string(),
+            enabled: true,
+            apps: vec!["Lark".to_string()],
+            hosts: Vec::new(),
+            action: MitmRuleAction::Decrypt,
+            header_rewrites: Vec::new(),
+            url_rules: vec![proxytap_mitm::UrlRewriteRule::default()],
+        }],
+        rules_initialized: true,
+    };
+    let rt = MitmRuntime::new(ca, mitm_cfg, "tok".to_string());
+    rt.update_pac_policy(MitmPacRoutePolicy::PacSplit {
+        proxy_domains: ["google.com".to_string()].into_iter().collect(),
+        direct_domains: ["baidu.com".to_string()].into_iter().collect(),
+    });
+
+    let raw = b"CONNECT www.baidu.com:443 HTTP/1.1\r\nHost: www.baidu.com:443\r\n\r\n";
+    let parsed = parse_connect_request(raw, "tok").expect("valid connect");
+    let dial_mode = super::tls_mitm::select_connect_dial_mode(&parsed, false, Some(&rt));
+    assert!(
+        matches!(dial_mode, UpstreamDialMode::Direct),
+        "non-matching app routed by PAC for a direct domain must still dial Direct, got {dial_mode:?}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn system_proxy_connect_enforces_mitm_app_filter_via_libproc() {
+    let dir = tempfile::tempdir().unwrap();
+    let mitm_ca = Arc::new(MitmCaManager::new(dir.path().to_path_buf()));
+    let ca_info = mitm_ca.ensure_ca().expect("ensure MITM CA");
+    let mitm_ca_der = {
+        use rustls_pki_types::pem::PemObject;
+        let pem = std::fs::read(&ca_info.cert_path).unwrap();
+        CertificateDer::from_pem_slice(&pem).unwrap().into_owned()
+    };
+
+    let origin_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut origin_params = CertificateParams::default();
+    origin_params.subject_alt_names = vec![SanType::IpAddress("127.0.0.1".parse().unwrap())];
+    let origin_cert = origin_params.self_signed(&origin_key).unwrap();
+    let origin_cert_der = origin_cert.der().as_ref().to_vec();
+    let origin_key_der = origin_key.serialize_der();
+
+    let provider = Arc::new(ring::default_provider());
+    let origin_tls_cfg = ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(origin_cert_der.clone())],
+            PrivateKeyDer::try_from(origin_key_der).unwrap(),
+        )
+        .unwrap();
+    let origin_acceptor = TlsAcceptor::from(Arc::new(origin_tls_cfg));
+
+    let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    let origin_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (tcp, _) = origin_listener.accept().await.unwrap();
+            let mut tls = origin_acceptor.accept(tcp).await.unwrap();
+            let mut buf = [0u8; 32];
+            let n = tls.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"\x01PING");
+            tls.write_all(b"PONG").await.unwrap();
+            let _ = tls.shutdown().await;
+        }
+    });
+
+    let make_cfg = |app_pattern: &str| MitmConfig {
+        enabled: true,
+        rules_initialized: true,
+        rules: vec![MitmRule {
+            id: "app-only".to_string(),
+            name: "App Only".to_string(),
+            enabled: true,
+            apps: vec![app_pattern.to_string()],
+            hosts: Vec::new(),
+            action: MitmRuleAction::Decrypt,
+            header_rewrites: Vec::new(),
+            url_rules: vec![proxytap_mitm::UrlRewriteRule::default()],
+        }],
+    };
+    let mitm_runtime = MitmRuntime::with_extra_upstream_roots(
+        mitm_ca,
+        make_cfg("DefinitelyNotThisProcess"),
+        "test-token".to_string(),
+        vec![origin_cert_der.clone()],
+    );
+
+    let proxy = crate::shadowsocks::ShadowsocksHttpServer::start_with_mitm(
+        "127.0.0.1",
+        0,
+        &crate::shadowsocks::EndpointConfig {
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            cipher: crate::shadowsocks::ShadowsocksCipher::Aes128Gcm,
+            password: "test-password".to_string(),
+        },
+        tokio_util::sync::CancellationToken::new(),
+        Some(Arc::clone(&mitm_runtime)),
+    )
+    .await
+    .expect("start proxy");
+
+    // 1. Non-matching app: System Proxy MUST pass raw TLS through (client sees origin cert, NOT MITM CA).
+    {
+        let mut conn = tokio::net::TcpStream::connect(proxy.local_addr())
+            .await
+            .unwrap();
+        let req = format!(
+            "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            origin_addr.port(),
+            origin_addr.port()
+        );
+        conn.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = [0u8; 64];
+        let n = conn.read(&mut resp).await.unwrap();
+        assert!(
+            std::str::from_utf8(&resp[..n])
+                .unwrap()
+                .starts_with("HTTP/1.1 200")
+        );
+
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(origin_cert_der.clone()))
+            .unwrap();
+        let tls_cfg = ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(tls_cfg));
+        let mut tls = connector
+            .connect(ServerName::try_from("127.0.0.1").unwrap(), conn)
+            .await
+            .expect("non-matching app must receive real origin cert via TLS passthrough");
+        tls.write_all(b"\x01PING").await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = tls.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"PONG");
+    }
+
+    // 2. Matching current test binary: System Proxy MUST MITM-decrypt (client trusts ONLY MITM Root CA).
+    let own_exe = std::env::current_exe().unwrap();
+    let own_name = own_exe.file_name().unwrap().to_string_lossy().to_string();
+    mitm_runtime.update_config(make_cfg(&own_name));
+    {
+        let mut conn = tokio::net::TcpStream::connect(proxy.local_addr())
+            .await
+            .unwrap();
+        let req = format!(
+            "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            origin_addr.port(),
+            origin_addr.port()
+        );
+        conn.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = [0u8; 64];
+        let n = conn.read(&mut resp).await.unwrap();
+        assert!(
+            std::str::from_utf8(&resp[..n])
+                .unwrap()
+                .starts_with("HTTP/1.1 200")
+        );
+
+        let mut roots = RootCertStore::empty();
+        roots.add(mitm_ca_der).unwrap();
+        let tls_cfg = ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(tls_cfg));
+        let mut tls = connector
+            .connect(ServerName::try_from("127.0.0.1").unwrap(), conn)
+            .await
+            .expect("matching app must be MITM-decrypted with ProxyTap Root CA");
+        tls.write_all(b"\x01PING").await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = tls.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"PONG");
+    }
+
+    origin_task.await.unwrap();
+    proxy.shutdown().await;
+}
+
 #[tokio::test]
 async fn live_tls_mitm_decrypts_and_re_signs_with_local_root_ca_and_preserves_alpn() {
     let dir = tempfile::tempdir().unwrap();

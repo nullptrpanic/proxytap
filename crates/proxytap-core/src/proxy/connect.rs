@@ -2,6 +2,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use proxytap_mitm::MitmFlowContext;
 use proxytap_mitm::net_match::{normalize_host, normalize_ip, strip_brackets};
+use proxytap_traffic::ProcessInfo;
 
 pub const INTERNAL_TOKEN_HEADER: &str = "x-proxytap-token";
 pub const INTERNAL_APP_HEADER: &str = "x-proxytap-app";
@@ -36,6 +37,10 @@ pub(crate) struct ParsedConnect {
     pub(crate) remote_ip: Option<String>,
     pub(crate) from_transparent: bool,
     pub(crate) app_identities: Vec<String>,
+    /// Populated at ingress when System Proxy synchronously resolved the local client process.
+    pub(crate) resolved_process: Option<ProcessInfo>,
+    /// True once ingress already attempted local process resolution (avoids duplicate `libproc`).
+    pub(crate) process_lookup_attempted: bool,
     pub(crate) transparent_direct: bool,
     pub(crate) upstream_proxy: Option<UpstreamHttpProxy>,
     pub(crate) header_end: usize,
@@ -65,7 +70,7 @@ pub(crate) fn build_flow_context(parsed: &ParsedConnect) -> MitmFlowContext {
         app_identities: parsed.app_identities.clone(),
         hostname,
         remote_ip,
-        enforce_app_filter: parsed.from_transparent,
+        enforce_app_filter: true,
     }
 }
 
@@ -224,6 +229,8 @@ pub(crate) fn parse_connect_request(
         remote_ip,
         from_transparent,
         app_identities,
+        resolved_process: None,
+        process_lookup_attempted: false,
         transparent_direct,
         upstream_proxy,
         header_end: raw_headers.len(),
