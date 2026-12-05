@@ -27,7 +27,6 @@ use super::{NoticeCallback, SharedController};
 pub enum PacTab {
     Overview,
     UserRules,
-    Script,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -472,9 +471,6 @@ pub struct PacRulesView {
     table_state: Entity<TableState<PacTableDelegate>>,
     detailed: CompiledRulesDetailed,
     shown_count: usize,
-    pac_script: String,
-    script_lines: Arc<Vec<String>>,
-    pac_url: String,
     loading: bool,
     saving: bool,
     _reload_task: Option<Task<()>>,
@@ -544,9 +540,6 @@ impl PacRulesView {
             table_state,
             detailed: CompiledRulesDetailed::default(),
             shown_count: 0,
-            pac_script: String::new(),
-            script_lines: Arc::new(Vec::new()),
-            pac_url: String::new(),
             loading: true,
             saving: false,
             _reload_task: None,
@@ -577,7 +570,7 @@ impl PacRulesView {
         self.reload_inner(false, window, cx);
     }
 
-    /// Refreshes compiled PAC overview and script while preserving unsaved text in the
+    /// Refreshes compiled PAC overview while preserving unsaved text in the
     /// User Rules editor if the user has uncommitted edits.
     pub fn reload_preserving_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reload_inner(true, window, cx);
@@ -596,13 +589,12 @@ impl PacRulesView {
         let ctrl = Arc::clone(&self.controller);
         // Storing the task cancels any superseded in-flight compilation automatically.
         self._reload_task = Some(cx.spawn_in(window, async move |weak, cx| {
-            let (user_res, detailed, pac_js, pac_url, script_lines) = cx
+            let (user_res, detailed) = cx
                 .background_executor()
                 .spawn(async move {
                     let user_res = ctrl.get_user_rules();
-                    let (detailed, pac_js, pac_url) = ctrl.pac_overview();
-                    let script_lines: Vec<String> = pac_js.lines().map(ToOwned::to_owned).collect();
-                    (user_res, detailed, pac_js, pac_url, script_lines)
+                    let detailed = ctrl.pac_overview();
+                    (user_res, detailed)
                 })
                 .await;
             let _ = weak.update_in(cx, |this, window, cx| {
@@ -620,9 +612,6 @@ impl PacRulesView {
                     }
                 }
                 this.detailed = detailed;
-                this.pac_script = pac_js;
-                this.script_lines = Arc::new(script_lines);
-                this.pac_url = pac_url;
                 this.loading = false;
                 this.recompute_filtered(cx);
             });
@@ -673,28 +662,19 @@ impl PacRulesView {
                 .background_executor()
                 .spawn(async move {
                     ctrl.set_user_rules(&text_for_save)?;
-                    let (detailed, pac_js, pac_url) = ctrl.pac_overview();
-                    let script_lines: Vec<String> = pac_js.lines().map(ToOwned::to_owned).collect();
-                    Ok::<_, proxytap_tray::ControllerError>((
-                        detailed,
-                        pac_js,
-                        pac_url,
-                        script_lines,
-                    ))
+                    let detailed = ctrl.pac_overview();
+                    Ok::<_, proxytap_tray::ControllerError>(detailed)
                 })
                 .await;
 
             let _ = weak.update_in(cx, |this, window, cx| {
                 this.saving = false;
                 match res {
-                    Ok((detailed, pac_js, pac_url, script_lines)) => {
+                    Ok(detailed) => {
                         this.loaded_user_rules = updated_text.clone();
                         this.editor
                             .update(cx, |s, cx| s.set_value(updated_text, window, cx));
                         this.detailed = detailed;
-                        this.pac_script = pac_js;
-                        this.script_lines = Arc::new(script_lines);
-                        this.pac_url = pac_url;
                         this.recompute_filtered(cx);
                         (this.on_saved)(None, false, cx);
                         show_hud_toast(hud_msg, cx);
@@ -784,7 +764,6 @@ impl Render for PacRulesView {
                     )
                 },
             ),
-            (PacTab::Script, t!(lang, "pac.tab.script").to_string()),
         ];
 
         div()
@@ -844,7 +823,6 @@ impl Render for PacRulesView {
             .child(match self.tab {
                 PacTab::Overview => self.render_overview(lang, &theme, is_dark, cx),
                 PacTab::UserRules => self.render_user_rules(lang, &theme, cx),
-                PacTab::Script => self.render_script(lang, &theme, cx),
             })
     }
 }
@@ -863,8 +841,6 @@ impl PacRulesView {
         let user_count = self.detailed.user_count;
         let gfw_count = self.detailed.gfwlist_count;
         let shown = self.shown_count;
-        let pac_url = self.pac_url.clone();
-        let pac_url_copy = pac_url.clone();
 
         let summary_text = if self.loading {
             t!(lang, "pac.overview.loading").to_string()
@@ -880,13 +856,7 @@ impl PacRulesView {
             )
         };
 
-        let footer_text = tf!(
-            lang,
-            "pac.overview.footer",
-            shown = shown,
-            total = total,
-            url = pac_url
-        );
+        let footer_text = tf!(lang, "pac.overview.footer", shown = shown, total = total);
 
         div()
             .flex_1()
@@ -1002,16 +972,6 @@ impl PacRulesView {
                             .truncate()
                             .full_text_tooltip(footer_text.clone(), false)
                             .child(footer_text),
-                    )
-                    .child(
-                        div().flex_shrink_0().child(
-                            Button::new("pac-copy-url")
-                                .label(t!(lang, "pac.action.copy_url"))
-                                .on_click(cx.listener(move |_this, _, _window, cx| {
-                                    write_clipboard(&pac_url_copy);
-                                    show_hud_toast(t!(lang, "pac.toast.url_copied"), cx);
-                                })),
-                        ),
                     ),
             )
             .into_any_element()
@@ -1081,111 +1041,6 @@ impl PacRulesView {
                                 this.save(window, cx);
                             })),
                     ),
-            )
-            .into_any_element()
-    }
-
-    fn render_script(
-        &self,
-        lang: AppLanguage,
-        theme: &gpui_kit::component::Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let lines = Arc::clone(&self.script_lines);
-        let line_count = lines.len();
-        let pac_url = self.pac_url.clone();
-        let pac_url_copy = pac_url.clone();
-        let pac_script_copy = self.pac_script.clone();
-        let muted = theme.muted_foreground;
-        let fg = theme.foreground;
-
-        let header_text = tf!(lang, "pac.script.header", url = pac_url, lines = line_count);
-
-        div()
-            .flex_1()
-            .min_h(px(0.))
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .px_4()
-                    .py_2p5()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id("pac-script-header-tip")
-                            .flex_1()
-                            .min_w(px(0.))
-                            .text_xs()
-                            .font_family("Menlo")
-                            .text_color(theme.muted_foreground)
-                            .truncate()
-                            .full_text_tooltip(header_text.clone(), true)
-                            .child(header_text),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Button::new("pac-script-copy-url")
-                                    .label(t!(lang, "pac.action.copy_url_short"))
-                                    .on_click(cx.listener(move |_this, _, _window, cx| {
-                                        write_clipboard(&pac_url_copy);
-                                        show_hud_toast(t!(lang, "pac.toast.url_copied"), cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("pac-script-copy-body")
-                                    .label(t!(lang, "pac.action.copy_script"))
-                                    .on_click(cx.listener(move |_this, _, _window, cx| {
-                                        write_clipboard(&pac_script_copy);
-                                        show_hud_toast(t!(lang, "pac.toast.script_copied"), cx);
-                                    })),
-                            ),
-                    ),
-            )
-            .child(
-                div().flex_1().min_h(px(0.)).child(
-                    uniform_list("pac-script-list", line_count, move |range, _window, _cx| {
-                        range
-                            .filter_map(|ix| lines.get(ix).map(|line| (ix, line)))
-                            .map(|(ix, line)| {
-                                div()
-                                    .w_full()
-                                    .h(px(22.))
-                                    .px_3()
-                                    .flex()
-                                    .items_center()
-                                    .gap_3()
-                                    .font_family("Menlo")
-                                    .text_xs()
-                                    .child(
-                                        div()
-                                            .w(px(48.))
-                                            .flex()
-                                            .justify_end()
-                                            .text_color(muted.opacity(0.65))
-                                            .child(format!("{}", ix + 1)),
-                                    )
-                                    .child(
-                                        div()
-                                            .whitespace_nowrap()
-                                            .text_color(fg)
-                                            .child(line.clone()),
-                                    )
-                            })
-                            .collect()
-                    })
-                    .size_full(),
-                ),
             )
             .into_any_element()
     }

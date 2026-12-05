@@ -183,6 +183,22 @@ cp "$ROOT_DIR/macos/com.nullptrpanic.proxytap.daemon.plist" \
    "$BUNDLE_DIR/Contents/Library/LaunchDaemons/com.nullptrpanic.proxytap.daemon.plist"
 cp "$EXT_SRC_DIR/Info.plist" "$EXT_BUNDLE_DIR/Contents/Info.plist"
 
+# Stamp a strictly monotonic, Apple-valid 3-component CFBundleVersion (<base>.<days>.<slot>,
+# every component <= 65535) onto the staged extension plist so sysextd always recognizes a
+# newly built extension binary and replaces any older installed version without dirtying git.
+EXT_BASE_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$EXT_BUNDLE_DIR/Contents/Info.plist")"
+EXT_STAMPED_VER="$(python3 -c '
+import datetime, sys
+base = sys.argv[1].split(".")[0]
+now = datetime.datetime.now(datetime.timezone.utc)
+epoch = datetime.datetime(2025, 1, 1, tzinfo=datetime.timezone.utc)
+days = max(1, (now - epoch).days)
+slot = (now.hour * 3600 + now.minute * 60 + now.second) // 2
+print(f"{base}.{days}.{slot}")
+' "$EXT_BASE_VER")"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $EXT_STAMPED_VER" "$EXT_BUNDLE_DIR/Contents/Info.plist"
+echo "Stamped extension CFBundleVersion: $EXT_STAMPED_VER"
+
 case "$ARCH" in
   arm64)
     build_target "aarch64-apple-darwin"

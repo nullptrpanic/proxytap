@@ -75,14 +75,13 @@ fn format_toggle_button_and_mode_tooltips_reflect_runtime_ports_and_language() {
         language: AppLanguage::Zh,
         http_listen_addr: "0.0.0.0".to_string(),
         http_port: 2087,
-        pac_port: 2089,
         ..TraySnapshot::default()
     };
     assert_eq!(format_toggle_button(&snap), ("开启 ProxyTap", "已关闭"));
     snap.enabled = true;
     assert_eq!(format_toggle_button(&snap), ("关闭 ProxyTap", "运行中"));
 
-    assert!(format_mode_tooltip(ProxyMode::Pac, &snap).contains("http://127.0.0.1:2089/proxy.pac"));
+    assert!(format_mode_tooltip(ProxyMode::Pac, &snap).contains("127.0.0.1:2087"));
     assert!(format_mode_tooltip(ProxyMode::Global, &snap).contains("127.0.0.1:2087"));
     assert!(format_mode_tooltip(ProxyMode::Manual, &snap).contains("0.0.0.0:2087"));
 
@@ -93,7 +92,7 @@ fn format_toggle_button_and_mode_tooltips_reflect_runtime_ports_and_language() {
     );
     snap.enabled = false;
     assert_eq!(format_toggle_button(&snap), ("Turn ProxyTap On", "Off"));
-    assert!(format_mode_tooltip(ProxyMode::Pac, &snap).contains("http://127.0.0.1:2089/proxy.pac"));
+    assert!(format_mode_tooltip(ProxyMode::Pac, &snap).contains("127.0.0.1:2087"));
     assert!(format_mode_tooltip(ProxyMode::Global, &snap).contains("127.0.0.1:2087"));
     assert!(format_mode_tooltip(ProxyMode::Manual, &snap).contains("0.0.0.0:2087"));
 }

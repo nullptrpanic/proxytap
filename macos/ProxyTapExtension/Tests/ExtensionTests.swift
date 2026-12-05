@@ -1297,6 +1297,16 @@ func runUdpPolicyTests() {
     let settingsWithUdp = NetworkSettingsBuilder.buildSettings(for: withUdpSnap)
     assertEqual(settingsNoUdp.includedNetworkRules?.count, 1, "TCP-only when UDP blocking is inactive")
     assertEqual(settingsWithUdp.includedNetworkRules?.count, 2, "TCP + UDP when UDP blocking is active")
+    let expectedTcpExcludes = NetworkSettingsBuilder.builtinExcludedCIDRs.count
+    let expectedWithUdpExcludes =
+        NetworkSettingsBuilder.builtinExcludedCIDRs.count * 2
+        + NetworkSettingsBuilder.udpOnlyExcludedCIDRs.count
+    assertEqual(settingsNoUdp.excludedNetworkRules?.count, expectedTcpExcludes, "TCP-only excludes builtin CIDRs")
+    assertEqual(
+        settingsWithUdp.excludedNetworkRules?.count,
+        expectedWithUdpExcludes,
+        "TCP + UDP excludes builtin CIDRs plus UDP multicast/broadcast CIDRs"
+    )
 }
 
 @main

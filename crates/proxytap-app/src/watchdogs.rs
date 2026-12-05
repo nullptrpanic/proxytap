@@ -5,10 +5,15 @@ use gpui_kit::App;
 use proxytap_logger::{LoggerEntry, error};
 use proxytap_transparent::TransparentStatus;
 
-use crate::window_manager::{AppServices, notify_mitm_ca_revoked, sync_tray_and_windows};
+use crate::ui::alert_view::AlertKind;
+use crate::ui::window_shell::WindowTarget;
+use crate::window_manager::{
+    AppServices, notify_mitm_ca_revoked, open_or_focus_window, sync_tray_and_windows,
+};
 
 /// Reconciles persisted proxy state off the main thread on launch so startup is instant.
 pub fn spawn_launch_reconcile(services: AppServices, cx: &mut App) {
+    let had_transparent_enabled = services.controller.config().transparent.enabled;
     cx.spawn(async move |cx| {
         let task_ctrl = Arc::clone(&services.controller);
         let (res, ca_revoked) = cx
@@ -28,6 +33,41 @@ pub fn spawn_launch_reconcile(services: AppServices, cx: &mut App) {
                 notify_mitm_ca_revoked(&services, cx);
             } else {
                 sync_tray_and_windows(&services, cx);
+            }
+            let snap = services.controller.tray_snapshot();
+            if had_transparent_enabled {
+                match &snap.transparent_status {
+                    TransparentStatus::NeedsApproval => {
+                        open_or_focus_window(
+                            WindowTarget::Alert(AlertKind::ExtensionNeedsApproval),
+                            None,
+                            &services,
+                            cx,
+                        );
+                    }
+                    TransparentStatus::NotInApplications => {
+                        open_or_focus_window(
+                            WindowTarget::Alert(AlertKind::NotInApplications),
+                            None,
+                            &services,
+                            cx,
+                        );
+                    }
+                    TransparentStatus::Error(bridge_err)
+                        if snap.enabled && snap.transparent_enabled =>
+                    {
+                        open_or_focus_window(
+                            WindowTarget::Alert(AlertKind::for_transparent_bridge_error(
+                                snap.language,
+                                bridge_err,
+                            )),
+                            None,
+                            &services,
+                            cx,
+                        );
+                    }
+                    _ => {}
+                }
             }
         });
     })

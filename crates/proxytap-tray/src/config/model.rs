@@ -81,8 +81,6 @@ impl Default for HttpConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PacConfig {
-    #[serde(default = "default_pac_port")]
-    pub port: u16,
     #[serde(default = "default_gfwlist_url")]
     pub gfwlist_url: String,
     #[serde(default)]
@@ -94,7 +92,6 @@ pub struct PacConfig {
 impl Default for PacConfig {
     fn default() -> Self {
         Self {
-            port: default_pac_port(),
             gfwlist_url: default_gfwlist_url(),
             last_updated: None,
             rule_count: 0,
@@ -193,10 +190,6 @@ fn default_http_port() -> u16 {
     1087
 }
 
-fn default_pac_port() -> u16 {
-    1089
-}
-
 fn default_gfwlist_url() -> String {
     DEFAULT_GFWLIST_URL.to_string()
 }
@@ -224,5 +217,24 @@ mod tests {
             cfg.shell_export_command(),
             "export http_proxy=http://[::1]:1087 https_proxy=http://[::1]:1087 all_proxy=http://[::1]:1087"
         );
+    }
+
+    #[test]
+    fn legacy_config_with_pac_port_deserializes_cleanly() {
+        let legacy_json = r#"{
+            "enabled": true,
+            "mode": "pac",
+            "pac": {
+                "port": 1089,
+                "gfwlist_url": "https://example.com/gfwlist.txt",
+                "rule_count": 42
+            }
+        }"#;
+        let cfg: Config =
+            serde_json::from_str(legacy_json).expect("legacy config must deserialize");
+        assert!(cfg.enabled);
+        assert_eq!(cfg.mode, ProxyMode::Pac);
+        assert_eq!(cfg.pac.gfwlist_url, "https://example.com/gfwlist.txt");
+        assert_eq!(cfg.pac.rule_count, 42);
     }
 }

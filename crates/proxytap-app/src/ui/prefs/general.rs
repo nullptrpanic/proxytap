@@ -64,7 +64,6 @@ pub(super) struct GeneralHttpPacState {
     pub(super) log_max_mb_input: Entity<InputState>,
     pub(super) http_host_input: Entity<InputState>,
     pub(super) http_port_input: Entity<InputState>,
-    pub(super) pac_port_input: Entity<InputState>,
     pub(super) gfwlist_url_input: Entity<InputState>,
     pub(super) log_size_bytes: u64,
     pub(super) pac_last_updated: Option<String>,
@@ -92,7 +91,6 @@ impl GeneralHttpPacState {
         let log_max_mb_input = cx.new(|cx| InputState::new(window, cx).placeholder("10"));
         let http_host_input = cx.new(|cx| InputState::new(window, cx).placeholder("127.0.0.1"));
         let http_port_input = cx.new(|cx| InputState::new(window, cx).placeholder("1087"));
-        let pac_port_input = cx.new(|cx| InputState::new(window, cx).placeholder("1089"));
         let gfwlist_url_input = cx.new(|cx| InputState::new(window, cx));
 
         subscriptions.push(cx.subscribe_in(
@@ -128,7 +126,6 @@ impl GeneralHttpPacState {
             log_max_mb_input,
             http_host_input,
             http_port_input,
-            pac_port_input,
             gfwlist_url_input,
             log_size_bytes: 0,
             pac_last_updated: None,
@@ -671,16 +668,6 @@ impl PrefsView {
                                 .flex()
                                 .flex_col()
                                 .gap_3p5()
-                                .child(aligned_row(
-                                    t!(lang, "prefs.pac.port"),
-                                    theme,
-                                    div()
-                                        .id("prefs-pac-port-tip")
-                                        .w(px(90.))
-                                        .input_value_tooltip(&self.general.pac_port_input, true)
-                                        .child(Input::new(&self.general.pac_port_input).small()),
-                                ))
-                                .child(div().h(px(1.)).bg(soft_border(is_dark)))
                                 .child(aligned_row(
                                     t!(lang, "prefs.pac.gfwlist_url"),
                                     theme,

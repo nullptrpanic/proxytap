@@ -278,7 +278,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             .map(|srv| (Some(srv.host.clone()), srv.port))
             .unwrap_or((None, 0));
         let (pac_proxy_domains, pac_direct_domains) = if cfg.mode == ProxyMode::Pac {
-            let cached = self.get_or_compile_pac(&cfg);
+            let cached = self.get_or_compile_pac();
             (cached.proxy_domains, cached.direct_domains)
         } else {
             (Vec::new(), Vec::new())
@@ -324,7 +324,6 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                 },
                 |guard, _| {
                     guard.transparent_status = TransparentStatus::Stopped;
-                    guard.cached_pac = None;
                     stop_epoch = bump_transparent_cancel_epoch(guard);
                 },
             )?;
@@ -357,7 +356,6 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                     info!("transparent proxy disabled");
                 }
             }
-            self.refresh_pac_and_mitm_after_transparent_toggle();
             return Ok(TransparentStatus::Stopped);
         }
 
@@ -416,7 +414,6 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                             },
                             |guard, _| {
                                 guard.transparent_status = status_for_commit;
-                                guard.cached_pac = None;
                                 bump_transparent_epoch(guard);
                             },
                         )?
@@ -458,9 +455,16 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             let status = match self.transparent.start(&snapshot) {
                 Ok(status) => status,
                 Err(err) => {
+                    let bridge_err = transparent_error_to_bridge(&err);
                     let latest = self.transparent.status();
+                    let recorded_status = match latest {
+                        TransparentStatus::NeedsApproval | TransparentStatus::NotInApplications => {
+                            latest
+                        }
+                        _ => TransparentStatus::Error(bridge_err),
+                    };
                     if let Ok(mut guard) = self.state.lock() {
-                        guard.transparent_status = latest;
+                        guard.transparent_status = recorded_status;
                     }
                     return Err(ControllerError::Transparent(err));
                 }
@@ -481,7 +485,6 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                     },
                     |guard, _| {
                         guard.transparent_status = status_for_commit;
-                        guard.cached_pac = None;
                         // Atomically catch any concurrent config/mode edit right up to commit before
                         // advancing `transparent_epoch`, so our post-commit resync covers it cleanly.
                         let had_concurrent_edit = guard.transparent_epoch != start_epoch;
@@ -540,28 +543,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             }
             status
         };
-        if is_transparent_approved_or_ready(&status) {
-            self.refresh_pac_and_mitm_after_transparent_toggle();
-        }
         Ok(status)
-    }
-
-    fn refresh_pac_and_mitm_after_transparent_toggle(&self) {
-        if self.is_shutting_down() {
-            return;
-        }
-        let Ok(_op) = self.op_lock.lock() else {
-            return;
-        };
-        if self.is_shutting_down() {
-            return;
-        }
-        let cfg = self.config();
-        if cfg.enabled {
-            self.hot_reload_pac_for_mitm_locked(&cfg);
-        } else {
-            self.sync_engine_mitm_state(&cfg);
-        }
     }
 
     pub fn save_transparent_config(
@@ -802,17 +784,24 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                 Ok(())
             }
             Err(err) => {
+                let bridge_err = transparent_error_to_bridge(&err);
                 let latest = self.transparent.status();
+                let recorded_status = match latest {
+                    TransparentStatus::NeedsApproval | TransparentStatus::NotInApplications => {
+                        latest
+                    }
+                    _ => TransparentStatus::Error(bridge_err.clone()),
+                };
                 if let Ok(mut guard) = self.state.lock() {
-                    guard.transparent_status = latest;
+                    guard.transparent_status = recorded_status;
                     guard.transparent_sync_dirty = true;
                 }
                 let entry = LoggerEntry::new().with_error(&err);
                 warn!(
                     entry = entry,
-                    "failed to start transparent proxy; v1 local proxy remains active"
+                    "failed to start transparent proxy; local proxy remains active"
                 );
-                Err(transparent_error_to_bridge(&err))
+                Err(bridge_err)
             }
         }
     }
@@ -846,6 +835,15 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             if let Ok(mut guard) = self.state.lock() {
                 guard.transparent_sync_dirty = true;
             }
+            let is_version_mismatch = matches!(
+                err,
+                TransparentError::Bridge(ref b)
+                    if b.code == TransparentBridgeErrorCode::ExtensionVersionMismatch
+            );
+            if is_version_mismatch {
+                warn!("transparent proxy extension version mismatch; restarting to upgrade");
+                return self.start_transparent_best_effort(expected_epoch);
+            }
             let actual = self.transparent.status();
             if !matches!(
                 actual,
@@ -873,7 +871,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             .map(|srv| (Some(srv.host.clone()), srv.port))
             .unwrap_or((None, 0));
         let (pac_proxy_domains, pac_direct_domains) = if cfg.mode == ProxyMode::Pac {
-            let cached = self.get_or_compile_pac(cfg);
+            let cached = self.get_or_compile_pac();
             (cached.proxy_domains, cached.direct_domains)
         } else {
             (Vec::new(), Vec::new())

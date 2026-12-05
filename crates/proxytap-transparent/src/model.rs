@@ -182,6 +182,7 @@ pub enum TransparentBridgeErrorCode {
     NotConfigured,
     NotConnected,
     StopTimeout,
+    ExtensionVersionMismatch,
     NeedsApproval,
     NotInApplications,
     NotReady,

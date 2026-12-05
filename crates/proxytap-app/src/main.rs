@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::env;
 use std::io;
 use std::rc::Rc;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::{ActivationPolicy, App};
@@ -106,18 +106,28 @@ fn main() {
             spawn_mitm_ca_watchdog(services.clone(), cx);
             spawn_transparent_watchdog(services.clone(), cx);
 
-            // Run shutdown with a strict deadline so quitting can never hang the app.
+            // Run shutdown off the main thread with an async deadline WITHOUT blocking the GPUI
+            // main thread, so AppKit/NE completion handlers dispatched onto `dispatch_get_main_queue()`
+            // (such as `NETransparentProxyManager.loadAllFromPreferences`) complete cleanly.
             let quit_ctrl = Arc::clone(&app_controller);
-            cx.on_app_quit(move |_cx| {
+            cx.on_app_quit(move |cx| {
                 let ctrl = Arc::clone(&quit_ctrl);
+                let bg = cx.background_executor().clone();
                 async move {
-                    let (done_tx, done_rx) = mpsc::channel();
+                    let (race_tx, race_rx) = async_channel::bounded::<bool>(2);
+                    let done_tx = race_tx.clone();
                     std::thread::spawn(move || {
                         ctrl.shutdown();
-                        let _ = done_tx.send(());
+                        let _ = done_tx.try_send(true);
                     });
-                    if done_rx.recv_timeout(Duration::from_secs(3)).is_err() {
-                        warn!("shutdown exceeded 3s deadline; proceeding with app exit");
+                    let timer_bg = bg.clone();
+                    bg.spawn(async move {
+                        timer_bg.timer(Duration::from_secs(4)).await;
+                        let _ = race_tx.try_send(false);
+                    })
+                    .detach();
+                    if race_rx.recv().await != Ok(true) {
+                        warn!("shutdown exceeded 4s deadline; proceeding with app exit");
                     }
                 }
             })

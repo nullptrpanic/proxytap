@@ -26,7 +26,6 @@ pub struct TraySnapshot {
     pub selected_server_label: Option<String>,
     pub http_listen_addr: String,
     pub http_port: u16,
-    pub pac_port: u16,
 }
 
 impl Default for TraySnapshot {
@@ -44,7 +43,6 @@ impl Default for TraySnapshot {
             selected_server_label: None,
             http_listen_addr: "127.0.0.1".to_string(),
             http_port: 1087,
-            pac_port: 1089,
         }
     }
 }
@@ -100,7 +98,14 @@ pub fn format_toggle_button(snapshot: &TraySnapshot) -> (&'static str, &'static 
 pub fn format_mode_tooltip(mode: ProxyMode, snapshot: &TraySnapshot) -> String {
     let lang = snapshot.language;
     match mode {
-        ProxyMode::Pac => tf!(lang, "tray.mode.tooltip_pac", port = snapshot.pac_port),
+        ProxyMode::Pac => tf!(
+            lang,
+            "tray.mode.tooltip_pac",
+            addr = format_host_port(
+                effective_connect_host(&snapshot.http_listen_addr),
+                snapshot.http_port
+            )
+        ),
         ProxyMode::Global => tf!(
             lang,
             "tray.mode.tooltip_global",

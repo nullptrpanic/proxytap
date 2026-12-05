@@ -254,7 +254,7 @@ where
             .as_ref()
             .is_some_and(|rt| rt.is_enabled() && rt.might_match_https_after_sni(&flow_ctx));
     let enter_tls_inspector = should_decrypt || ip_sni_probe;
-    let dial_mode = select_connect_dial_mode(&parsed, enter_tls_inspector, mitm_runtime.as_deref());
+    let dial_mode = select_connect_dial_mode(&parsed, mitm_runtime.as_deref());
 
     // Whole-host `*` Block (port 443 HTTPS, port 80 HTTP, or any-port `*` scheme):
     // NEVER dials upstream TCP or runs upstream DNS. When Traffic Dashboard is recording,
@@ -375,7 +375,6 @@ async fn reject_connect<S: AsyncWrite + Unpin>(
 
 pub(crate) fn select_connect_dial_mode(
     parsed: &ParsedConnect,
-    should_decrypt: bool,
     mitm_runtime: Option<&MitmRuntime>,
 ) -> UpstreamDialMode {
     if let Some(custom_proxy) = parsed.upstream_proxy.clone() {
@@ -386,15 +385,10 @@ pub(crate) fn select_connect_dial_mode(
         } else {
             UpstreamDialMode::Shadowsocks
         }
-    } else if should_decrypt
-        || mitm_runtime.is_some_and(|rt| rt.is_enabled() || rt.has_enabled_http_actions())
-    {
-        if mitm_runtime.is_some_and(|rt| rt.should_pac_dial_direct(&parsed.host)) {
-            UpstreamDialMode::Direct
-        } else {
-            UpstreamDialMode::Shadowsocks
-        }
-    } else if is_loopback_host(&parsed.host) {
+    } else if mitm_runtime.map_or_else(
+        || is_loopback_host(&parsed.host),
+        |rt| rt.should_route_direct(&parsed.host),
+    ) {
         UpstreamDialMode::Direct
     } else {
         UpstreamDialMode::Shadowsocks

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use proxytap_core::pac::{compile_rules, decode_gfwlist, generate_pac_with_mitm};
+use proxytap_core::pac::{compile_rules, decode_gfwlist};
 use proxytap_core::{CoreError, EngineStartSpec, EngineStatus, ProxyEngine};
 use proxytap_daemon::SysProxyError;
 use proxytap_logger::{
@@ -29,10 +29,9 @@ use crate::node_ca_env::{LaunchEnvBackend, NodeCaEnvSync, NoopLaunchEnvBackend};
 use crate::tray::{TrayServerItem, TraySnapshot};
 
 pub use mitm_service::MitmToggleOutcome;
-pub use pac_service::pac_url_with_timestamp;
 pub use sysproxy_coord::{RealSysProxyBackend, SysProxyBackend};
 
-use pac_service::{CachedPac, hash_mitm_config};
+use pac_service::CachedPac;
 use transparent_coord::{
     TransparentFollowUp, TransparentUpdate, bump_transparent_cancel_epoch, bump_transparent_epoch,
     sanitize_transparent_proxy_refs, transparent_needs_reconcile,
@@ -162,22 +161,9 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             && let Ok(text) = decode_gfwlist(&store.read_gfwlist_b64())
         {
             let compiled = compile_rules(&text, &store.read_user_rules_lossy());
-            let mitm_for_pac = (!config.transparent.enabled).then_some(&config.mitm);
-            let pac_script = generate_pac_with_mitm(
-                &compiled,
-                mitm_for_pac,
-                &config.http.listen_addr,
-                config.http.port,
-            );
             let rule_count = compiled.rule_count();
-            let mitm_hash = mitm_for_pac.map_or(0, hash_mitm_config);
             config.pac.rule_count = rule_count;
             cached_pac = Some(CachedPac {
-                listen_addr: config.http.listen_addr.clone(),
-                http_port: config.http.port,
-                pac_embeds_mitm: mitm_for_pac.is_some(),
-                mitm_hash,
-                pac_script,
                 proxy_domains: compiled.proxy_domains.into_iter().collect(),
                 direct_domains: compiled.direct_domains.into_iter().collect(),
                 rule_count,
@@ -334,7 +320,6 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             selected_server_label,
             http_listen_addr: cfg.http.listen_addr.clone(),
             http_port: cfg.http.port,
-            pac_port: cfg.pac.port,
         }
     }
 
@@ -395,9 +380,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                         cfg.transparent.enabled = false;
                         Ok(())
                     },
-                    |guard, _| {
-                        guard.cached_pac = None;
-                    },
+                    |_, _| {},
                 );
             }
         }
@@ -971,8 +954,8 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
 
             let live = self.engine.status();
             let live_mismatch = live.running
-                && ((http.port != 0 && live.http_addr.is_some_and(|a| a.port() != http.port))
-                    || (pac.port != 0 && live.pac_addr.is_some_and(|a| a.port() != pac.port)));
+                && http.port != 0
+                && live.http_addr.is_some_and(|a| a.port() != http.port);
 
             if self.log_handle.is_some() {
                 let dir = resolve_log_dir(normalized_log_dir.as_deref());
@@ -1000,11 +983,9 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                     |cfg| {
                         let prev = cfg.clone();
                         let http_changed = prev.http != http;
-                        let network_changed =
-                            http_changed || prev.pac.port != pac.port || live_mismatch;
+                        let network_changed = http_changed || live_mismatch;
                         cfg.language = language;
                         cfg.http = http;
-                        cfg.pac.port = pac.port;
                         cfg.pac.gfwlist_url = pac.gfwlist_url;
                         cfg.log_dir = normalized_log_dir;
                         cfg.log_max_size_mb = log_max_size_mb;
@@ -1030,9 +1011,6 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                         Ok((prev, network_changed, transparent_changed, mitm_changed))
                     },
                     |guard, &(ref prev, network_changed, transparent_changed, mitm_changed)| {
-                        if prev.http != guard.config.http || mitm_changed {
-                            guard.cached_pac = None;
-                        }
                         if prev.pac.gfwlist_url != guard.config.pac.gfwlist_url {
                             guard.gfwlist_epoch = guard.gfwlist_epoch.wrapping_add(1);
                         }
@@ -1094,8 +1072,6 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                         return Ok(TransparentFollowUp::None);
                     }
                 }
-            } else if next_cfg.enabled && mitm_changed && !self.is_shutting_down() {
-                self.hot_reload_pac_for_mitm_locked(&next_cfg);
             }
 
             if next_cfg.enabled
@@ -1326,13 +1302,10 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
 
     fn build_start_spec(&self, cfg: &Config) -> Result<EngineStartSpec, ControllerError> {
         let server = cfg.selected().ok_or(ControllerError::NoServerSelected)?;
-        let cached = self.get_or_compile_pac(cfg);
         Ok(EngineStartSpec {
             http_listen_addr: cfg.http.listen_addr.clone(),
             http_port: cfg.http.port,
-            pac_port: cfg.pac.port,
             endpoint: server.to_endpoint(),
-            pac_script: cached.pac_script,
         })
     }
 }

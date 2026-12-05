@@ -3,7 +3,6 @@ use proxytap_daemon::{DaemonStatus, SysProxyClient, SysProxyError};
 use proxytap_logger::{LoggerEntry, warn};
 use proxytap_transparent::TransparentProxyBackend;
 
-use super::pac_service::pac_url_with_timestamp;
 use super::transparent_coord::transparent_needs_reconcile;
 use super::{ControllerState, TrayAppController};
 use crate::config::{Config, ProxyMode};
@@ -13,7 +12,6 @@ pub trait SysProxyBackend: Send + Sync {
     fn register_daemon(&self) -> Result<DaemonStatus, SysProxyError>;
     fn open_login_items_settings(&self);
     fn set_login_item(&self, enabled: bool) -> Result<(), SysProxyError>;
-    fn apply_pac(&self, pac_url: &str) -> Result<(), SysProxyError>;
     fn apply_global(&self, host: &str, port: u16) -> Result<(), SysProxyError>;
     fn clear_if_approved(&self) -> Result<(), SysProxyError>;
 }
@@ -46,10 +44,6 @@ impl SysProxyBackend for RealSysProxyBackend {
 
     fn set_login_item(&self, enabled: bool) -> Result<(), SysProxyError> {
         self.client.set_login_item(enabled)
-    }
-
-    fn apply_pac(&self, pac_url: &str) -> Result<(), SysProxyError> {
-        self.client.apply_pac(pac_url)
     }
 
     fn apply_global(&self, host: &str, port: u16) -> Result<(), SysProxyError> {
@@ -189,10 +183,9 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         cfg: &Config,
     ) -> Result<(), SysProxyError> {
         let res = match mode {
-            ProxyMode::Pac => self
-                .sysproxy
-                .apply_pac(&pac_url_with_timestamp(cfg.pac.port)),
-            ProxyMode::Global => self
+            // Both PAC (rule split) and Global modes point macOS HTTP/HTTPS system proxy
+            // directly at the local ProxyTap HTTP listener; split-tunneling runs centrally in Rust.
+            ProxyMode::Pac | ProxyMode::Global => self
                 .sysproxy
                 .apply_global(&cfg.http.listen_addr, cfg.http.port),
             ProxyMode::Manual => Ok(()),

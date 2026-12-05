@@ -19,10 +19,6 @@ pub fn render_about_view(controller: &SharedController, cx: &App) -> AnyElement 
             port = cfg.http.port
         ),
     };
-    let pac_line = match status.pac_addr {
-        Some(addr) => tf!(lang, "about.pac_running", addr = addr),
-        None => tf!(lang, "about.pac_stopped", port = cfg.pac.port),
-    };
     let version_line = tf!(lang, "about.version", version = env!("CARGO_PKG_VERSION"));
 
     div()
@@ -70,8 +66,7 @@ pub fn render_about_view(controller: &SharedController, cx: &App) -> AnyElement 
                 .gap_1p5()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(http_line)
-                .child(pac_line),
+                .child(http_line),
         )
         .into_any_element()
 }

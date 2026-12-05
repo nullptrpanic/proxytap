@@ -5,7 +5,7 @@ use rustls::crypto::CryptoProvider;
 
 /// Runs a synchronous blocking closure off the Tokio async worker thread when invoked inside a
 /// multi-threaded Tokio runtime, preventing synchronous OS TLS verification from starving
-/// `PacServer` or concurrent proxy tasks. Safe to call on `current_thread` or non-Tokio threads.
+/// concurrent proxy tasks. Safe to call on `current_thread` or non-Tokio threads.
 pub(crate) fn run_blocking_if_multithread<F, R>(f: F) -> R
 where
     F: FnOnce() -> R,
@@ -304,7 +304,7 @@ mod tests {
             }
             assert_eq!(entered.load(Ordering::SeqCst), 2);
 
-            // A 3rd async task (analogous to PacServer handling a PAC request) MUST still get
+            // A 3rd async task (e.g. a concurrent proxy connection) MUST still get
             // scheduled promptly and open the gate well before the 800ms blocking wait expires.
             let started = std::time::Instant::now();
             let g3 = Arc::clone(&gate);

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use proxytap_core::{MitmPacRoutePolicy, MitmRuntime, ProxyEngine};
+use proxytap_core::{LocalRoutePolicy, MitmRuntime, ProxyEngine};
 use proxytap_logger::warn;
 use proxytap_mitm::{CaInfo, CaTrustStatus, MitmCaManager};
 use proxytap_transparent::TransparentProxyBackend;
@@ -82,26 +82,26 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             let trusted = self.mitm_ca.check_trust_status() == CaTrustStatus::Trusted;
             rt.set_ca_trusted(trusted);
         }
-        rt.update_pac_policy(self.build_mitm_pac_policy(&cfg));
+        rt.update_route_policy(self.build_route_policy(&cfg));
         rt
     }
 
-    fn build_mitm_pac_policy(&self, cfg: &Config) -> MitmPacRoutePolicy {
-        if cfg.mode == ProxyMode::Pac && cfg.uses_system_proxy() && !cfg.transparent.enabled {
-            let cached = self.get_or_compile_pac(cfg);
-            MitmPacRoutePolicy::PacSplit {
+    fn build_route_policy(&self, cfg: &Config) -> LocalRoutePolicy {
+        if cfg.mode == ProxyMode::Pac {
+            let cached = self.get_or_compile_pac();
+            LocalRoutePolicy::PacSplit {
                 proxy_domains: cached.proxy_domains.into_iter().collect(),
                 direct_domains: cached.direct_domains.into_iter().collect(),
             }
         } else {
-            MitmPacRoutePolicy::AlwaysProxy
+            LocalRoutePolicy::AlwaysProxy
         }
     }
 
     pub(super) fn sync_engine_mitm_state(&self, cfg: &Config) {
         self.engine.update_mitm_config(cfg.mitm.clone());
         self.engine
-            .update_mitm_pac_policy(self.build_mitm_pac_policy(cfg));
+            .update_route_policy(self.build_route_policy(cfg));
     }
 
     /// Coordinates Root CA regeneration under `op_lock`: disables active MITM, revokes runtime
@@ -125,18 +125,12 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                         Ok(())
                     },
                     |guard, _| {
-                        guard.cached_pac = None;
                         epoch = bump_transparent_epoch(guard);
                     },
                 )?;
-                self.engine.update_mitm_config(next_cfg.mitm.clone());
-                if next_cfg.enabled && !self.is_shutting_down() {
-                    self.hot_reload_pac_for_mitm_locked(&next_cfg);
-                    if next_cfg.transparent.enabled {
-                        TransparentFollowUp::Sync { epoch }
-                    } else {
-                        TransparentFollowUp::None
-                    }
+                self.sync_engine_mitm_state(&next_cfg);
+                if next_cfg.enabled && !self.is_shutting_down() && next_cfg.transparent.enabled {
+                    TransparentFollowUp::Sync { epoch }
                 } else {
                     TransparentFollowUp::None
                 }
@@ -172,7 +166,6 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                     Ok(())
                 },
                 |guard, _| {
-                    guard.cached_pac = None;
                     epoch = bump_transparent_epoch(guard);
                 },
             )?;
@@ -184,14 +177,9 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                 false
             };
             self.sync_node_ca_env(mitm_active);
-            self.engine.update_mitm_config(next_cfg.mitm.clone());
-            if next_cfg.enabled && !self.is_shutting_down() {
-                self.hot_reload_pac_for_mitm_locked(&next_cfg);
-                if next_cfg.transparent.enabled {
-                    TransparentFollowUp::Sync { epoch }
-                } else {
-                    TransparentFollowUp::None
-                }
+            self.sync_engine_mitm_state(&next_cfg);
+            if next_cfg.enabled && !self.is_shutting_down() && next_cfg.transparent.enabled {
+                TransparentFollowUp::Sync { epoch }
             } else {
                 TransparentFollowUp::None
             }

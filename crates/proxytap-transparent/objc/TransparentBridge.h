@@ -39,6 +39,7 @@
 #define PT_ERR_NOT_CONFIGURED (-22)
 #define PT_ERR_NOT_CONNECTED (-23)
 #define PT_ERR_STOP_TIMEOUT (-24)
+#define PT_ERR_EXTENSION_VERSION_MISMATCH (-25)
 
 int32_t proxytap_transparent_status(char **out_error);
 int32_t proxytap_transparent_install(char **out_error);

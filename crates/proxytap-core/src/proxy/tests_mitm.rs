@@ -50,36 +50,78 @@ fn parse_connect_authenticates_internal_transparent_headers() {
 }
 
 #[test]
-fn select_connect_dial_mode_preserves_pac_direct_for_unmatched_app_when_mitm_enabled() {
+fn select_connect_dial_mode_honors_pac_split_regardless_of_mitm_state() {
     let dir = tempfile::tempdir().unwrap();
     let ca = Arc::new(MitmCaManager::new(dir.path().to_path_buf()));
-    let mitm_cfg = MitmConfig {
-        enabled: true,
-        rules: vec![MitmRule {
-            id: "only-lark".to_string(),
-            name: "Only Lark".to_string(),
-            enabled: true,
-            apps: vec!["Lark".to_string()],
-            hosts: Vec::new(),
-            action: MitmRuleAction::Decrypt,
-            header_rewrites: Vec::new(),
-            url_rules: vec![proxytap_mitm::UrlRewriteRule::default()],
-        }],
-        rules_initialized: true,
-    };
-    let rt = MitmRuntime::new(ca, mitm_cfg, "tok".to_string());
-    rt.update_pac_policy(MitmPacRoutePolicy::PacSplit {
-        proxy_domains: ["google.com".to_string()].into_iter().collect(),
-        direct_domains: ["baidu.com".to_string()].into_iter().collect(),
-    });
 
-    let raw = b"CONNECT www.baidu.com:443 HTTP/1.1\r\nHost: www.baidu.com:443\r\n\r\n";
-    let parsed = parse_connect_request(raw, "tok").expect("valid connect");
-    let dial_mode = super::tls_mitm::select_connect_dial_mode(&parsed, false, Some(&rt));
-    assert!(
-        matches!(dial_mode, UpstreamDialMode::Direct),
-        "non-matching app routed by PAC for a direct domain must still dial Direct, got {dial_mode:?}"
-    );
+    // Verify with BOTH MITM disabled (manual/system proxy without decryption) and MITM enabled.
+    for mitm_enabled in [false, true] {
+        let mitm_cfg = MitmConfig {
+            enabled: mitm_enabled,
+            rules: vec![MitmRule {
+                id: "only-lark".to_string(),
+                name: "Only Lark".to_string(),
+                enabled: true,
+                apps: vec!["Lark".to_string()],
+                hosts: Vec::new(),
+                action: MitmRuleAction::Decrypt,
+                header_rewrites: Vec::new(),
+                url_rules: vec![proxytap_mitm::UrlRewriteRule::default()],
+            }],
+            rules_initialized: true,
+        };
+        let rt = MitmRuntime::new(Arc::clone(&ca), mitm_cfg, "tok".to_string());
+        rt.update_route_policy(LocalRoutePolicy::PacSplit {
+            proxy_domains: ["google.com".to_string()].into_iter().collect(),
+            direct_domains: ["dl.google.com".to_string()].into_iter().collect(),
+        });
+
+        let baidu = parse_connect_request(
+            b"CONNECT www.baidu.com:443 HTTP/1.1\r\nHost: www.baidu.com:443\r\n\r\n",
+            "tok",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                super::tls_mitm::select_connect_dial_mode(&baidu, Some(&rt)),
+                UpstreamDialMode::Direct
+            ),
+            "unmatched domestic host must dial Direct when mitm_enabled={mitm_enabled}"
+        );
+
+        let google = parse_connect_request(
+            b"CONNECT www.google.com:443 HTTP/1.1\r\nHost: www.google.com:443\r\n\r\n",
+            "tok",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                super::tls_mitm::select_connect_dial_mode(&google, Some(&rt)),
+                UpstreamDialMode::Shadowsocks
+            ),
+            "GFWList proxy domain must dial Shadowsocks when mitm_enabled={mitm_enabled}"
+        );
+
+        let dl_google = parse_connect_request(
+            b"CONNECT dl.google.com:443 HTTP/1.1\r\nHost: dl.google.com:443\r\n\r\n",
+            "tok",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                super::tls_mitm::select_connect_dial_mode(&dl_google, Some(&rt)),
+                UpstreamDialMode::Direct
+            ),
+            "direct override domain must dial Direct when mitm_enabled={mitm_enabled}"
+        );
+
+        // Switching policy to AlwaysProxy (Global mode) routes non-loopback domains via Shadowsocks.
+        rt.update_route_policy(LocalRoutePolicy::AlwaysProxy);
+        assert!(matches!(
+            super::tls_mitm::select_connect_dial_mode(&baidu, Some(&rt)),
+            UpstreamDialMode::Shadowsocks
+        ));
+    }
 }
 
 #[cfg(target_os = "macos")]

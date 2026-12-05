@@ -260,9 +260,6 @@ impl PrefsView {
         self.general.http_port_input.update(cx, |s, cx| {
             s.set_value(cfg.http.port.to_string(), window, cx)
         });
-        self.general.pac_port_input.update(cx, |s, cx| {
-            s.set_value(cfg.pac.port.to_string(), window, cx)
-        });
         self.general
             .gfwlist_url_input
             .update(cx, |s, cx| s.set_value(cfg.pac.gfwlist_url, window, cx));
@@ -351,37 +348,6 @@ impl PrefsView {
             );
             return;
         }
-        let Ok(pac_port) = self
-            .general
-            .pac_port_input
-            .read(cx)
-            .value()
-            .trim()
-            .parse::<u16>()
-        else {
-            (self.on_saved)(
-                Some(t!(lang, "prefs.err.pac_port_invalid").to_string()),
-                true,
-                cx,
-            );
-            return;
-        };
-        if pac_port == 0 {
-            (self.on_saved)(
-                Some(t!(lang, "prefs.err.pac_port_zero").to_string()),
-                true,
-                cx,
-            );
-            return;
-        }
-        if http_port == pac_port {
-            (self.on_saved)(
-                Some(t!(lang, "prefs.err.http_pac_port_conflict").to_string()),
-                true,
-                cx,
-            );
-            return;
-        }
         let Ok(log_max_mb) = self
             .general
             .log_max_mb_input
@@ -447,7 +413,6 @@ impl PrefsView {
             port: http_port,
         };
         let pac = PacConfig {
-            port: pac_port,
             gfwlist_url,
             last_updated: existing.pac.last_updated,
             rule_count: existing.pac.rule_count,

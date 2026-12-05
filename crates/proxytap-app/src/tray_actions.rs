@@ -8,7 +8,7 @@ use proxytap_tray::{ControllerError, MitmToggleOutcome, TrayEvent, TraySnapshot}
 
 use crate::platform::{read_clipboard, show_hud_toast, write_clipboard};
 use crate::ui::alert_view::AlertKind;
-use crate::ui::i18n::{format_controller_error, format_transparent_bridge_error};
+use crate::ui::i18n::format_controller_error;
 use crate::ui::pac_rules_view::PacTab;
 use crate::ui::prefs::PrefsTab;
 use crate::ui::window_shell::WindowTarget;
@@ -359,8 +359,8 @@ pub fn handle_tray_event(event: TrayEvent, services: &AppServices, cx: &mut App)
                         }
                         Ok(TransparentStatus::Error(err)) => {
                             open_or_focus_window(
-                                WindowTarget::Alert(AlertKind::transparent_error(
-                                    format_transparent_bridge_error(lang, &err),
+                                WindowTarget::Alert(AlertKind::for_transparent_bridge_error(
+                                    lang, &err,
                                 )),
                                 None,
                                 &bg_services,
@@ -379,8 +379,8 @@ pub fn handle_tray_event(event: TrayEvent, services: &AppServices, cx: &mut App)
                         }
                         Err(err) => {
                             open_or_focus_window(
-                                WindowTarget::Alert(AlertKind::transparent_error(
-                                    format_controller_error(lang, &err),
+                                WindowTarget::Alert(AlertKind::for_transparent_controller_error(
+                                    lang, &err,
                                 )),
                                 None,
                                 &bg_services,

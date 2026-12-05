@@ -5,8 +5,8 @@ use thiserror::Error;
 use tokio::runtime::{Builder, Runtime};
 use tokio_util::sync::CancellationToken;
 
-use crate::pac::{PacError, PacServer, fetch_gfwlist as fetch_gfwlist_async};
-use crate::proxy::{MitmPacRoutePolicy, MitmRuntime};
+use crate::pac::{PacError, fetch_gfwlist as fetch_gfwlist_async};
+use crate::proxy::{LocalRoutePolicy, MitmRuntime};
 use crate::shadowsocks::{EndpointConfig, ShadowsocksError, ShadowsocksHttpServer};
 use proxytap_mitm::MitmConfig;
 use proxytap_traffic::TrafficReporter;
@@ -15,16 +15,13 @@ use proxytap_traffic::TrafficReporter;
 pub struct EngineStartSpec {
     pub http_listen_addr: String,
     pub http_port: u16,
-    pub pac_port: u16,
     pub endpoint: EndpointConfig,
-    pub pac_script: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EngineStatus {
     pub running: bool,
     pub http_addr: Option<SocketAddr>,
-    pub pac_addr: Option<SocketAddr>,
 }
 
 #[derive(Debug, Error)]
@@ -51,17 +48,15 @@ pub trait ProxyEngine: Send + Sync {
     ) -> Result<EngineStatus, CoreError>;
     fn stop(&self);
     fn status(&self) -> EngineStatus;
-    fn update_pac_script(&self, pac_script: String);
     fn update_mitm_config(&self, _config: MitmConfig) {}
     fn update_mitm_ca_trusted(&self, _trusted: bool) {}
-    fn update_mitm_pac_policy(&self, _policy: MitmPacRoutePolicy) {}
+    fn update_route_policy(&self, _policy: LocalRoutePolicy) {}
     fn fetch_gfwlist(&self, url: &str, http_proxy: Option<&str>) -> Result<String, CoreError>;
     fn shutdown(&self);
 }
 
 struct RunningServices {
     http: ShadowsocksHttpServer,
-    pac: PacServer,
     session_conn_cancel: CancellationToken,
 }
 
@@ -126,7 +121,7 @@ impl LocalProxyEngine {
         if let Some(services) = existing {
             services.session_conn_cancel.cancel();
             self.runtime.block_on(async {
-                tokio::join!(services.pac.shutdown(), services.http.shutdown());
+                services.http.shutdown().await;
             });
         }
     }
@@ -148,42 +143,25 @@ impl ProxyEngine for LocalProxyEngine {
         let traffic_rep = self.current_traffic_reporter();
         let started = self.runtime.block_on(async {
             let session_conn_cancel = CancellationToken::new();
-            let (http_res, pac_res) = tokio::join!(
-                ShadowsocksHttpServer::start_with_mitm_and_traffic(
-                    &spec.http_listen_addr,
-                    spec.http_port,
-                    &spec.endpoint,
-                    session_conn_cancel.clone(),
-                    mitm_rt,
-                    traffic_rep,
-                ),
-                PacServer::start(spec.pac_port, spec.pac_script.clone()),
-            );
-
-            match (http_res, pac_res) {
-                (Ok(http), Ok(pac)) => Ok(RunningServices {
-                    http,
-                    pac,
-                    session_conn_cancel,
-                }),
-                (Ok(http), Err(pac_err)) => {
-                    // Roll back HTTP listener cleanly so no socket leaks on partial failure.
-                    http.shutdown().await;
-                    Err(CoreError::Pac(pac_err))
-                }
-                (Err(http_err), Ok(pac)) => {
-                    // Roll back PAC listener cleanly so no socket leaks on partial failure.
-                    pac.shutdown().await;
-                    Err(CoreError::Shadowsocks(http_err))
-                }
-                (Err(http_err), Err(_)) => Err(CoreError::Shadowsocks(http_err)),
-            }
+            let http = ShadowsocksHttpServer::start_with_mitm_and_traffic(
+                &spec.http_listen_addr,
+                spec.http_port,
+                &spec.endpoint,
+                session_conn_cancel.clone(),
+                mitm_rt,
+                traffic_rep,
+            )
+            .await
+            .map_err(CoreError::Shadowsocks)?;
+            Ok::<_, CoreError>(RunningServices {
+                http,
+                session_conn_cancel,
+            })
         })?;
 
         let status = EngineStatus {
             running: true,
             http_addr: Some(started.http.local_addr()),
-            pac_addr: Some(started.pac.local_addr()),
         };
         let mut guard = self.running.lock().map_err(|_| CoreError::LockPoisoned)?;
         *guard = Some(started);
@@ -206,7 +184,6 @@ impl ProxyEngine for LocalProxyEngine {
         };
         let Some(RunningServices {
             http,
-            pac,
             session_conn_cancel,
         }) = prev
         else {
@@ -232,13 +209,10 @@ impl ProxyEngine for LocalProxyEngine {
             {
                 Ok(new_http) => Ok(RunningServices {
                     http: new_http,
-                    pac,
                     session_conn_cancel,
                 }),
                 Err(err) => {
-                    // Release PAC listener & active tunnels so failed hot-swap leaves no orphan socket.
                     session_conn_cancel.cancel();
-                    pac.shutdown().await;
                     Err(CoreError::Shadowsocks(err))
                 }
             }
@@ -247,7 +221,6 @@ impl ProxyEngine for LocalProxyEngine {
         let status = EngineStatus {
             running: true,
             http_addr: Some(started.http.local_addr()),
-            pac_addr: Some(started.pac.local_addr()),
         };
         let mut guard = self.running.lock().map_err(|_| CoreError::LockPoisoned)?;
         *guard = Some(started);
@@ -268,17 +241,8 @@ impl ProxyEngine for LocalProxyEngine {
             Some(s) => EngineStatus {
                 running: true,
                 http_addr: Some(s.http.local_addr()),
-                pac_addr: Some(s.pac.local_addr()),
             },
             None => EngineStatus::default(),
-        }
-    }
-
-    fn update_pac_script(&self, pac_script: String) {
-        if let Ok(guard) = self.running.lock()
-            && let Some(services) = guard.as_ref()
-        {
-            services.pac.update_pac(pac_script);
         }
     }
 
@@ -294,9 +258,9 @@ impl ProxyEngine for LocalProxyEngine {
         }
     }
 
-    fn update_mitm_pac_policy(&self, policy: MitmPacRoutePolicy) {
+    fn update_route_policy(&self, policy: LocalRoutePolicy) {
         if let Some(rt) = self.current_mitm_runtime() {
-            rt.update_pac_policy(policy);
+            rt.update_route_policy(policy);
         }
     }
 
@@ -321,7 +285,7 @@ mod tests {
         let workers = engine.runtime.metrics().num_workers();
         assert!(
             (4..=8).contains(&workers),
-            "LocalProxyEngine should run 4..=8 Tokio worker threads so concurrent TLS/PAC work cannot starve, got {workers}"
+            "LocalProxyEngine should run 4..=8 Tokio worker threads so concurrent TLS/proxy work cannot starve, got {workers}"
         );
     }
 }

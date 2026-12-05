@@ -36,6 +36,7 @@ pub const ERR_WAIT_DISCONNECT_TIMEOUT: i32 = -21;
 pub const ERR_NOT_CONFIGURED: i32 = -22;
 pub const ERR_NOT_CONNECTED: i32 = -23;
 pub const ERR_STOP_TIMEOUT: i32 = -24;
+pub const ERR_EXTENSION_VERSION_MISMATCH: i32 = -25;
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
@@ -73,6 +74,7 @@ fn decode_error_code(code: i32) -> TransparentBridgeErrorCode {
         ERR_NOT_CONFIGURED => TransparentBridgeErrorCode::NotConfigured,
         ERR_NOT_CONNECTED => TransparentBridgeErrorCode::NotConnected,
         ERR_STOP_TIMEOUT => TransparentBridgeErrorCode::StopTimeout,
+        ERR_EXTENSION_VERSION_MISMATCH => TransparentBridgeErrorCode::ExtensionVersionMismatch,
         _ => TransparentBridgeErrorCode::Unknown,
     }
 }
@@ -345,6 +347,10 @@ mod tests {
             ("PT_ERR_NOT_CONFIGURED", ERR_NOT_CONFIGURED),
             ("PT_ERR_NOT_CONNECTED", ERR_NOT_CONNECTED),
             ("PT_ERR_STOP_TIMEOUT", ERR_STOP_TIMEOUT),
+            (
+                "PT_ERR_EXTENSION_VERSION_MISMATCH",
+                ERR_EXTENSION_VERSION_MISMATCH,
+            ),
         ];
 
         assert_eq!(parsed.len(), expected.len(), "header define count mismatch");

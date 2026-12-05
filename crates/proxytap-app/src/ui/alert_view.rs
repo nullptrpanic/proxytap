@@ -8,8 +8,10 @@ use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use proxytap_i18n::{Key, key, t, t_key};
-use proxytap_transparent::TransparentStatus;
-use proxytap_tray::AppLanguage;
+use proxytap_transparent::{
+    TransparentBridgeError, TransparentBridgeErrorCode, TransparentError, TransparentStatus,
+};
+use proxytap_tray::{AppLanguage, ControllerError};
 
 use crate::platform::{
     current_app_bundle_path, open_applications_folder, show_hud_toast, write_clipboard,
@@ -52,6 +54,39 @@ impl AlertKind {
             summary_key: key!("alert.error.transparent_summary"),
             detail,
             show_extension_settings: true,
+        }
+    }
+
+    pub fn transparent_version_mismatch(detail: String) -> Self {
+        Self::Error {
+            title_key: key!("alert.error.transparent_version_mismatch_title"),
+            summary_key: key!("alert.error.transparent_version_mismatch_summary"),
+            detail,
+            show_extension_settings: true,
+        }
+    }
+
+    pub fn for_transparent_bridge_error(lang: AppLanguage, err: &TransparentBridgeError) -> Self {
+        let detail = format_transparent_bridge_error(lang, err);
+        if err.code == TransparentBridgeErrorCode::ExtensionVersionMismatch {
+            Self::transparent_version_mismatch(detail)
+        } else {
+            Self::transparent_error(detail)
+        }
+    }
+
+    pub fn for_transparent_controller_error(lang: AppLanguage, err: &ControllerError) -> Self {
+        let detail = format_controller_error(lang, err);
+        let is_version_mismatch = matches!(
+            err,
+            ControllerError::Transparent(TransparentError::Bridge(b))
+                | ControllerError::TransparentSyncFailed(b)
+                if b.code == TransparentBridgeErrorCode::ExtensionVersionMismatch
+        );
+        if is_version_mismatch {
+            Self::transparent_version_mismatch(detail)
+        } else {
+            Self::transparent_error(detail)
         }
     }
 
@@ -280,9 +315,7 @@ impl AlertView {
                     }
                     Ok(TransparentStatus::Error(err)) => {
                         this.set_kind(
-                            AlertKind::transparent_error(format_transparent_bridge_error(
-                                lang, &err,
-                            )),
+                            AlertKind::for_transparent_bridge_error(lang, &err),
                             window,
                             cx,
                         );
@@ -299,7 +332,7 @@ impl AlertView {
                     }
                     Err(err) => {
                         this.set_kind(
-                            AlertKind::transparent_error(format_controller_error(lang, &err)),
+                            AlertKind::for_transparent_controller_error(lang, &err),
                             window,
                             cx,
                         );

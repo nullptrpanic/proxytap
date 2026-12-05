@@ -74,6 +74,9 @@ pub fn format_transparent_bridge_error(lang: AppLanguage, err: &TransparentBridg
         TransparentBridgeErrorCode::NotConfigured => key!("error.bridge.not_configured"),
         TransparentBridgeErrorCode::NotConnected => key!("error.bridge.not_connected"),
         TransparentBridgeErrorCode::StopTimeout => key!("error.bridge.stop_timeout"),
+        TransparentBridgeErrorCode::ExtensionVersionMismatch => {
+            key!("error.bridge.extension_version_mismatch")
+        }
         TransparentBridgeErrorCode::NeedsApproval => key!("error.bridge.needs_approval"),
         TransparentBridgeErrorCode::NotInApplications => key!("error.bridge.not_in_applications"),
         TransparentBridgeErrorCode::NotReady => key!("error.bridge.not_ready"),
@@ -265,7 +268,6 @@ pub fn format_controller_error(lang: AppLanguage, err: &ControllerError) -> Stri
                     tf!(lang, "error.core.pac_invalid_base64", detail = e)
                 }
                 PacError::InvalidUtf8(e) => tf!(lang, "error.core.pac_invalid_utf8", detail = e),
-                PacError::Io(e) => tf!(lang, "error.core.pac_io", detail = e),
                 PacError::InvalidProxyUrl(d) => {
                     tf!(lang, "error.core.pac_invalid_proxy_url", detail = d)
                 }
@@ -375,6 +377,12 @@ mod tests {
                 TransparentBridgeError::with_detail(
                     TransparentBridgeErrorCode::ActivateFailed,
                     "OSSystemExtensionErrorDomain Code=9",
+                ),
+            )),
+            ControllerError::Transparent(TransparentError::Bridge(
+                TransparentBridgeError::with_detail(
+                    TransparentBridgeErrorCode::ExtensionVersionMismatch,
+                    "running=9, expected=10.704.40000",
                 ),
             )),
             ControllerError::Transparent(TransparentError::Bridge(TransparentBridgeError::new(

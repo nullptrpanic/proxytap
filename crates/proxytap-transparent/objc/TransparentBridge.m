@@ -402,15 +402,20 @@ int32_t proxytap_transparent_status(char **out_error) {
         int32_t loadErrCode = PT_STATUS_OK;
         NSError *err = nil;
         NETransparentProxyManager *mgr = pt_load_manager_sync(3.0, &loadErrCode, &err);
-        if (loadErrCode == PT_STATUS_OK && mgr && mgr.connection.status == NEVPNStatusConnected) {
-            atomic_store(&gNeedsApproval, NO);
-            return PT_STATUS_RUNNING;
-        }
-
         int32_t extState = pt_query_extension_state_sync(2.0);
         if (extState == PT_EXT_STATE_NEEDS_APPROVAL) {
             atomic_store(&gExtensionActivatedThisRun, NO);
             return PT_STATUS_NEEDS_APPROVAL;
+        }
+        if (loadErrCode == PT_STATUS_OK && mgr && mgr.connection.status == NEVPNStatusConnected) {
+            if (extState == PT_EXT_STATE_ENABLED_STALE) {
+                // An older extension binary is still connected; report STOPPED so startup or
+                // recovery upgrades and restarts the tunnel onto the bundled version.
+                atomic_store(&gExtensionActivatedThisRun, NO);
+                return PT_STATUS_STOPPED;
+            }
+            atomic_store(&gNeedsApproval, NO);
+            return PT_STATUS_RUNNING;
         }
 
         if (loadErrCode != PT_STATUS_OK) {
@@ -567,6 +572,21 @@ static int32_t pt_send_message_sync(NETunnelProviderSession *session,
         }
         return PT_ERR_SYNC_REJECTED;
     }
+    NSString *expectedVer = nil;
+    pt_bundled_extension_versions(&expectedVer, NULL);
+    if (expectedVer.length > 0) {
+        NSString *runningVer = [dict[@"bundle_version"] isKindOfClass:[NSString class]]
+            ? dict[@"bundle_version"]
+            : @"";
+        if (![runningVer isEqualToString:expectedVer]) {
+            if (outDetail) {
+                *outDetail = [NSString stringWithFormat:@"running=%@, expected=%@",
+                              runningVer.length > 0 ? runningVer : @"legacy",
+                              expectedVer];
+            }
+            return PT_ERR_EXTENSION_VERSION_MISMATCH;
+        }
+    }
     return PT_STATUS_OK;
 }
 
@@ -584,17 +604,16 @@ int32_t proxytap_transparent_start(const char *config_json, char **out_error) {
             return PT_STATUS_NOT_IN_APPLICATIONS;
         }
 
-        BOOL skipInstall = NO;
-        if (atomic_load(&gExtensionActivatedThisRun)) {
-            int32_t extState = pt_query_extension_state_sync(2.0);
-            if (extState == PT_EXT_STATE_ENABLED_MATCHING) {
-                skipInstall = YES;
-            } else if (extState == PT_EXT_STATE_NEEDS_APPROVAL) {
-                atomic_store(&gExtensionActivatedThisRun, NO);
-                return PT_STATUS_NEEDS_APPROVAL;
-            }
+        int32_t preState = pt_query_extension_state_sync(2.0);
+        if (preState == PT_EXT_STATE_NEEDS_APPROVAL) {
+            atomic_store(&gExtensionActivatedThisRun, NO);
+            return PT_STATUS_NEEDS_APPROVAL;
         }
+        BOOL needsExtensionReplace = (preState != PT_EXT_STATE_ENABLED_MATCHING);
+        BOOL skipInstall = (atomic_load(&gExtensionActivatedThisRun) && !needsExtensionReplace);
+        BOOL didRunInstall = NO;
         if (!skipInstall) {
+            didRunInstall = YES;
             char *installErr = NULL;
             BOOL installTransient = NO;
             int32_t installCode = pt_transparent_install_inner(&installErr, &installTransient);
@@ -627,24 +646,42 @@ int32_t proxytap_transparent_start(const char *config_json, char **out_error) {
             return loadErrCode;
         }
 
-        // If an existing enabled manager already has a live connected tunnel, try hot-syncing
-        // in memory BEFORE mutating preferences so an explicit config rejection neither
-        // disrupts preferences nor tears down a healthy session.
+        // If an existing enabled manager already has a live connected tunnel:
+        // - When the system extension was just installed/upgraded, ALWAYS disconnect first so
+        //   macOS spawns the newly activated extension binary instead of keeping the old PID.
+        // - Otherwise try hot-syncing (which also validates `bundle_version == expectedVer`).
         if (mgr != nil && mgr.enabled && mgr.connection.status == NEVPNStatusConnected) {
             NETunnelProviderSession *liveSession = (NETunnelProviderSession *)mgr.connection;
-            NSString *msgDetail = nil;
-            int32_t syncCode = pt_send_message_sync(liveSession, configStr, 3.0, &msgDetail);
-            if (syncCode == PT_STATUS_OK) {
-                return PT_STATUS_RUNNING;
+            if (!needsExtensionReplace) {
+                NSString *msgDetail = nil;
+                int32_t syncCode = pt_send_message_sync(liveSession, configStr, 3.0, &msgDetail);
+                if (syncCode == PT_STATUS_OK) {
+                    return PT_STATUS_RUNNING;
+                }
+                if (syncCode == PT_ERR_SYNC_REJECTED) {
+                    pt_set_error(out_error, msgDetail);
+                    return syncCode;
+                }
+                if (syncCode == PT_ERR_EXTENSION_VERSION_MISMATCH && !didRunInstall) {
+                    didRunInstall = YES;
+                    char *installErr = NULL;
+                    int32_t installCode = pt_transparent_install_inner(&installErr, NULL);
+                    if (installCode != PT_STATUS_OK) {
+                        if (installErr) {
+                            if (out_error) {
+                                *out_error = installErr;
+                            } else {
+                                free(installErr);
+                            }
+                        }
+                        return installCode;
+                    }
+                }
             }
-            if (syncCode == PT_ERR_SYNC_REJECTED) {
-                pt_set_error(out_error, msgDetail);
-                return syncCode;
-            }
-            // Transport failure or timeout (e.g. unresponsive stale session after sleep/reboot):
-            // stop cleanly and confirm disconnect before saving preferences and starting fresh.
+            // Upgraded extension, version mismatch, or unresponsive stale session: stop cleanly
+            // and confirm disconnect before saving preferences and starting fresh.
             [liveSession stopVPNTunnel];
-            if (!pt_wait_for_disconnect(liveSession, 2.5)) {
+            if (!pt_wait_for_disconnect(liveSession, 3.0)) {
                 return PT_ERR_STOP_UNHEALTHY_TIMEOUT;
             }
         }
@@ -723,21 +760,23 @@ int32_t proxytap_transparent_start(const char *config_json, char **out_error) {
 
         NETunnelProviderSession *session = (NETunnelProviderSession *)mgr.connection;
         if (session.status == NEVPNStatusConnected) {
-            NSString *msgDetail = nil;
-            int32_t syncCode = pt_send_message_sync(session, configStr, 3.0, &msgDetail);
-            if (syncCode == PT_STATUS_OK) {
-                return PT_STATUS_RUNNING;
-            }
-            if (syncCode == PT_ERR_SYNC_REJECTED) {
-                pt_set_error(out_error, msgDetail);
-                return syncCode;
+            if (!needsExtensionReplace) {
+                NSString *msgDetail = nil;
+                int32_t syncCode = pt_send_message_sync(session, configStr, 3.0, &msgDetail);
+                if (syncCode == PT_STATUS_OK) {
+                    return PT_STATUS_RUNNING;
+                }
+                if (syncCode == PT_ERR_SYNC_REJECTED) {
+                    pt_set_error(out_error, msgDetail);
+                    return syncCode;
+                }
             }
             [session stopVPNTunnel];
-            if (!pt_wait_for_disconnect(session, 2.5)) {
+            if (!pt_wait_for_disconnect(session, 3.0)) {
                 return PT_ERR_STOP_UNHEALTHY_TIMEOUT;
             }
         } else if (session.status == NEVPNStatusDisconnecting) {
-            if (!pt_wait_for_disconnect(session, 2.5)) {
+            if (!pt_wait_for_disconnect(session, 3.0)) {
                 return PT_ERR_WAIT_DISCONNECT_TIMEOUT;
             }
         }
@@ -794,7 +833,19 @@ int32_t proxytap_transparent_start(const char *config_json, char **out_error) {
         }
         NEVPNStatus finalStatus = session.status;
         if (finalStatus == NEVPNStatusConnected) {
-            // `startProxy` already applied `configStr` delivered in memory via `startVPNTunnelWithOptions:`.
+            // Confirm via an in-memory IPC handshake that the newly connected extension process
+            // actually matches the bundled `CFBundleVersion` (never silently run a stale binary).
+            NSString *verifyDetail = nil;
+            int32_t verifyCode = pt_send_message_sync(session, configStr, 3.0, &verifyDetail);
+            if (verifyCode == PT_ERR_EXTENSION_VERSION_MISMATCH) {
+                atomic_store(&gExtensionActivatedThisRun, NO);
+                pt_set_error(out_error, verifyDetail);
+                return verifyCode;
+            }
+            if (verifyCode == PT_ERR_SYNC_REJECTED) {
+                pt_set_error(out_error, verifyDetail);
+                return verifyCode;
+            }
             return PT_STATUS_RUNNING;
         }
         if (finalStatus == NEVPNStatusConnecting || finalStatus == NEVPNStatusReasserting) {
@@ -850,7 +901,7 @@ int32_t proxytap_transparent_stop(char **out_error) {
     @autoreleasepool {
         int32_t loadErrCode = PT_STATUS_OK;
         NSError *loadErr = nil;
-        NETransparentProxyManager *mgr = pt_load_manager_sync(1.2, &loadErrCode, &loadErr);
+        NETransparentProxyManager *mgr = pt_load_manager_sync(2.0, &loadErrCode, &loadErr);
         if (loadErrCode != PT_STATUS_OK) {
             pt_set_error(out_error, pt_format_nserror(loadErr));
             return loadErrCode;

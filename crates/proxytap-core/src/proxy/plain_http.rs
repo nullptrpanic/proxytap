@@ -404,7 +404,7 @@ async fn forward_single_plain_http_request(
 
     let dial_direct = mitm_runtime.as_ref().map_or_else(
         || is_loopback_host(&host),
-        |rt| rt.should_pac_dial_direct(&host),
+        |rt| rt.should_route_direct(&host),
     );
     let dial_mode = if dial_direct {
         UpstreamDialMode::Direct

@@ -37,6 +37,23 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
     private var watchedHostPid: pid_t = 0
     private var hostPidWatchdog: DispatchSourceProcess?
 
+    private static var bundleVersion: String {
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? ""
+    }
+
+    private static func makeAckPayload(ok: Bool, udpBlocking: Bool, error: String? = nil) -> Data {
+        var payload: [String: Any] = [
+            "ok": ok,
+            "bundle_version": bundleVersion,
+            "udp_blocking": udpBlocking
+        ]
+        if let error = error {
+            payload["error"] = error
+        }
+        return (try? JSONSerialization.data(withJSONObject: payload))
+            ?? Data("{\"ok\":false,\"error\":\"encode_failed\"}".utf8)
+    }
+
     override func startProxy(
         options: [String: Any]? = nil,
         completionHandler: @escaping (Error?) -> Void
@@ -77,13 +94,17 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
             }
 
             Self.logger.info(
-                "starting transparent proxy (mode=\(initialSnap.mode.rawValue, privacy: .public), local=\(initialSnap.localHttpHost, privacy: .public):\(initialSnap.localHttpPort), hostPid=\(initialSnap.hostPid))"
+                "starting transparent proxy (ver=\(Self.bundleVersion, privacy: .public), mode=\(initialSnap.mode.rawValue, privacy: .public), local=\(initialSnap.localHttpHost, privacy: .public):\(initialSnap.localHttpPort), hostPid=\(initialSnap.hostPid), udpBlock=\(initialSnap.hasActiveUdpBlocking), defaultUdpBlock=\(initialSnap.defaultUdp.block))"
             )
 
             self.settingsCoordinator.start(with: initialSnap) { [weak self] error in
                 if let error = error {
                     Self.logger.error("setTunnelNetworkSettings failed: \(error.localizedDescription, privacy: .public)")
                     self?.relayRegistry.cancelAllAndStop()
+                } else {
+                    Self.logger.info(
+                        "transparent proxy tunnel settings applied (ver=\(Self.bundleVersion, privacy: .public), udpIncluded=\(initialSnap.hasActiveUdpBlocking))"
+                    )
                 }
                 completionHandler(error)
             }
@@ -121,28 +142,32 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
             }
             guard let json = String(data: messageData, encoding: .utf8),
                   let snapshot = self.decodeSnapshot(from: json) else {
-                completionHandler?(Data("{\"ok\":false,\"error\":\"invalid_json\"}".utf8))
+                completionHandler?(Self.makeAckPayload(ok: false, udpBlocking: false, error: "invalid_json"))
                 return
             }
 
             if !self.armHostPidWatchdog(pid_t(snapshot.hostPid)) {
-                completionHandler?(Data("{\"ok\":false,\"error\":\"host_exited\"}".utf8))
+                completionHandler?(Self.makeAckPayload(ok: false, udpBlocking: false, error: "host_exited"))
                 return
             }
 
             self.settingsCoordinator.update(to: snapshot) { err in
                 if let err = err {
                     Self.logger.warning("dynamic setTunnelNetworkSettings failed: \(err.localizedDescription, privacy: .public)")
-                    let payload: [String: Any] = [
-                        "ok": false,
-                        "error": err.localizedDescription
-                    ]
-                    let data = (try? JSONSerialization.data(withJSONObject: payload))
-                        ?? Data("{\"ok\":false,\"error\":\"set_tunnel_settings_failed\"}".utf8)
-                    completionHandler?(data)
+                    completionHandler?(Self.makeAckPayload(
+                        ok: false,
+                        udpBlocking: snapshot.hasActiveUdpBlocking,
+                        error: err.localizedDescription
+                    ))
                     return
                 }
-                completionHandler?(Data("{\"ok\":true}".utf8))
+                Self.logger.info(
+                    "updated transparent proxy config (ver=\(Self.bundleVersion, privacy: .public), udpBlock=\(snapshot.hasActiveUdpBlocking), defaultUdpBlock=\(snapshot.defaultUdp.block))"
+                )
+                completionHandler?(Self.makeAckPayload(
+                    ok: true,
+                    udpBlocking: snapshot.hasActiveUdpBlocking
+                ))
             }
         }
     }

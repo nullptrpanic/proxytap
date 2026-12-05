@@ -8,5 +8,5 @@ mod traffic_tap;
 
 pub use engine::{CoreError, EngineStartSpec, EngineStatus, LocalProxyEngine, ProxyEngine};
 pub use proxy as mitm_proxy;
-pub use proxy::{MitmPacRoutePolicy, MitmRuntime};
+pub use proxy::{LocalRoutePolicy, MitmRuntime};
 pub use shadowsocks::{EndpointConfig, ShadowsocksCipher, ShadowsocksError, ShadowsocksHttpServer};

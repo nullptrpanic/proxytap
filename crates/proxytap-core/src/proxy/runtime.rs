@@ -31,22 +31,22 @@ const MAX_UPSTREAM_SESSION_SERVERS: usize = 256;
 const MAX_TLS13_TICKETS_PER_SERVER: usize = 8;
 const UPSTREAM_TLS_SESSION_TTL: Duration = Duration::from_secs(300);
 
-/// Controls whether non-transparent (System Proxy / PAC) MITM connections dial upstream
-/// via Shadowsocks or directly when PAC split-tunneling is active.
+/// Controls how non-transparent connections (macOS System Proxy or manually configured
+/// `http_proxy=http://127.0.0.1:<port>`) dial upstream, completely independent of MITM state.
 #[derive(Debug, Clone, Default)]
-pub enum MitmPacRoutePolicy {
-    /// Always route upstream via Shadowsocks (Global mode or explicit proxy).
+pub enum LocalRoutePolicy {
+    /// Route all non-loopback traffic upstream via Shadowsocks (Global or Manual mode).
     #[default]
     AlwaysProxy,
-    /// In PAC mode, route matching PAC proxy domains via Shadowsocks and direct domains directly
-    /// so MITM-intercepted China/LAN sites never lose split-tunneling speed.
+    /// In PAC / Rule mode, route matching GFWList + user proxy domains via Shadowsocks and
+    /// dial non-matching / direct-override / LAN hosts directly.
     PacSplit {
         proxy_domains: HashSet<String>,
         direct_domains: HashSet<String>,
     },
 }
 
-impl MitmPacRoutePolicy {
+impl LocalRoutePolicy {
     /// Returns `true` if `host` should dial upstream directly instead of via Shadowsocks.
     pub fn should_dial_direct(&self, host: &str) -> bool {
         if is_loopback_host(host) {
@@ -261,7 +261,7 @@ pub(crate) struct ResolvedDownstreamKey {
 pub struct MitmRuntime {
     ca: Arc<MitmCaManager>,
     config: RwLock<MitmConfig>,
-    pac_policy: RwLock<MitmPacRoutePolicy>,
+    route_policy: RwLock<LocalRoutePolicy>,
     ca_trusted: AtomicBool,
     policy_epoch: AtomicU64,
     policy_tx: tokio::sync::watch::Sender<u64>,
@@ -315,7 +315,7 @@ impl MitmRuntime {
         Arc::new(Self {
             ca,
             config: RwLock::new(initial_config),
-            pac_policy: RwLock::new(MitmPacRoutePolicy::AlwaysProxy),
+            route_policy: RwLock::new(LocalRoutePolicy::AlwaysProxy),
             ca_trusted: AtomicBool::new(true),
             policy_epoch: AtomicU64::new(0),
             policy_tx,
@@ -380,8 +380,8 @@ impl MitmRuntime {
         self.bump_policy_epoch();
     }
 
-    pub fn update_pac_policy(&self, policy: MitmPacRoutePolicy) {
-        if let Ok(mut guard) = self.pac_policy.write() {
+    pub fn update_route_policy(&self, policy: LocalRoutePolicy) {
+        if let Ok(mut guard) = self.route_policy.write() {
             *guard = policy;
         }
         self.upstream_session_store.clear();
@@ -514,8 +514,8 @@ impl MitmRuntime {
         evaluate_header_rewrite(&cfg, flow, 0)
     }
 
-    pub(crate) fn should_pac_dial_direct(&self, host: &str) -> bool {
-        self.pac_policy
+    pub(crate) fn should_route_direct(&self, host: &str) -> bool {
+        self.route_policy
             .read()
             .map(|p| p.should_dial_direct(host))
             .unwrap_or_else(|_| is_loopback_host(host))

@@ -14,6 +14,14 @@ enum NetworkSettingsBuilder {
         ("fc00::", 7)
     ]
 
+    /// Additional UDP-only kernel exclusions so multicast/broadcast protocols (mDNS/Bonjour,
+    /// AirDrop, local discovery, DHCP) never enter UDP flow-divert when Default Fallback blocks UDP.
+    static let udpOnlyExcludedCIDRs: [(String, Int)] = [
+        ("224.0.0.0", 4),
+        ("255.255.255.255", 32),
+        ("ff00::", 8)
+    ]
+
     /// Fingerprint of the dynamic excluded literal endpoints so `setTunnelNetworkSettings`
     /// is only re-applied when kernel-level exclusions actually change.
     static func exclusionFingerprint(for snapshot: RuntimeSnapshot) -> String {
@@ -47,6 +55,11 @@ enum NetworkSettingsBuilder {
         for proto in protocols {
             for (addr, prefix) in builtinExcludedCIDRs {
                 excluded.append(makeExcludeRule(address: addr, port: "0", prefix: prefix, protocol: proto))
+            }
+            if proto == .UDP {
+                for (addr, prefix) in udpOnlyExcludedCIDRs {
+                    excluded.append(makeExcludeRule(address: addr, port: "0", prefix: prefix, protocol: proto))
+                }
             }
 
             // Exclude literal Shadowsocks server IP so proxy traffic never enters kernel flow-divert.

@@ -16,8 +16,7 @@ struct FakeEngine {
     fail_start: Mutex<bool>,
     start_count: Mutex<usize>,
     switch_count: Mutex<usize>,
-    pac_updates: Mutex<Vec<String>>,
-    mitm_pac_is_split: Mutex<Vec<bool>>,
+    route_policy_is_split: Mutex<Vec<bool>>,
 }
 
 impl ProxyEngine for FakeEngine {
@@ -35,10 +34,6 @@ impl ProxyEngine for FakeEngine {
             http_addr: Some(SocketAddr::new(
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 spec.http_port,
-            )),
-            pac_addr: Some(SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-                spec.pac_port,
             )),
         })
     }
@@ -63,7 +58,6 @@ impl ProxyEngine for FakeEngine {
         Ok(EngineStatus {
             running: true,
             http_addr: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), http_port)),
-            pac_addr: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1089)),
         })
     }
 
@@ -76,17 +70,12 @@ impl ProxyEngine for FakeEngine {
         EngineStatus {
             running,
             http_addr: running.then(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1087)),
-            pac_addr: running.then(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1089)),
         }
     }
 
-    fn update_pac_script(&self, pac_script: String) {
-        self.pac_updates.lock().unwrap().push(pac_script);
-    }
-
-    fn update_mitm_pac_policy(&self, policy: proxytap_core::MitmPacRoutePolicy) {
-        let is_split = matches!(policy, proxytap_core::MitmPacRoutePolicy::PacSplit { .. });
-        self.mitm_pac_is_split.lock().unwrap().push(is_split);
+    fn update_route_policy(&self, policy: proxytap_core::LocalRoutePolicy) {
+        let is_split = matches!(policy, proxytap_core::LocalRoutePolicy::PacSplit { .. });
+        self.route_policy_is_split.lock().unwrap().push(is_split);
     }
 
     fn fetch_gfwlist(&self, _url: &str, _http_proxy: Option<&str>) -> Result<String, CoreError> {
@@ -140,17 +129,6 @@ impl SysProxyBackend for FakeSysProxy {
             .lock()
             .unwrap()
             .push(format!("login_item:{enabled}"));
-        Ok(())
-    }
-
-    fn apply_pac(&self, pac_url: &str) -> Result<(), SysProxyError> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("apply_pac:{pac_url}"));
-        if let Some(err) = self.fail_apply_error.lock().unwrap().take() {
-            return Err(err);
-        }
         Ok(())
     }
 
@@ -242,8 +220,8 @@ fn unapproved_helper_keeps_core_running_and_auto_applies_on_approval() {
 
     assert!(!ctrl.tray_snapshot().helper_needs_approval);
     assert!(
-        sys.calls().iter().any(|c| c.starts_with("apply_pac:")),
-        "expected apply_pac after approval, got: {:?}",
+        sys.calls().iter().any(|c| c.starts_with("apply_global:")),
+        "expected apply_global after approval, got: {:?}",
         sys.calls()
     );
 }
@@ -481,9 +459,9 @@ fn transparent_proxy_adapts_http_port_coexists_with_sysproxy_and_stops_on_disabl
     )
     .unwrap();
 
-    // 1. Enable master proxy -> system proxy PAC applied, transparent proxy stays off.
+    // 1. Enable master proxy -> system proxy applied directly to local HTTP proxy, transparent proxy stays off.
     ctrl.set_enabled(true).unwrap();
-    assert!(sys.calls().iter().any(|c| c.starts_with("apply_pac:")));
+    assert!(sys.calls().iter().any(|c| c.starts_with("apply_global:")));
     assert!(transparent.events().is_empty());
 
     // 2. Enable transparent proxy -> starts with local port 1087, does NOT clear system proxy.
@@ -916,9 +894,6 @@ fn shutdown_blocks_in_flight_enable_from_leaving_dangling_system_proxy() {
         fn set_login_item(&self, _enabled: bool) -> Result<(), SysProxyError> {
             Ok(())
         }
-        fn apply_pac(&self, _pac_url: &str) -> Result<(), SysProxyError> {
-            Ok(())
-        }
         fn apply_global(&self, _host: &str, _port: u16) -> Result<(), SysProxyError> {
             self.calls.lock().unwrap().push("apply_global".to_string());
             if let Some(tx) = self.entered_tx.lock().unwrap().take() {
@@ -1194,7 +1169,7 @@ fn system_proxy_and_transparent_proxy_toggle_independently_and_legacy_manual_mig
 
     // Enable system proxy -> both are now ON simultaneously!
     ctrl.set_system_proxy_enabled(true).unwrap();
-    assert!(sys.calls().iter().any(|c| c.starts_with("apply_pac:")));
+    assert!(sys.calls().iter().any(|c| c.starts_with("apply_global:")));
     assert!(ctrl.tray_snapshot().system_proxy_enabled);
     assert!(ctrl.tray_snapshot().transparent_enabled);
 
@@ -2131,48 +2106,43 @@ fn xpc_transport_timeout_keeps_sysproxy_clear_obligation_on_disable() {
 }
 
 #[test]
-fn pac_hot_reload_after_approval_records_sysproxy_applied_and_generates_unique_urls() {
+fn pac_rule_edits_hot_reload_local_route_policy_without_mutating_system_proxy() {
     let dir = tempdir().unwrap();
     let store = ConfigStore::new(dir.path().to_path_buf());
     store.save(&sample_config(false, ProxyMode::Pac)).unwrap();
 
     let engine = Arc::new(FakeEngine::default());
-    // Initially RequiresApproval when user enables ProxyTap -> `sysproxy_applied` starts false.
-    let sys = Arc::new(FakeSysProxy::with_status(DaemonStatus::RequiresApproval));
+    let sys = Arc::new(FakeSysProxy::with_status(DaemonStatus::Enabled));
     let ctrl = TrayAppController::new(store, engine.clone(), sys.clone(), None).unwrap();
     ctrl.set_enabled(true).unwrap();
-    assert!(ctrl.tray_snapshot().helper_needs_approval);
+    let calls_before = sys.calls().len();
 
-    // User approves daemon in System Settings, then edits user PAC rules twice within the same second.
-    *sys.status.lock().unwrap() = DaemonStatus::Enabled;
+    // Editing user PAC rules updates the live Rust route policy in-memory without touching macOS sysproxy.
     ctrl.set_user_rules("||example.com\n").unwrap();
     ctrl.set_user_rules("||example.com\n||openai.com\n")
         .unwrap();
-    assert!(
-        !ctrl.tray_snapshot().helper_needs_approval,
-        "PAC hot-reload must sync helper_needs_approval via record_sysproxy_apply_outcome"
+    assert_eq!(
+        sys.calls().len(),
+        calls_before,
+        "editing PAC rules must NOT mutate macOS system proxy when using unified local HTTP proxy"
+    );
+    assert_eq!(
+        engine.route_policy_is_split.lock().unwrap().last().copied(),
+        Some(true),
+        "editing PAC rules in PAC mode must push LocalRoutePolicy::PacSplit to engine"
     );
 
-    let pac_calls: Vec<String> = sys
-        .calls
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|c| c.starts_with("apply_pac:"))
-        .cloned()
-        .collect();
-    assert_eq!(pac_calls.len(), 2);
-    assert_ne!(
-        pac_calls[0], pac_calls[1],
-        "consecutive PAC hot-reloads within 1s must emit distinct cache-busting URLs"
-    );
-
-    // Switching to Manual MUST clear the system PAC applied during hot-reload.
+    // Switching to Manual clears the HTTP/HTTPS system proxy applied on enable.
     ctrl.set_mode(ProxyMode::Manual).unwrap();
-    let calls = sys.calls.lock().unwrap().clone();
+    let calls = sys.calls();
     assert!(
         calls.iter().any(|c| c == "clear"),
-        "switching to Manual after PAC hot-reload must clear system proxy (calls={calls:?})"
+        "switching to Manual must clear system proxy (calls={calls:?})"
+    );
+    assert_eq!(
+        engine.route_policy_is_split.lock().unwrap().last().copied(),
+        Some(false),
+        "switching to Manual must switch local route policy to AlwaysProxy"
     );
 }
 
@@ -2575,9 +2545,14 @@ fn cold_boot_transparent_start_failure_recovers_via_watchdog_and_menu_refresh() 
     ctrl.reconcile_on_launch().unwrap();
     assert_eq!(*tp.start_calls.lock().unwrap(), 1);
     assert!(ctrl.tray_snapshot().transparent_enabled);
-    assert_eq!(
-        ctrl.tray_snapshot().transparent_status,
-        TransparentStatus::Stopped
+    assert!(
+        matches!(
+            ctrl.tray_snapshot().transparent_status,
+            TransparentStatus::Error(ref e)
+                if e.code == TransparentBridgeErrorCode::StartTunnelFailed
+        ),
+        "cold-boot start failure must preserve Error status for observability, got {:?}",
+        ctrl.tray_snapshot().transparent_status
     );
 
     // Watchdog tick retries once NE is ready and converges to Running.
@@ -3105,9 +3080,6 @@ fn save_preferences_surfaces_login_item_failure_and_allows_retry() {
             }
             Ok(())
         }
-        fn apply_pac(&self, _pac_url: &str) -> Result<(), SysProxyError> {
-            Ok(())
-        }
         fn apply_global(&self, _host: &str, _port: u16) -> Result<(), SysProxyError> {
             Ok(())
         }
@@ -3190,7 +3162,6 @@ fn stale_gfwlist_fetch_after_url_change_is_discarded() {
         fn status(&self) -> EngineStatus {
             EngineStatus::default()
         }
-        fn update_pac_script(&self, _pac_script: String) {}
         fn fetch_gfwlist(
             &self,
             _url: &str,
@@ -3575,7 +3546,7 @@ fn set_transparent_enabled_resync_preserves_dirty_flag_on_concurrent_edit() {
 }
 
 #[test]
-fn pac_omits_mitm_interception_and_uses_always_proxy_while_transparent_proxy_is_enabled() {
+fn pac_mode_keeps_local_pac_split_consistent_across_transparent_and_sysproxy_toggles() {
     let dir = tempdir().unwrap();
     let store = ConfigStore::new(dir.path().to_path_buf());
     let mut cfg = Config {
@@ -3608,58 +3579,151 @@ fn pac_omits_mitm_interception_and_uses_always_proxy_while_transparent_proxy_is_
     )
     .unwrap();
 
-    // 1. PAC + MITM without Transparent Proxy: PAC embeds `mitmShouldIntercept` and MITM uses `PacSplit`.
+    // 1. PAC mode pushes LocalRoutePolicy::PacSplit and applies direct HTTP system proxy.
     ctrl.set_enabled(true).unwrap();
-    let (_, _, pac_before) = ctrl.pac_overview();
-    assert!(
-        pac_before.contains("mitmShouldIntercept"),
-        "PAC-only MITM mode must inject mitmShouldIntercept into proxy.pac"
-    );
     assert_eq!(
-        engine.mitm_pac_is_split.lock().unwrap().last().copied(),
+        engine.route_policy_is_split.lock().unwrap().last().copied(),
         Some(true),
-        "PAC-only MITM mode must use PacSplit upstream policy"
+        "PAC mode must use PacSplit on the unified local HTTP proxy"
+    );
+    assert!(
+        sys.calls()
+            .iter()
+            .any(|c| c == "apply_global:127.0.0.1:1087"),
+        "System Proxy in PAC mode must point directly to local HTTP proxy, got {:?}",
+        sys.calls()
     );
 
-    // 2. Enabling Transparent Proxy alongside PAC + MITM must hot-reload PAC WITHOUT
-    //    `mitmShouldIntercept` (so non-GFWList hosts like chat.openai.com do NOT bypass
-    //    Transparent Proxy rules) and switch non-transparent MITM policy to `AlwaysProxy`.
+    // 2. Enabling Transparent Proxy or disabling System Proxy keeps PacSplit active on local proxy
+    //    so manually copied `http_proxy=http://127.0.0.1:1087` always honors PAC rules!
     ctrl.set_transparent_enabled(true).unwrap();
-    let pac_after_tp_on = engine
-        .pac_updates
-        .lock()
-        .unwrap()
-        .last()
-        .cloned()
-        .expect("PAC should hot-reload on transparent enable");
-    assert!(
-        !pac_after_tp_on.contains("mitmShouldIntercept"),
-        "PAC must NOT embed mitmShouldIntercept when Transparent Proxy is enabled"
-    );
-    let (_, _, overview_tp_on) = ctrl.pac_overview();
-    assert!(!overview_tp_on.contains("mitmShouldIntercept"));
+    ctrl.set_system_proxy_enabled(false).unwrap();
     assert_eq!(
-        engine.mitm_pac_is_split.lock().unwrap().last().copied(),
-        Some(false),
-        "Transparent + PAC coexistence must use AlwaysProxy for non-transparent MITM flows"
+        engine.route_policy_is_split.lock().unwrap().last().copied(),
+        Some(true),
+        "Local proxy must stay in PacSplit while mode == ProxyMode::Pac even with Transparent ON / SysProxy OFF"
     );
 
-    // 3. Disabling Transparent Proxy restores `mitmShouldIntercept` and `PacSplit`.
-    ctrl.set_transparent_enabled(false).unwrap();
-    let pac_after_tp_off = engine
-        .pac_updates
-        .lock()
-        .unwrap()
-        .last()
-        .cloned()
-        .expect("PAC should hot-reload on transparent disable");
-    assert!(
-        pac_after_tp_off.contains("mitmShouldIntercept"),
-        "Disabling Transparent Proxy must restore mitmShouldIntercept in PAC"
-    );
+    // 3. Switching to Global mode switches local proxy to AlwaysProxy.
+    ctrl.set_mode(ProxyMode::Global).unwrap();
     assert_eq!(
-        engine.mitm_pac_is_split.lock().unwrap().last().copied(),
-        Some(true),
-        "Disabling Transparent Proxy must restore PacSplit in PAC mode"
+        engine.route_policy_is_split.lock().unwrap().last().copied(),
+        Some(false),
+        "Global mode must switch local proxy route policy to AlwaysProxy"
+    );
+}
+
+#[test]
+fn extension_version_mismatch_escalates_to_restart_and_preserves_error_if_still_stale() {
+    use proxytap_transparent::{
+        TransparentAction, TransparentError, TransparentProxyBackend, TransparentRuntimeSnapshot,
+        TransparentStatus, UdpPolicy,
+    };
+
+    struct StaleExtensionTp {
+        start_calls: Mutex<usize>,
+        sync_calls: Mutex<usize>,
+        still_stale_after_restart: Mutex<bool>,
+    }
+
+    impl TransparentProxyBackend for StaleExtensionTp {
+        fn status(&self) -> TransparentStatus {
+            TransparentStatus::Running
+        }
+        fn install_extension(&self) -> Result<TransparentStatus, TransparentError> {
+            Ok(TransparentStatus::Stopped)
+        }
+        fn start(
+            &self,
+            _snapshot: &TransparentRuntimeSnapshot,
+        ) -> Result<TransparentStatus, TransparentError> {
+            *self.start_calls.lock().unwrap() += 1;
+            if *self.still_stale_after_restart.lock().unwrap() {
+                Err(TransparentError::Bridge(
+                    TransparentBridgeError::with_detail(
+                        TransparentBridgeErrorCode::ExtensionVersionMismatch,
+                        "running=9, expected=10.704.40000",
+                    ),
+                ))
+            } else {
+                Ok(TransparentStatus::Running)
+            }
+        }
+        fn sync_config(
+            &self,
+            _snapshot: &TransparentRuntimeSnapshot,
+        ) -> Result<(), TransparentError> {
+            *self.sync_calls.lock().unwrap() += 1;
+            Err(TransparentError::Bridge(
+                TransparentBridgeError::with_detail(
+                    TransparentBridgeErrorCode::ExtensionVersionMismatch,
+                    "running=9, expected=10.704.40000",
+                ),
+            ))
+        }
+        fn stop(&self) -> Result<(), TransparentError> {
+            Ok(())
+        }
+        fn open_extension_settings(&self) {}
+    }
+
+    let dir = tempdir().unwrap();
+    let store = ConfigStore::new(dir.path().to_path_buf());
+    let mut cfg = sample_config(true, ProxyMode::Pac);
+    cfg.system_proxy_enabled = false;
+    cfg.transparent.enabled = true;
+    store.save(&cfg).unwrap();
+
+    let tp = Arc::new(StaleExtensionTp {
+        start_calls: Mutex::new(0),
+        sync_calls: Mutex::new(0),
+        still_stale_after_restart: Mutex::new(false),
+    });
+    let ctrl = TrayAppController::with_transparent(
+        store,
+        Arc::new(FakeEngine::default()),
+        Arc::new(FakeSysProxy::with_status(DaemonStatus::Enabled)),
+        tp.clone(),
+        None,
+    )
+    .unwrap();
+
+    // Launch succeeds on initial start.
+    ctrl.reconcile_on_launch().unwrap();
+    assert_eq!(*tp.start_calls.lock().unwrap(), 1);
+    assert_eq!(
+        ctrl.tray_snapshot().transparent_status,
+        TransparentStatus::Running
+    );
+
+    // Next save hits ExtensionVersionMismatch on sync -> MUST escalate to start() to upgrade!
+    *tp.still_stale_after_restart.lock().unwrap() = true;
+    let err = ctrl
+        .save_transparent_config(
+            TransparentAction::Direct,
+            None,
+            UdpPolicy {
+                block: true,
+                allow_ports: vec!["53".to_string()],
+            },
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect_err("persistent version mismatch after restart must surface error");
+    assert_eq!(*tp.sync_calls.lock().unwrap(), 1);
+    assert_eq!(*tp.start_calls.lock().unwrap(), 2);
+    assert!(matches!(
+        err,
+        proxytap_tray::controller::ControllerError::TransparentSyncFailed(ref b)
+            if b.code == TransparentBridgeErrorCode::ExtensionVersionMismatch
+    ));
+    assert!(
+        matches!(
+            ctrl.tray_snapshot().transparent_status,
+            TransparentStatus::Error(ref b)
+                if b.code == TransparentBridgeErrorCode::ExtensionVersionMismatch
+        ),
+        "persistent version mismatch must stay visible in transparent_status instead of being overwritten by status(), got {:?}",
+        ctrl.tray_snapshot().transparent_status
     );
 }

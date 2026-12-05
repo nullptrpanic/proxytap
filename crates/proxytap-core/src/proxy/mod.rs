@@ -22,5 +22,5 @@ pub use connect::{
     INTERNAL_UPSTREAM_AUTH_HEADER, INTERNAL_UPSTREAM_HEADER,
 };
 pub use dial::PrefixedStream;
-pub use runtime::{MitmPacRoutePolicy, MitmRuntime};
+pub use runtime::{LocalRoutePolicy, MitmRuntime};
 pub use tls_mitm::serve_http_or_mitm_connection;
