@@ -145,6 +145,7 @@ EXT_SOURCES=(
   "$EXT_SRC_DIR/ProcessIdentityResolver.swift"
   "$EXT_SRC_DIR/TunnelSettingsCoordinator.swift"
   "$EXT_SRC_DIR/TcpRelay.swift"
+  "$EXT_SRC_DIR/UdpRelay.swift"
   "$EXT_SRC_DIR/TransparentProxyProvider.swift"
 )
 

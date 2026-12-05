@@ -14,12 +14,13 @@ pub use backend::{
     TransparentProxyBackend,
 };
 pub use matcher::{
-    DetailedMatchResult, FlowContext, HostTokenError, HostTokenKind, MatchDecision,
-    RuleMatchOrigin, classify_host_token, evaluate_flow, evaluate_flow_detailed,
-    is_builtin_bypass_host, split_rule_tokens, validate_app_token,
+    DetailedMatchResult, FlowContext, HostTokenError, HostTokenKind, MatchDecision, PortTokenError,
+    PortTokenKind, RuleMatchOrigin, UdpDecision, classify_host_token, classify_port_token,
+    evaluate_flow, evaluate_flow_detailed, evaluate_udp_flow, is_builtin_bypass_host,
+    matches_udp_allow_ports, split_rule_tokens, udp_flow_may_be_blocked, validate_app_token,
 };
 pub use model::{
     ResolvedProxyEndpoint, TransparentAction, TransparentBridgeError, TransparentBridgeErrorCode,
     TransparentConfig, TransparentMode, TransparentProxyServer, TransparentRule,
-    TransparentRuntimeSnapshot, TransparentStatus, is_valid_proxy_host,
+    TransparentRuntimeSnapshot, TransparentStatus, UdpPolicy, is_valid_proxy_host,
 };

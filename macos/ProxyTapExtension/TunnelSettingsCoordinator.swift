@@ -17,7 +17,7 @@ enum NetworkSettingsBuilder {
     /// Fingerprint of the dynamic excluded literal endpoints so `setTunnelNetworkSettings`
     /// is only re-applied when kernel-level exclusions actually change.
     static func exclusionFingerprint(for snapshot: RuntimeSnapshot) -> String {
-        var items: [String] = []
+        var items: [String] = [snapshot.hasActiveUdpBlocking ? "udp:1" : "udp:0"]
         if let ssHost = snapshot.ssServerHost.map({ IPAddressUtil.normalize($0) }),
            IPAddressUtil.isIPLiteral(ssHost) {
             items.append("ss:\(ssHost):\(snapshot.ssServerPort)")
@@ -35,53 +35,39 @@ enum NetworkSettingsBuilder {
     static func buildSettings(for snapshot: RuntimeSnapshot) -> NETransparentProxyNetworkSettings {
         let settings = NETransparentProxyNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
 
-        // Apple-sanctioned wildcard rule: nil remote/local matches all outbound IPv4 + IPv6 TCP
-        // traffic except loopback (avoids invalid `0.0.0.0` + port `"0"` rejection).
-        let includeAllTCP: NENetworkRule
-        if #available(macOS 15.0, *) {
-            includeAllTCP = NENetworkRule(
-                remoteNetworkEndpoint: nil,
-                remotePrefix: 0,
-                localNetworkEndpoint: nil,
-                localPrefix: 0,
-                protocol: .TCP,
-                direction: .outbound
-            )
-        } else {
-            includeAllTCP = NENetworkRule(
-                remoteNetwork: nil,
-                remotePrefix: 0,
-                localNetwork: nil,
-                localPrefix: 0,
-                protocol: .TCP,
-                direction: .outbound
-            )
+        let includeUdp = snapshot.hasActiveUdpBlocking
+        var included: [NENetworkRule] = [makeIncludeAllRule(protocol: .TCP)]
+        if includeUdp {
+            included.append(makeIncludeAllRule(protocol: .UDP))
         }
-        settings.includedNetworkRules = [includeAllTCP]
+        settings.includedNetworkRules = included
 
+        let protocols: [NENetworkRule.`Protocol`] = includeUdp ? [.TCP, .UDP] : [.TCP]
         var excluded: [NENetworkRule] = []
-        for (addr, prefix) in builtinExcludedCIDRs {
-            excluded.append(makeExcludeRule(address: addr, port: "0", prefix: prefix))
-        }
+        for proto in protocols {
+            for (addr, prefix) in builtinExcludedCIDRs {
+                excluded.append(makeExcludeRule(address: addr, port: "0", prefix: prefix, protocol: proto))
+            }
 
-        // Exclude literal Shadowsocks server IP so proxy traffic never enters kernel flow-divert.
-        if let ssHost = snapshot.ssServerHost.map({ IPAddressUtil.normalize($0) }),
-           IPAddressUtil.isIPLiteral(ssHost),
-           !IPAddressUtil.isBuiltinBypassHost(ssHost) {
-            let prefix = IPAddressUtil.parseIPv4(ssHost) != nil ? 32 : 128
-            let portStr = snapshot.ssServerPort > 0 && snapshot.ssServerPort != 53
-                ? String(snapshot.ssServerPort)
-                : "0"
-            excluded.append(makeExcludeRule(address: ssHost, port: portStr, prefix: prefix))
-        }
+            // Exclude literal Shadowsocks server IP so proxy traffic never enters kernel flow-divert.
+            if let ssHost = snapshot.ssServerHost.map({ IPAddressUtil.normalize($0) }),
+               IPAddressUtil.isIPLiteral(ssHost),
+               !IPAddressUtil.isBuiltinBypassHost(ssHost) {
+                let prefix = IPAddressUtil.parseIPv4(ssHost) != nil ? 32 : 128
+                let portStr = snapshot.ssServerPort > 0 && snapshot.ssServerPort != 53
+                    ? String(snapshot.ssServerPort)
+                    : "0"
+                excluded.append(makeExcludeRule(address: ssHost, port: portStr, prefix: prefix, protocol: proto))
+            }
 
-        // Exclude literal custom proxy IPs as extra defense-in-depth alongside Layer 3 immunity.
-        for proxy in snapshot.proxies {
-            let host = IPAddressUtil.normalize(proxy.host)
-            if IPAddressUtil.isIPLiteral(host), !IPAddressUtil.isBuiltinBypassHost(host) {
-                let prefix = IPAddressUtil.parseIPv4(host) != nil ? 32 : 128
-                let portStr = proxy.port > 0 && proxy.port != 53 ? String(proxy.port) : "0"
-                excluded.append(makeExcludeRule(address: host, port: portStr, prefix: prefix))
+            // Exclude literal custom proxy IPs as extra defense-in-depth alongside Layer 3 immunity.
+            for proxy in snapshot.proxies {
+                let host = IPAddressUtil.normalize(proxy.host)
+                if IPAddressUtil.isIPLiteral(host), !IPAddressUtil.isBuiltinBypassHost(host) {
+                    let prefix = IPAddressUtil.parseIPv4(host) != nil ? 32 : 128
+                    let portStr = proxy.port > 0 && proxy.port != 53 ? String(proxy.port) : "0"
+                    excluded.append(makeExcludeRule(address: host, port: portStr, prefix: prefix, protocol: proto))
+                }
             }
         }
 
@@ -89,7 +75,34 @@ enum NetworkSettingsBuilder {
         return settings
     }
 
-    private static func makeExcludeRule(address: String, port: String, prefix: Int) -> NENetworkRule {
+    private static func makeIncludeAllRule(protocol proto: NENetworkRule.`Protocol`) -> NENetworkRule {
+        if #available(macOS 15.0, *) {
+            return NENetworkRule(
+                remoteNetworkEndpoint: nil,
+                remotePrefix: 0,
+                localNetworkEndpoint: nil,
+                localPrefix: 0,
+                protocol: proto,
+                direction: .outbound
+            )
+        } else {
+            return NENetworkRule(
+                remoteNetwork: nil,
+                remotePrefix: 0,
+                localNetwork: nil,
+                localPrefix: 0,
+                protocol: proto,
+                direction: .outbound
+            )
+        }
+    }
+
+    private static func makeExcludeRule(
+        address: String,
+        port: String,
+        prefix: Int,
+        protocol proto: NENetworkRule.`Protocol`
+    ) -> NENetworkRule {
         if #available(macOS 15.0, *) {
             let portNum = UInt16(port) ?? 0
             let nwPort: Network.NWEndpoint.Port = portNum == 0 ? .any : (Network.NWEndpoint.Port(rawValue: portNum) ?? .any)
@@ -99,7 +112,7 @@ enum NetworkSettingsBuilder {
                 remotePrefix: prefix,
                 localNetworkEndpoint: nil,
                 localPrefix: 0,
-                protocol: .TCP,
+                protocol: proto,
                 direction: .outbound
             )
         } else {
@@ -109,7 +122,7 @@ enum NetworkSettingsBuilder {
                 remotePrefix: prefix,
                 localNetwork: nil,
                 localPrefix: 0,
-                protocol: .TCP,
+                protocol: proto,
                 direction: .outbound
             )
         }

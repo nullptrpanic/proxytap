@@ -43,6 +43,23 @@ pub fn is_valid_proxy_host(raw: &str) -> bool {
         .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@' | '\\'))
 }
 
+/// Per-rule (or default fallback) UDP policy in Transparent Proxy mode.
+/// When `block` is true, outbound non-LAN UDP packets whose destination port is not matched by
+/// `allow_ports` (e.g. `53`, `123`, `0-123`) are rejected so QUIC/HTTP3 falls back to TCP.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UdpPolicy {
+    #[serde(default)]
+    pub block: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_ports: Vec<String>,
+}
+
+impl UdpPolicy {
+    pub fn is_default(&self) -> bool {
+        !self.block && self.allow_ports.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransparentRule {
     pub id: String,
@@ -59,6 +76,8 @@ pub struct TransparentRule {
     pub action: TransparentAction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_id: Option<String>,
+    #[serde(default, skip_serializing_if = "UdpPolicy::is_default")]
+    pub udp: UdpPolicy,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +88,8 @@ pub struct TransparentConfig {
     pub default_action: TransparentAction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_proxy_id: Option<String>,
+    #[serde(default, skip_serializing_if = "UdpPolicy::is_default")]
+    pub default_udp: UdpPolicy,
     #[serde(default)]
     pub proxies: Vec<TransparentProxyServer>,
     #[serde(default)]
@@ -219,6 +240,8 @@ pub struct TransparentRuntimeSnapshot {
     pub default_action: TransparentAction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_proxy_id: Option<String>,
+    #[serde(default, skip_serializing_if = "UdpPolicy::is_default")]
+    pub default_udp: UdpPolicy,
     #[serde(default)]
     pub proxies: Vec<TransparentProxyServer>,
     pub host_pid: u32,
@@ -244,11 +267,17 @@ pub struct TransparentRuntimeSnapshot {
 }
 
 impl TransparentRuntimeSnapshot {
+    pub fn has_active_udp_blocking(&self) -> bool {
+        self.proxy_active
+            && (self.default_udp.block || self.rules.iter().any(|r| r.enabled && r.udp.block))
+    }
+
     pub fn resolve_proxy(&self, proxy_id: Option<&str>) -> ResolvedProxyEndpoint {
         let cfg = TransparentConfig {
             enabled: self.proxy_active,
             default_action: self.default_action,
             default_proxy_id: self.default_proxy_id.clone(),
+            default_udp: self.default_udp.clone(),
             proxies: self.proxies.clone(),
             rules: Vec::new(),
         };
@@ -296,6 +325,7 @@ mod tests {
             enabled: true,
             default_action: TransparentAction::Proxy,
             default_proxy_id: Some("corp".to_string()),
+            default_udp: UdpPolicy::default(),
             proxies: vec![TransparentProxyServer {
                 id: "corp".to_string(),
                 name: "Corp Proxy".to_string(),

@@ -1162,6 +1162,143 @@ func runUrlRulesMitmParityTests() {
     assertTrue(chainEngine.shouldHttpRewrite(fallthroughFlow), "Non-RETURN empty Rewrite falls through to lower HTTP Block")
 }
 
+func runUdpPolicyTests() {
+    // 1. Port & range parsing parity (single port, range 0-123, reject malformed/reversed/empty).
+    assertTrue(!RuleEngine.matchesUdpAllowPorts([], port: 53), "empty allowPorts allows nothing")
+    assertTrue(RuleEngine.matchesUdpAllowPorts(["53", "123", "1000-1005"], port: 53), "exact 53 allowed")
+    assertTrue(RuleEngine.matchesUdpAllowPorts(["53", "123", "1000-1005"], port: 123), "exact 123 allowed")
+    assertTrue(RuleEngine.matchesUdpAllowPorts(["0-123"], port: 0), "range lower bound 0 allowed")
+    assertTrue(RuleEngine.matchesUdpAllowPorts(["0-123"], port: 53), "range midpoint 53 allowed")
+    assertTrue(RuleEngine.matchesUdpAllowPorts(["0-123"], port: 123), "range upper bound 123 allowed")
+    assertTrue(!RuleEngine.matchesUdpAllowPorts(["0-123"], port: 443), "443 outside 0-123")
+    assertTrue(!RuleEngine.matchesUdpAllowPorts(["200-100", "*", "abc", "70000"], port: 150), "invalid tokens ignored safely")
+
+    // 2. JSON decoding + App & IP/CIDR matching (domains ignored for UDP).
+    let json = """
+    {
+      "cmd": "update_config",
+      "proxy_active": true,
+      "mode": "pac",
+      "local_http_host": "127.0.0.1",
+      "local_http_port": 1087,
+      "default_action": "direct",
+      "default_udp": { "block": false, "allow_ports": [] },
+      "host_pid": 4242,
+      "rules": [
+        {
+          "id": "r-domain-only",
+          "name": "Domain Only",
+          "enabled": true,
+          "apps": ["Lark.app"],
+          "hosts": ["*.feishu.cn"],
+          "ports": [],
+          "action": "proxy",
+          "udp": { "block": true, "allow_ports": ["53"] }
+        },
+        {
+          "id": "r-lark-ip",
+          "name": "Lark Specific IP",
+          "enabled": true,
+          "apps": ["Lark.app"],
+          "hosts": ["203.0.113.10", "198.51.100.0/24", "*.ignored.example"],
+          "ports": [],
+          "action": "proxy",
+          "udp": { "block": true, "allow_ports": ["53", "0-123"] }
+        }
+      ]
+    }
+    """
+    let snap = try! JSONDecoder().decode(RuntimeSnapshot.self, from: Data(json.utf8))
+    assertTrue(snap.hasActiveUdpBlocking, "snapshot detects active rule UDP blocking")
+    let engine = RuleEngine()
+    engine.update(snapshot: snap)
+
+    assertTrue(
+        engine.udpFlowMayBeBlocked(pid: 99, verifiedSelfComponent: false, appIdentities: ["Lark.app"]),
+        "Lark UDP flow requires policy inspection"
+    )
+    assertTrue(
+        !engine.udpFlowMayBeBlocked(pid: 100, verifiedSelfComponent: false, appIdentities: ["Safari.app"]),
+        "unrelated app bypasses UDP inspection before open"
+    )
+    assertTrue(
+        !engine.udpFlowMayBeBlocked(pid: 4242, verifiedSelfComponent: false, appIdentities: ["Lark.app"]),
+        "host PID always bypasses UDP inspection"
+    )
+    // Domain-only rule does NOT match random IP for Lark; IP/CIDR rule DOES match!
+    assertEqual(
+        engine.evaluateUdpDatagram(pid: 99, verifiedSelfComponent: false, appIdentities: ["Lark.app"], remoteIP: "1.1.1.1", remotePort: 443),
+        .allow,
+        "domain-only rule does not match raw UDP IP"
+    )
+    assertEqual(
+        engine.evaluateUdpDatagram(pid: 99, verifiedSelfComponent: false, appIdentities: ["Lark.app"], remoteIP: "203.0.113.10", remotePort: 443),
+        .block,
+        "Lark + exact IP blocked on UDP 443"
+    )
+    assertEqual(
+        engine.evaluateUdpDatagram(pid: 99, verifiedSelfComponent: false, appIdentities: ["Lark.app"], remoteIP: "198.51.100.88", remotePort: 53),
+        .allow,
+        "Lark + CIDR allowed on exception port 53"
+    )
+    assertEqual(
+        engine.evaluateUdpDatagram(pid: 99, verifiedSelfComponent: false, appIdentities: ["Lark.app"], remoteIP: "198.51.100.88", remotePort: 123),
+        .allow,
+        "Lark + CIDR allowed on exception range 0-123"
+    )
+    assertEqual(
+        engine.evaluateUdpDatagram(pid: 100, verifiedSelfComponent: false, appIdentities: ["Safari.app"], remoteIP: "203.0.113.10", remotePort: 443),
+        .allow,
+        "different app to same IP unaffected"
+    )
+    // LAN always allowed
+    assertEqual(
+        engine.evaluateUdpDatagram(pid: 99, verifiedSelfComponent: false, appIdentities: ["Lark.app"], remoteIP: "192.168.1.1", remotePort: 443),
+        .allow,
+        "LAN IP always allowed"
+    )
+
+    // 3. NetworkSettingsBuilder includes .UDP and updates exclusionFingerprint dynamically.
+    let noUdpSnap = RuntimeSnapshot(
+        cmd: "update_config",
+        proxyActive: true,
+        mode: .pac,
+        localHttpHost: "127.0.0.1",
+        localHttpPort: 1087,
+        defaultAction: .direct,
+        defaultProxyId: nil,
+        defaultUdp: .allowAll,
+        proxies: [],
+        hostPid: 4242,
+        ssServerHost: nil,
+        ssServerPort: 0,
+        rules: []
+    )
+    let withUdpSnap = RuntimeSnapshot(
+        cmd: "update_config",
+        proxyActive: true,
+        mode: .pac,
+        localHttpHost: "127.0.0.1",
+        localHttpPort: 1087,
+        defaultAction: .direct,
+        defaultProxyId: nil,
+        defaultUdp: UdpPolicyConfig(block: true, allowPorts: ["53"]),
+        proxies: [],
+        hostPid: 4242,
+        ssServerHost: nil,
+        ssServerPort: 0,
+        rules: []
+    )
+    assertTrue(
+        NetworkSettingsBuilder.exclusionFingerprint(for: noUdpSnap) != NetworkSettingsBuilder.exclusionFingerprint(for: withUdpSnap),
+        "toggling UDP blocking must change exclusionFingerprint so TunnelSettingsCoordinator re-applies settings"
+    )
+    let settingsNoUdp = NetworkSettingsBuilder.buildSettings(for: noUdpSnap)
+    let settingsWithUdp = NetworkSettingsBuilder.buildSettings(for: withUdpSnap)
+    assertEqual(settingsNoUdp.includedNetworkRules?.count, 1, "TCP-only when UDP blocking is inactive")
+    assertEqual(settingsWithUdp.includedNetworkRules?.count, 2, "TCP + UDP when UDP blocking is active")
+}
+
 @main
 struct ExtensionTestRunner {
     static func main() {
@@ -1171,6 +1308,7 @@ struct ExtensionTestRunner {
         runRelayPolicyTests()
         runHttpRewriteExtensionTests()
         runUrlRulesMitmParityTests()
+        runUdpPolicyTests()
         runSettingsCoordinatorAndAuditTokenTests()
         print("ALL SWIFT EXTENSION TESTS PASSED")
     }

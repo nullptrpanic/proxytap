@@ -684,6 +684,10 @@ fn save_transparent_config_persists_sanitizes_and_syncs_running_provider() {
         ports: vec!["443".to_string()],
         action: proxytap_transparent::TransparentAction::Proxy,
         proxy_id: Some("corp".to_string()),
+        udp: proxytap_transparent::UdpPolicy {
+            block: true,
+            allow_ports: vec!["53".to_string(), "0-123".to_string()],
+        },
     };
     let rule_dangling = proxytap_transparent::TransparentRule {
         id: "r2".to_string(),
@@ -694,11 +698,16 @@ fn save_transparent_config_persists_sanitizes_and_syncs_running_provider() {
         ports: vec![],
         action: proxytap_transparent::TransparentAction::Proxy,
         proxy_id: Some("missing-proxy".to_string()),
+        udp: Default::default(),
     };
 
     ctrl.save_transparent_config(
         proxytap_transparent::TransparentAction::Proxy,
         Some("corp".to_string()),
+        proxytap_transparent::UdpPolicy {
+            block: true,
+            allow_ports: vec!["53".to_string()],
+        },
         vec![custom_proxy.clone()],
         vec![rule_valid, rule_dangling],
     )
@@ -706,13 +715,23 @@ fn save_transparent_config_persists_sanitizes_and_syncs_running_provider() {
 
     let cfg = ctrl.config();
     assert_eq!(cfg.transparent.default_proxy_id.as_deref(), Some("corp"));
+    assert!(cfg.transparent.default_udp.block);
+    assert_eq!(cfg.transparent.default_udp.allow_ports, vec!["53"]);
     assert_eq!(cfg.transparent.proxies.len(), 1);
     assert_eq!(cfg.transparent.rules.len(), 2);
     assert_eq!(cfg.transparent.rules[0].proxy_id.as_deref(), Some("corp"));
+    assert!(cfg.transparent.rules[0].udp.block);
+    assert_eq!(
+        cfg.transparent.rules[0].udp.allow_ports,
+        vec!["53", "0-123"]
+    );
     assert_eq!(cfg.transparent.rules[1].proxy_id, None);
 
     let last_snap = transparent.snapshots().last().cloned().unwrap();
     assert_eq!(last_snap.default_proxy_id.as_deref(), Some("corp"));
+    assert!(last_snap.default_udp.block);
+    assert_eq!(last_snap.default_udp.allow_ports, vec!["53"]);
+    assert!(last_snap.rules[0].udp.block);
     assert_eq!(last_snap.proxies, vec![custom_proxy]);
     assert_eq!(last_snap.rules.len(), 2);
 
@@ -1034,6 +1053,7 @@ fn save_all_preferences_updates_prefs_and_transparent_config_atomically() {
         true,
         proxytap_transparent::TransparentAction::Direct,
         Some("corp".to_string()),
+        proxytap_transparent::UdpPolicy::default(),
         vec![proxytap_transparent::TransparentProxyServer {
             id: "corp".to_string(),
             name: "Corp HTTP".to_string(),
@@ -1052,6 +1072,7 @@ fn save_all_preferences_updates_prefs_and_transparent_config_atomically() {
                 ports: vec![],
                 action: proxytap_transparent::TransparentAction::Direct,
                 proxy_id: None,
+                udp: Default::default(),
             },
             proxytap_transparent::TransparentRule {
                 id: "r2".to_string(),
@@ -1062,6 +1083,7 @@ fn save_all_preferences_updates_prefs_and_transparent_config_atomically() {
                 ports: vec![],
                 action: proxytap_transparent::TransparentAction::Proxy,
                 proxy_id: Some("missing-id".to_string()),
+                udp: Default::default(),
             },
         ],
         proxytap_tray::MitmConfig {
@@ -1647,6 +1669,7 @@ fn unrelated_preferences_and_save_all_saves_do_not_cancel_pending_mode_sync() {
                 cur.launch_at_login,
                 cur.transparent.default_action,
                 cur.transparent.default_proxy_id.clone(),
+                cur.transparent.default_udp.clone(),
                 cur.transparent.proxies.clone(),
                 cur.transparent.rules.clone(),
                 cur.mitm.clone(),
@@ -2056,6 +2079,7 @@ fn save_all_preferences_preserves_live_mitm_enabled_and_config_save_failure_keep
         cur.launch_at_login,
         cur.transparent.default_action,
         cur.transparent.default_proxy_id.clone(),
+        cur.transparent.default_udp.clone(),
         cur.transparent.proxies.clone(),
         cur.transparent.rules.clone(),
         stale_mitm,
@@ -2245,6 +2269,7 @@ fn save_all_preferences_during_first_transparent_start_resyncs_latest_rules() {
         ports: Vec::new(),
         action: TransparentAction::Direct,
         proxy_id: None,
+        udp: Default::default(),
     };
     ctrl.save_all_preferences(
         cur.language,
@@ -2255,6 +2280,7 @@ fn save_all_preferences_during_first_transparent_start_resyncs_latest_rules() {
         cur.launch_at_login,
         cur.transparent.default_action,
         cur.transparent.default_proxy_id,
+        cur.transparent.default_udp,
         cur.transparent.proxies,
         vec![new_rule],
         cur.mitm,
@@ -2905,6 +2931,7 @@ fn transparent_sync_rejection_surfaces_error_and_identical_resave_retries() {
         ports: Vec::new(),
         action: TransparentAction::Block,
         proxy_id: None,
+        udp: Default::default(),
     };
 
     // 1. First save: extension rejects sync while still Running -> MUST return TransparentSyncFailed
@@ -2919,6 +2946,7 @@ fn transparent_sync_rejection_surfaces_error_and_identical_resave_retries() {
             cur.launch_at_login,
             cur.transparent.default_action,
             cur.transparent.default_proxy_id.clone(),
+            cur.transparent.default_udp.clone(),
             cur.transparent.proxies.clone(),
             vec![block_rule.clone()],
             cur.mitm.clone(),
@@ -2945,6 +2973,7 @@ fn transparent_sync_rejection_surfaces_error_and_identical_resave_retries() {
         cur.launch_at_login,
         cur.transparent.default_action,
         cur.transparent.default_proxy_id,
+        cur.transparent.default_udp,
         cur.transparent.proxies,
         vec![block_rule],
         cur.mitm,
@@ -3334,12 +3363,14 @@ fn refresh_helper_status_retries_dirty_transparent_config_when_running() {
         ports: Vec::new(),
         action: TransparentAction::Block,
         proxy_id: None,
+        udp: Default::default(),
     };
     let cur = ctrl.config();
     let err = ctrl
         .save_transparent_config(
             cur.transparent.default_action,
             cur.transparent.default_proxy_id,
+            cur.transparent.default_udp,
             cur.transparent.proxies,
             vec![rule],
         )
@@ -3468,11 +3499,13 @@ fn set_transparent_enabled_resync_preserves_dirty_flag_on_concurrent_edit() {
         ports: Vec::new(),
         action: TransparentAction::Block,
         proxy_id: None,
+        udp: Default::default(),
     };
     let cur = ctrl.config();
     ctrl.save_transparent_config(
         cur.transparent.default_action,
         cur.transparent.default_proxy_id.clone(),
+        cur.transparent.default_udp.clone(),
         cur.transparent.proxies.clone(),
         vec![rule_v1],
     )
@@ -3494,6 +3527,7 @@ fn set_transparent_enabled_resync_preserves_dirty_flag_on_concurrent_edit() {
         ports: Vec::new(),
         action: TransparentAction::Block,
         proxy_id: None,
+        udp: Default::default(),
     };
     let c2 = Arc::clone(&ctrl);
     let t_edit2 = std::thread::spawn(move || {
@@ -3501,6 +3535,7 @@ fn set_transparent_enabled_resync_preserves_dirty_flag_on_concurrent_edit() {
         c2.save_transparent_config(
             cur2.transparent.default_action,
             cur2.transparent.default_proxy_id,
+            cur2.transparent.default_udp,
             cur2.transparent.proxies,
             vec![rule_v2],
         )

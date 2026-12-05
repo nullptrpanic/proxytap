@@ -22,6 +22,12 @@ final class ProcessIdentityResolver {
         let status = SecRequirementCreateWithString(expr as CFString, SecCSFlags(), &req)
         return status == errSecSuccess ? req : nil
     }()
+    private static let systemDnsRequirement: SecRequirement? = {
+        let expr = "identifier \"com.apple.mDNSResponder\" and anchor apple"
+        var req: SecRequirement?
+        let status = SecRequirementCreateWithString(expr as CFString, SecCSFlags(), &req)
+        return status == errSecSuccess ? req : nil
+    }()
 
     private struct ProcessCacheKey: Hashable {
         let pid: pid_t
@@ -47,6 +53,7 @@ final class ProcessIdentityResolver {
     private var pidCache: [ProcessCacheKey: CacheEntry] = [:]
     private var bundleIdCache: [String: String] = [:]
     private var selfVerifyCache: [Data: SelfVerifyEntry] = [:]
+    private var systemDnsVerifyCache: [Data: SelfVerifyEntry] = [:]
 
     init(
         pidPathProvider: ((pid_t) -> String?)? = nil,
@@ -99,6 +106,50 @@ final class ProcessIdentityResolver {
 
         lock.lock()
         selfVerifyCache[tokenData] = SelfVerifyEntry(verified: verified, expiresAt: now + 30.0)
+        lock.unlock()
+        return verified
+    }
+
+    /// Cryptographically verifies whether the flow's kernel audit token belongs to Apple's system
+    /// DNS daemon (`com.apple.mDNSResponder`) so host OS DNS resolution is never broken by a
+    /// catch-all UDP block rule.
+    func isVerifiedSystemDnsDaemon(signingIdentifier: String?, auditTokenData: Data?) -> Bool {
+        guard let rawSig = signingIdentifier else {
+            return false
+        }
+        guard rawSig.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "com.apple.mdnsresponder" else {
+            return false
+        }
+        guard let tokenData = auditTokenData,
+              tokenData.count == MemoryLayout<audit_token_t>.size,
+              let requirement = Self.systemDnsRequirement else {
+            return false
+        }
+
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        if let cached = systemDnsVerifyCache[tokenData], cached.expiresAt > now {
+            let ok = cached.verified
+            lock.unlock()
+            return ok
+        }
+        if systemDnsVerifyCache.count > 64 {
+            systemDnsVerifyCache = systemDnsVerifyCache.filter { $0.value.expiresAt > now }
+        }
+        lock.unlock()
+
+        var guestCode: SecCode?
+        let attrs = [kSecGuestAttributeAudit as String: tokenData] as CFDictionary
+        let copyStatus = SecCodeCopyGuestWithAttributes(nil, attrs, SecCSFlags(), &guestCode)
+        let verified: Bool
+        if copyStatus == errSecSuccess, let code = guestCode {
+            verified = SecCodeCheckValidity(code, SecCSFlags(), requirement) == errSecSuccess
+        } else {
+            verified = false
+        }
+
+        lock.lock()
+        systemDnsVerifyCache[tokenData] = SelfVerifyEntry(verified: verified, expiresAt: now + 30.0)
         lock.unlock()
         return verified
     }

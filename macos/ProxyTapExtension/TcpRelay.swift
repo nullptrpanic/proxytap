@@ -22,11 +22,15 @@ enum RelayQueuePool {
     }
 }
 
+protocol CancellableSession: AnyObject {
+    func cancel()
+}
+
 final class RelayRegistry {
     private let lock = NSLock()
     private var nextId: UInt64 = 1
     private var accepting = true
-    private var sessions: [UInt64: RelaySession] = [:]
+    private var sessions: [UInt64: CancellableSession] = [:]
 
     func beginAccepting() {
         lock.lock()
@@ -40,7 +44,7 @@ final class RelayRegistry {
         return accepting
     }
 
-    func register(_ session: RelaySession, assignId: (UInt64) -> Void = { _ in }) -> UInt64? {
+    func register(_ session: CancellableSession, assignId: (UInt64) -> Void = { _ in }) -> UInt64? {
         lock.lock()
         defer { lock.unlock() }
         guard accepting else { return nil }
@@ -91,7 +95,7 @@ struct ProxyConnectPlan: Equatable {
 /// Handles a single intercepted `NEAppProxyTCPFlow`, supporting both fast-path (known `remoteHostname`)
 /// and read-only first-packet peeking (TLS SNI / HTTP Host) without ever issuing overlapping
 /// `flow.readData` calls.
-final class RelaySession {
+final class RelaySession: CancellableSession {
     enum Mode {
         case fastPathProxy(
             target: ResolvedProxy,

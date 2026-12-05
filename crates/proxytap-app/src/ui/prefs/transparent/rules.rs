@@ -22,7 +22,8 @@ use super::super::super::tooltip::HoverTooltipExt;
 use super::super::super::window_shell::restore_window_focus;
 use super::super::PrefsView;
 use super::super::widgets::{
-    field_label, hit_badge, mono_chip, soft_badge, summary_card, toolbar_icon_btn,
+    field_label, hit_badge, mono_chip, render_help_hover_icon, soft_badge, summary_card,
+    toolbar_icon_btn,
 };
 use super::{BUILTIN_SERVER_ID, RuleSelection, ServerSelection};
 
@@ -329,9 +330,23 @@ impl PrefsView {
                                     }),
                             )
                             .child(
-                                soft_badge(badge_label.clone(), badge_color)
-                                    .id(("tp-rule-badge-tip", idx))
-                                    .full_text_tooltip(badge_label, false),
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .when(rule.udp_block, |el| {
+                                        el.child(soft_badge(
+                                            t!(lang, "prefs.transparent.rules.udp_block_badge")
+                                                .to_string(),
+                                            theme.danger,
+                                        ))
+                                    })
+                                    .child(
+                                        soft_badge(badge_label.clone(), badge_color)
+                                            .id(("tp-rule-badge-tip", idx))
+                                            .full_text_tooltip(badge_label, false),
+                                    ),
                             ),
                     )
                     .child(
@@ -449,9 +464,26 @@ impl PrefsView {
                                             }),
                                     )
                                     .child(
-                                        soft_badge(def_badge_text.clone(), def_badge_color)
-                                            .id("tp-default-badge-tip")
-                                            .full_text_tooltip(def_badge_text, false),
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .when(self.tp.default_udp_block, |el| {
+                                                el.child(soft_badge(
+                                                    t!(
+                                                        lang,
+                                                        "prefs.transparent.rules.udp_block_badge"
+                                                    )
+                                                    .to_string(),
+                                                    theme.danger,
+                                                ))
+                                            })
+                                            .child(
+                                                soft_badge(def_badge_text.clone(), def_badge_color)
+                                                    .id("tp-default-badge-tip")
+                                                    .full_text_tooltip(def_badge_text, false),
+                                            ),
                                     ),
                             )
                             .child(
@@ -822,6 +854,14 @@ impl PrefsView {
                     endpoint = def_endpoint
                 );
 
+                let default_action_help = if !is_direct {
+                    proxy_explain
+                } else {
+                    t!(lang, "prefs.transparent.rules.default_direct_explain").to_string()
+                };
+                let default_udp_block = self.tp.default_udp_block;
+                let default_udp_ports = self.tp.default_udp_allow_ports.clone();
+
                 div()
                     .flex_1()
                     .min_w(px(0.))
@@ -873,14 +913,28 @@ impl PrefsView {
                                             .child(t!(lang, "prefs.transparent.rules.default_desc")),
                                     ),
                             )
-                            .child(soft_badge(
-                                if is_direct {
-                                    t!(lang, "prefs.transparent.action.direct").to_string()
-                                } else {
-                                    def_srv_name
-                                },
-                                if is_direct { green } else { theme.primary },
-                            )),
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .when(default_udp_block, |el| {
+                                        el.child(soft_badge(
+                                            t!(lang, "prefs.transparent.rules.udp_block_badge")
+                                                .to_string(),
+                                            theme.danger,
+                                        ))
+                                    })
+                                    .child(soft_badge(
+                                        if is_direct {
+                                            t!(lang, "prefs.transparent.action.direct").to_string()
+                                        } else {
+                                            def_srv_name
+                                        },
+                                        if is_direct { green } else { theme.primary },
+                                    )),
+                            ),
                     )
                     .child(
                         div()
@@ -913,6 +967,109 @@ impl PrefsView {
                                                 theme,
                                             )),
                                     )
+                                    // Independent UDP Policy Card (above Default Action)
+                                    .child(
+                                        div()
+                                            .p_4()
+                                            .rounded(px(10.))
+                                            .border_1()
+                                            .border_color(if default_udp_block {
+                                                theme.danger.opacity(0.28)
+                                            } else {
+                                                soft_border(is_dark)
+                                            })
+                                            .bg(section_card_bg(is_dark))
+                                            .flex()
+                                            .flex_col()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_3()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .child(field_label(
+                                                                t!(lang, "prefs.transparent.rules.udp_policy"),
+                                                                theme,
+                                                            ))
+                                                            .child(render_help_hover_icon(
+                                                                "tp-default-udp-help",
+                                                                Anchor::TopLeft,
+                                                                None,
+                                                                t!(lang, "prefs.transparent.rules.udp_default_hint"),
+                                                                None,
+                                                                is_dark,
+                                                                theme,
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Checkbox::new("tp-default-udp-block")
+                                                            .small()
+                                                            .checked(default_udp_block)
+                                                            .label(t!(lang, "prefs.transparent.rules.udp_block_option"))
+                                                            .on_click(cx.listener(
+                                                                |this, checked: &bool, _window, cx| {
+                                                                    this.tp.default_udp_block = *checked;
+                                                                    if *checked && this.tp.default_udp_allow_ports.is_empty() {
+                                                                        this.tp.default_udp_allow_ports.push("53".to_string());
+                                                                    }
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                            .when(default_udp_block, |el| {
+                                                el.child(
+                                                    div()
+                                                        .pt_3()
+                                                        .border_t_1()
+                                                        .border_color(soft_border(is_dark))
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap_1p5()
+                                                                .child(field_label(
+                                                                    t!(lang, "prefs.transparent.rules.udp_allow_ports"),
+                                                                    theme,
+                                                                ))
+                                                                .child(render_help_hover_icon(
+                                                                    "tp-default-udp-ports-help",
+                                                                    Anchor::TopLeft,
+                                                                    None,
+                                                                    t!(lang, "prefs.transparent.rules.udp_allow_ports_hint"),
+                                                                    None,
+                                                                    is_dark,
+                                                                    theme,
+                                                                )),
+                                                        )
+                                                        .child(render_tag_input_box(
+                                                            "tp-default-udp-ports-tagbox",
+                                                            TagKind::Port,
+                                                            &default_udp_ports,
+                                                            &self.tp.default_udp_ports_input,
+                                                            lang,
+                                                            theme,
+                                                            window,
+                                                            cx,
+                                                            |this, idx, _window, cx| {
+                                                                if idx < this.tp.default_udp_allow_ports.len() {
+                                                                    this.tp.default_udp_allow_ports.remove(idx);
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        )),
+                                                )
+                                            }),
+                                    )
                                     .child(
                                         div()
                                             .p_4()
@@ -929,10 +1086,25 @@ impl PrefsView {
                                                     .items_center()
                                                     .justify_between()
                                                     .gap_3()
-                                                    .child(field_label(
-                                                        t!(lang, "prefs.transparent.rules.default_action"),
-                                                        theme,
-                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .child(field_label(
+                                                                t!(lang, "prefs.transparent.rules.default_action"),
+                                                                theme,
+                                                            ))
+                                                            .child(render_help_hover_icon(
+                                                                "tp-default-action-help",
+                                                                Anchor::TopLeft,
+                                                                None,
+                                                                default_action_help,
+                                                                None,
+                                                                is_dark,
+                                                                theme,
+                                                            )),
+                                                    )
                                                     .child(
                                                         div()
                                                             .flex()
@@ -1004,57 +1176,46 @@ impl PrefsView {
                                                             ),
                                                     ),
                                             )
-                                            .child(if !is_direct {
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_2()
-                                                    .child(field_label(
-                                                        t!(lang, "prefs.transparent.rules.default_proxy_server"),
-                                                        theme,
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap_2()
-                                                            .child(
-                                                                div().flex_1().min_w(px(0.)).child(
-                                                                    Select::new(
-                                                                        &self.tp.default_proxy_select,
-                                                                    )
-                                                                    .small(),
+                                            .when(!is_direct, |el| {
+                                                el.child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_2()
+                                                        .child(field_label(
+                                                            t!(lang, "prefs.transparent.rules.default_proxy_server"),
+                                                            theme,
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap_2()
+                                                                .child(
+                                                                    div().flex_1().min_w(px(0.)).child(
+                                                                        Select::new(
+                                                                            &self.tp.default_proxy_select,
+                                                                        )
+                                                                        .small(),
+                                                                    ),
+                                                                )
+                                                                .child(
+                                                                    Button::new("tp-default-manage-proxy")
+                                                                        .small()
+                                                                        .label(t!(lang, "prefs.transparent.rules.manage_proxies"))
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, window, cx| {
+                                                                                this.jump_to_transparent_server(
+                                                                                    target_server_sel
+                                                                                        .clone(),
+                                                                                    window,
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        )),
                                                                 ),
-                                                            )
-                                                            .child(
-                                                                Button::new("tp-default-manage-proxy")
-                                                                    .small()
-                                                                    .label(t!(lang, "prefs.transparent.rules.manage_proxies"))
-                                                                    .on_click(cx.listener(
-                                                                        move |this, _, window, cx| {
-                                                                            this.jump_to_transparent_server(
-                                                                                target_server_sel
-                                                                                    .clone(),
-                                                                                window,
-                                                                                cx,
-                                                                            );
-                                                                        },
-                                                                    )),
-                                                            ),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(11.5))
-                                                            .text_color(theme.muted_foreground)
-                                                            .child(proxy_explain),
-                                                    )
-                                                    .into_any_element()
-                                            } else {
-                                                div()
-                                                    .text_size(px(11.5))
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(t!(lang, "prefs.transparent.rules.default_direct_explain"))
-                                                    .into_any_element()
+                                                        ),
+                                                )
                                             }),
                                     ),
                             ),
@@ -1084,6 +1245,8 @@ impl PrefsView {
                 let rule_name_title = rule.display_name(lang);
                 let app_chips = rule.apps.clone();
                 let host_chips = rule.hosts.clone();
+                let rule_udp_block = rule.udp_block;
+                let rule_udp_ports = rule.udp_allow_ports.clone();
                 let target_srv_sel = rule
                     .proxy_id
                     .as_deref()
@@ -1208,6 +1371,113 @@ impl PrefsView {
                                                     ),
                                             ),
                                     )
+                                    // Independent UDP Policy Card (above Action)
+                                    .child(
+                                        div()
+                                            .p_3p5()
+                                            .rounded(px(10.))
+                                            .border_1()
+                                            .border_color(if rule_udp_block {
+                                                theme.danger.opacity(0.28)
+                                            } else {
+                                                soft_border(is_dark)
+                                            })
+                                            .bg(section_card_bg(is_dark))
+                                            .flex()
+                                            .flex_col()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_3()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .child(field_label(
+                                                                t!(lang, "prefs.transparent.rules.udp_policy"),
+                                                                theme,
+                                                            ))
+                                                            .child(render_help_hover_icon(
+                                                                "tp-rule-udp-help",
+                                                                Anchor::TopLeft,
+                                                                None,
+                                                                t!(lang, "prefs.transparent.rules.udp_rule_hint"),
+                                                                None,
+                                                                is_dark,
+                                                                theme,
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Checkbox::new("tp-rule-udp-block")
+                                                            .small()
+                                                            .checked(rule_udp_block)
+                                                            .label(t!(lang, "prefs.transparent.rules.udp_block_option"))
+                                                            .on_click(cx.listener(
+                                                                |this, checked: &bool, _window, cx| {
+                                                                    if let Some(r) = this.selected_custom_rule_mut() {
+                                                                        r.udp_block = *checked;
+                                                                        if *checked && r.udp_allow_ports.is_empty() {
+                                                                            r.udp_allow_ports.push("53".to_string());
+                                                                        }
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                            .when(rule_udp_block, |el| {
+                                                el.child(
+                                                    div()
+                                                        .pt_3()
+                                                        .border_t_1()
+                                                        .border_color(soft_border(is_dark))
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap_1p5()
+                                                                .child(field_label(
+                                                                    t!(lang, "prefs.transparent.rules.udp_allow_ports"),
+                                                                    theme,
+                                                                ))
+                                                                .child(render_help_hover_icon(
+                                                                    "tp-rule-udp-ports-help",
+                                                                    Anchor::TopLeft,
+                                                                    None,
+                                                                    t!(lang, "prefs.transparent.rules.udp_allow_ports_hint"),
+                                                                    None,
+                                                                    is_dark,
+                                                                    theme,
+                                                                )),
+                                                        )
+                                                        .child(render_tag_input_box(
+                                                            "tp-rule-udp-ports-tagbox",
+                                                            TagKind::Port,
+                                                            &rule_udp_ports,
+                                                            &self.tp.rule_udp_ports_input,
+                                                            lang,
+                                                            theme,
+                                                            window,
+                                                            cx,
+                                                            |this, idx, _window, cx| {
+                                                                if let Some(r) = this.selected_custom_rule_mut()
+                                                                    && idx < r.udp_allow_ports.len()
+                                                                {
+                                                                    r.udp_allow_ports.remove(idx);
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        )),
+                                                )
+                                            }),
+                                    )
                                     // Action + Proxy Server Selection
                                     .child(
                                         div()
@@ -1225,10 +1495,25 @@ impl PrefsView {
                                                     .items_center()
                                                     .justify_between()
                                                     .gap_3()
-                                                    .child(field_label(
-                                                        t!(lang, "prefs.transparent.rules.exec_action"),
-                                                        theme,
-                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .child(field_label(
+                                                                t!(lang, "prefs.transparent.rules.exec_action"),
+                                                                theme,
+                                                            ))
+                                                            .child(render_help_hover_icon(
+                                                                "tp-rule-action-help",
+                                                                Anchor::TopLeft,
+                                                                None,
+                                                                t!(lang, "prefs.transparent.rules.direct_explain"),
+                                                                None,
+                                                                is_dark,
+                                                                theme,
+                                                            )),
+                                                    )
                                                     .child(
                                                         div()
                                                             .flex()
@@ -1308,51 +1593,46 @@ impl PrefsView {
                                                             ),
                                                     ),
                                             )
-                                            .child(if !is_direct {
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_1p5()
-                                                    .child(field_label(
-                                                        t!(lang, "prefs.transparent.rules.select_proxy"),
-                                                        theme,
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap_2()
-                                                            .child(
-                                                                div().flex_1().min_w(px(0.)).child(
-                                                                    Select::new(
-                                                                        &self.tp.rule_proxy_select,
-                                                                    )
-                                                                    .small(),
+                                            .when(!is_direct, |el| {
+                                                el.child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_1p5()
+                                                        .child(field_label(
+                                                            t!(lang, "prefs.transparent.rules.select_proxy"),
+                                                            theme,
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap_2()
+                                                                .child(
+                                                                    div().flex_1().min_w(px(0.)).child(
+                                                                        Select::new(
+                                                                            &self.tp.rule_proxy_select,
+                                                                        )
+                                                                        .small(),
+                                                                    ),
+                                                                )
+                                                                .child(
+                                                                    Button::new("tp-rule-manage-proxy")
+                                                                        .small()
+                                                                        .label(t!(lang, "prefs.transparent.rules.manage_proxies"))
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, window, cx| {
+                                                                                this.jump_to_transparent_server(
+                                                                                    target_srv_sel
+                                                                                        .clone(),
+                                                                                    window,
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        )),
                                                                 ),
-                                                            )
-                                                            .child(
-                                                                Button::new("tp-rule-manage-proxy")
-                                                                    .small()
-                                                                    .label(t!(lang, "prefs.transparent.rules.manage_proxies"))
-                                                                    .on_click(cx.listener(
-                                                                        move |this, _, window, cx| {
-                                                                            this.jump_to_transparent_server(
-                                                                                target_srv_sel
-                                                                                    .clone(),
-                                                                                window,
-                                                                                cx,
-                                                                            );
-                                                                        },
-                                                                    )),
-                                                            ),
-                                                    )
-                                                    .into_any_element()
-                                            } else {
-                                                div()
-                                                    .text_size(px(11.5))
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(t!(lang, "prefs.transparent.rules.direct_explain"))
-                                                    .into_any_element()
+                                                        ),
+                                                )
                                             }),
                                     )
                                     // Applications (In-Box Removable Tag Cards + native macOS .app picker)
@@ -1366,10 +1646,25 @@ impl PrefsView {
                                                     .flex()
                                                     .items_center()
                                                     .justify_between()
-                                                    .child(field_label(
-                                                        t!(lang, "prefs.transparent.rules.apps_label"),
-                                                        theme,
-                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .child(field_label(
+                                                                t!(lang, "prefs.transparent.rules.apps_label"),
+                                                                theme,
+                                                            ))
+                                                            .child(render_help_hover_icon(
+                                                                "tp-rule-apps-help",
+                                                                Anchor::TopLeft,
+                                                                None,
+                                                                t!(lang, "prefs.transparent.rules.apps_hint"),
+                                                                None,
+                                                                is_dark,
+                                                                theme,
+                                                            )),
+                                                    )
                                                     .child(
                                                         div()
                                                             .id("tp-pick-app")
@@ -1469,13 +1764,7 @@ impl PrefsView {
                                                         cx.notify();
                                                     }
                                                 },
-                                            ))
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(t!(lang, "prefs.transparent.rules.apps_hint")),
-                                            ),
+                                            )),
                                     )
                                     // Target Hosts (In-Box Removable Tag Cards — NO Target Ports!)
                                     .child(
@@ -1483,10 +1772,25 @@ impl PrefsView {
                                             .flex()
                                             .flex_col()
                                             .gap_1p5()
-                                            .child(field_label(
-                                                t!(lang, "common.target_hosts"),
-                                                theme,
-                                            ))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(field_label(
+                                                        t!(lang, "common.target_hosts"),
+                                                        theme,
+                                                    ))
+                                                    .child(render_help_hover_icon(
+                                                        "tp-rule-hosts-help",
+                                                        Anchor::TopLeft,
+                                                        None,
+                                                        t!(lang, "prefs.transparent.rules.hosts_hint"),
+                                                        None,
+                                                        is_dark,
+                                                        theme,
+                                                    )),
+                                            )
                                             .child(render_tag_input_box(
                                                 "tp-hosts-tagbox",
                                                 TagKind::Host,
@@ -1504,13 +1808,7 @@ impl PrefsView {
                                                         cx.notify();
                                                     }
                                                 },
-                                            ))
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(t!(lang, "prefs.transparent.rules.hosts_hint")),
-                                            ),
+                                            )),
                                     ),
                             ),
                     )

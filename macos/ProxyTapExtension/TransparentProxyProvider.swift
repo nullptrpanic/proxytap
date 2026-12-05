@@ -151,7 +151,10 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
         guard relayRegistry.isAccepting() else {
             return false
         }
-        // TCP only; leave UDP untouched by the system networking stack.
+
+        if let udpFlow = flow as? NEAppProxyUDPFlow {
+            return handleNewUdpFlow(udpFlow)
+        }
         guard let tcpFlow = flow as? NEAppProxyTCPFlow else {
             return false
         }
@@ -228,6 +231,47 @@ final class TransparentProxyProvider: NETransparentProxyProvider {
             )
             return session.start()
         }
+    }
+
+    private func handleNewUdpFlow(_ udpFlow: NEAppProxyUDPFlow) -> Bool {
+        guard ruleEngine.hasActiveUdpBlocking() else {
+            return false
+        }
+        let signingId = udpFlow.metaData.sourceAppSigningIdentifier
+        let auditTokenData = udpFlow.metaData.sourceAppAuditToken
+        if identityResolver.isVerifiedSystemDnsDaemon(
+            signingIdentifier: signingId,
+            auditTokenData: auditTokenData
+        ) {
+            return false
+        }
+        let verifiedSelf = identityResolver.isVerifiedSelfComponent(
+            signingIdentifier: signingId,
+            auditTokenData: auditTokenData
+        )
+        if verifiedSelf {
+            return false
+        }
+        let (pid, identities) = identityResolver.resolveIdentities(
+            signingIdentifier: signingId,
+            auditTokenData: auditTokenData
+        )
+        guard ruleEngine.udpFlowMayBeBlocked(
+            pid: pid,
+            verifiedSelfComponent: false,
+            appIdentities: identities
+        ) else {
+            return false
+        }
+        let session = UdpPolicySession(
+            flow: udpFlow,
+            pid: pid,
+            verifiedSelfComponent: false,
+            appIdentities: identities,
+            ruleEngine: ruleEngine,
+            registry: relayRegistry
+        )
+        return session.start()
     }
 
     private func extractRemoteEndpoint(from flow: NEAppProxyTCPFlow) -> (String, UInt16)? {

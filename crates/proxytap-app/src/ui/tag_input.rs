@@ -3,7 +3,8 @@ use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::*;
 use proxytap_i18n::t;
 use proxytap_transparent::{
-    HostTokenError, HostTokenKind, classify_host_token, split_rule_tokens, validate_app_token,
+    HostTokenError, HostTokenKind, PortTokenError, PortTokenKind, classify_host_token,
+    classify_port_token, split_rule_tokens, validate_app_token,
 };
 use proxytap_tray::config::AppLanguage;
 
@@ -14,6 +15,7 @@ use super::tooltip::HoverTooltipExt;
 pub enum TagKind {
     App,
     Host,
+    Port,
 }
 
 /// Converts a stored model token list (where `["*"]` means match-all) into UI tag chips.
@@ -68,6 +70,26 @@ pub fn commit_tag_tokens(chips: &mut Vec<String>, raw: &str) -> bool {
             chips.retain(|t| t != "*");
             changed = true;
         }
+        if !chips
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&tok))
+        {
+            chips.push(tok);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Parses `raw` (splitting on newline, `,`, `;`) and appends unique port/range tokens without
+/// special-casing `*` (since `*` is not valid in UDP exception port lists).
+pub fn commit_port_tokens(chips: &mut Vec<String>, raw: &str) -> bool {
+    let parsed = split_rule_tokens(raw);
+    if parsed.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for tok in parsed {
         if !chips
             .iter()
             .any(|existing| existing.eq_ignore_ascii_case(&tok))
@@ -144,6 +166,37 @@ pub fn host_token_error_detail(kind: HostTokenKind, lang: AppLanguage) -> &'stat
     }
 }
 
+pub fn port_token_label(kind: PortTokenKind, lang: AppLanguage) -> &'static str {
+    match kind {
+        PortTokenKind::ExactPort(_) => t!(lang, "tag_input.kind.port"),
+        PortTokenKind::PortRange(_, _) => t!(lang, "tag_input.kind.port_range"),
+        PortTokenKind::Invalid(PortTokenError::OutOfRange) => {
+            t!(lang, "tag_input.err.invalid_port_out_of_range_short")
+        }
+        PortTokenKind::Invalid(PortTokenError::ReversedRange) => {
+            t!(lang, "tag_input.err.invalid_port_range_short")
+        }
+        PortTokenKind::Invalid(PortTokenError::InvalidFormat) => {
+            t!(lang, "tag_input.err.invalid_port_short")
+        }
+    }
+}
+
+pub fn port_token_error_detail(kind: PortTokenKind, lang: AppLanguage) -> &'static str {
+    match kind {
+        PortTokenKind::Invalid(PortTokenError::OutOfRange) => {
+            t!(lang, "tag_input.err.invalid_port_out_of_range")
+        }
+        PortTokenKind::Invalid(PortTokenError::ReversedRange) => {
+            t!(lang, "tag_input.err.invalid_port_range")
+        }
+        PortTokenKind::Invalid(PortTokenError::InvalidFormat) => {
+            t!(lang, "tag_input.err.invalid_port")
+        }
+        _ => port_token_label(kind, lang),
+    }
+}
+
 /// Renders a refined macOS-style in-box Tag Input: existing entries appear as removable pill cards
 /// with a crisp vector `×` right inside the bordered input box alongside an inline borderless input.
 #[allow(clippy::too_many_arguments)]
@@ -177,6 +230,10 @@ pub fn render_tag_input_box<V: 'static>(
             },
             TagKind::Host => match classify_host_token(tok) {
                 Some(k) => (k.is_valid(), Some(host_token_label(k, lang))),
+                None => (true, None),
+            },
+            TagKind::Port => match classify_port_token(tok) {
+                Some(k) => (k.is_valid(), Some(port_token_label(k, lang))),
                 None => (true, None),
             },
         };

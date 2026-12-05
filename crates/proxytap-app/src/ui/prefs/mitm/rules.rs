@@ -29,110 +29,13 @@ use super::super::super::theme::{
 use super::super::super::tooltip::HoverTooltipExt;
 use super::super::super::window_shell::restore_window_focus;
 use super::super::PrefsView;
-use super::super::widgets::{count_chip, field_label, hit_badge, soft_badge, toolbar_icon_btn};
+use super::super::widgets::{
+    count_chip, field_label, hit_badge, render_help_hover_icon, soft_badge, toolbar_icon_btn,
+};
 use super::{
     MitmRuleSimulation, MitmSubTab, UrlRewriteSubTab, UrlRuleDraft, format_inline_header_error,
     format_inline_json_error, json_value_placeholder, rewrite_value_placeholder,
 };
-
-fn render_help_hover_icon(
-    id: impl Into<ElementId>,
-    anchor: Anchor,
-    title: Option<&'static str>,
-    body: &'static str,
-    examples: Option<(&'static str, &'static [(&'static str, &'static str)])>,
-    is_dark: bool,
-    theme: &gpui_kit::component::Theme,
-) -> AnyElement {
-    let fg = theme.foreground;
-    let muted = theme.muted_foreground;
-    let primary = theme.primary;
-    let border = soft_border(is_dark);
-    let pill = soft_pill_bg(is_dark);
-
-    HoverCard::new(id)
-        .anchor(anchor)
-        .open_delay(Duration::from_millis(110))
-        .close_delay(Duration::from_millis(280))
-        .trigger(
-            div()
-                .w(px(16.))
-                .h(px(16.))
-                .rounded_full()
-                .border_1()
-                .border_color(border)
-                .bg(pill)
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .text_size(px(10.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(muted)
-                .hover(move |s| s.border_color(primary).text_color(primary))
-                .child("?"),
-        )
-        .content(move |_, _, _| {
-            let mut card = div()
-                .w(px(330.))
-                .p_3()
-                .flex()
-                .flex_col()
-                .gap_1p5()
-                .text_xs()
-                .text_color(fg);
-            if let Some(t_str) = title {
-                card = card.child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(fg)
-                        .child(t_str),
-                );
-            }
-            for line in body.lines() {
-                card = card.child(div().text_color(muted).child(line.to_string()));
-            }
-            if let Some((ex_title, pairs)) = examples {
-                card = card.child(
-                    div()
-                        .pt_1()
-                        .border_t_1()
-                        .border_color(border)
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(fg)
-                                .child(ex_title),
-                        )
-                        .children(pairs.iter().map(|(code, desc)| {
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .text_size(px(11.))
-                                .child(
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded(px(4.))
-                                        .bg(pill)
-                                        .font_family("Menlo")
-                                        .text_color(primary)
-                                        .child(*code),
-                                )
-                                .child(div().text_color(muted).child(*desc))
-                        })),
-                );
-            }
-            card
-        })
-        .into_any_element()
-}
 
 fn wrap_with_hover_hint(
     id: impl Into<ElementId>,

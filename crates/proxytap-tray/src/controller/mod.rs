@@ -17,7 +17,7 @@ use proxytap_mitm::{CaError, CaTrustStatus, MitmCaManager, MitmConfig};
 use proxytap_traffic::{TrafficConfig, TrafficHub, TrafficReporter};
 use proxytap_transparent::{
     NoopTransparentProxyBackend, TransparentAction, TransparentBridgeError, TransparentError,
-    TransparentProxyBackend, TransparentProxyServer, TransparentRule, TransparentStatus,
+    TransparentProxyBackend, TransparentProxyServer, TransparentRule, TransparentStatus, UdpPolicy,
 };
 use thiserror::Error;
 
@@ -910,6 +910,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         launch_at_login: bool,
         default_action: TransparentAction,
         default_proxy_id: Option<String>,
+        default_udp: UdpPolicy,
         proxies: Vec<TransparentProxyServer>,
         rules: Vec<TransparentRule>,
         mitm: MitmConfig,
@@ -924,6 +925,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             Some(TransparentUpdate {
                 default_action,
                 default_proxy_id,
+                default_udp,
                 proxies,
                 rules,
             }),
@@ -1010,6 +1012,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                         if let Some(tp) = sanitized_transparent {
                             cfg.transparent.default_action = tp.default_action;
                             cfg.transparent.default_proxy_id = tp.default_proxy_id;
+                            cfg.transparent.default_udp = tp.default_udp;
                             cfg.transparent.proxies = tp.proxies;
                             cfg.transparent.rules = tp.rules;
                         }

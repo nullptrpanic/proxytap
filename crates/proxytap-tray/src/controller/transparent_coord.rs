@@ -5,7 +5,7 @@ use proxytap_transparent::{
     DetailedMatchResult, FlowContext, TransparentAction, TransparentBridgeError,
     TransparentBridgeErrorCode, TransparentError, TransparentMode, TransparentProxyBackend,
     TransparentProxyServer, TransparentRule, TransparentRuntimeSnapshot, TransparentStatus,
-    evaluate_flow_detailed,
+    UdpPolicy, evaluate_flow_detailed,
 };
 
 use super::sysproxy_coord::SysProxyBackend;
@@ -22,6 +22,7 @@ pub(super) enum TransparentFollowUp {
 pub(super) struct TransparentUpdate {
     pub(super) default_action: TransparentAction,
     pub(super) default_proxy_id: Option<String>,
+    pub(super) default_udp: UdpPolicy,
     pub(super) proxies: Vec<TransparentProxyServer>,
     pub(super) rules: Vec<TransparentRule>,
 }
@@ -263,6 +264,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         local_endpoint: Option<(String, u16)>,
         default_action: TransparentAction,
         default_proxy_id: Option<String>,
+        default_udp: UdpPolicy,
         proxies: Vec<TransparentProxyServer>,
         rules: Vec<TransparentRule>,
         mitm: MitmConfig,
@@ -289,6 +291,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             local_http_port,
             default_action,
             default_proxy_id,
+            default_udp,
             proxies,
             host_pid: 0,
             ss_server_host,
@@ -565,6 +568,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         &self,
         default_action: TransparentAction,
         mut default_proxy_id: Option<String>,
+        default_udp: UdpPolicy,
         proxies: Vec<TransparentProxyServer>,
         mut rules: Vec<TransparentRule>,
     ) -> Result<(), ControllerError> {
@@ -587,6 +591,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                 |cfg| {
                     cfg.transparent.default_action = default_action;
                     cfg.transparent.default_proxy_id = default_proxy_id;
+                    cfg.transparent.default_udp = default_udp;
                     cfg.transparent.proxies = proxies;
                     cfg.transparent.rules = rules;
                     Ok(())
@@ -882,6 +887,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             local_http_port: cfg.http.port,
             default_action: cfg.transparent.default_action,
             default_proxy_id: cfg.transparent.default_proxy_id.clone(),
+            default_udp: cfg.transparent.default_udp.clone(),
             proxies: cfg.transparent.proxies.clone(),
             host_pid: std::process::id(),
             ss_server_host,

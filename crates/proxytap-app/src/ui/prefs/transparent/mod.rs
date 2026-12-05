@@ -14,7 +14,7 @@ use proxytap_mitm::{MitmFlowContext, evaluate_mitm};
 use proxytap_transparent::{
     DetailedMatchResult, FlowContext, HostTokenKind, MatchDecision, RuleMatchOrigin,
     TransparentAction, TransparentConfig, TransparentProxyServer, TransparentRule,
-    TransparentStatus, classify_host_token, validate_app_token,
+    TransparentStatus, UdpPolicy, classify_host_token, classify_port_token, validate_app_token,
 };
 use proxytap_tray::config::AppLanguage;
 use uuid::Uuid;
@@ -22,7 +22,8 @@ use uuid::Uuid;
 use crate::platform::show_hud_toast;
 
 use super::super::tag_input::{
-    chips_from_model_tokens, commit_tag_tokens, host_token_error_detail, model_tokens_from_chips,
+    chips_from_model_tokens, commit_port_tokens, commit_tag_tokens, host_token_error_detail,
+    model_tokens_from_chips, port_token_error_detail,
 };
 use super::super::theme::{
     section_card_bg, segmented_active_bg, segmented_track_bg, soft_border, soft_pill_bg,
@@ -30,7 +31,7 @@ use super::super::theme::{
 };
 use super::super::tooltip::HoverTooltipExt;
 use super::widgets::count_chip;
-use super::{PrefsTab, PrefsView, subscribe_tag_input};
+use super::{PrefsTab, PrefsView, subscribe_port_tag_input, subscribe_tag_input};
 
 pub const BUILTIN_SERVER_ID: &str = "local";
 
@@ -197,6 +198,8 @@ pub struct RuleDraft {
     pub ports: Vec<String>,
     pub action: TransparentAction,
     pub proxy_id: Option<String>,
+    pub udp_block: bool,
+    pub udp_allow_ports: Vec<String>,
 }
 
 impl RuleDraft {
@@ -210,6 +213,14 @@ impl RuleDraft {
             ports: rule.ports,
             action: rule.action,
             proxy_id: rule.proxy_id,
+            udp_block: rule.udp.block,
+            udp_allow_ports: rule
+                .udp
+                .allow_ports
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
         }
     }
 
@@ -236,6 +247,15 @@ impl RuleDraft {
             } else {
                 None
             },
+            udp: UdpPolicy {
+                block: self.udp_block,
+                allow_ports: self
+                    .udp_allow_ports
+                    .iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+            },
         }
     }
 }
@@ -246,6 +266,8 @@ pub(super) struct TransparentPrefsState {
     pub(super) status: TransparentStatus,
     pub(super) default_action: TransparentAction,
     pub(super) default_proxy_id: Option<String>,
+    pub(super) default_udp_block: bool,
+    pub(super) default_udp_allow_ports: Vec<String>,
     pub(super) servers: Vec<ProxyServerDraft>,
     pub(super) rules: Vec<RuleDraft>,
     pub(super) selected_rule: RuleSelection,
@@ -256,6 +278,8 @@ pub(super) struct TransparentPrefsState {
     pub(super) rule_name_input: Entity<InputState>,
     pub(super) rule_apps_input: Entity<InputState>,
     pub(super) rule_hosts_input: Entity<InputState>,
+    pub(super) rule_udp_ports_input: Entity<InputState>,
+    pub(super) default_udp_ports_input: Entity<InputState>,
     pub(super) rule_proxy_select: Entity<SelectState<Vec<ProxyChoice>>>,
     pub(super) default_proxy_select: Entity<SelectState<Vec<ProxyChoice>>>,
     pub(super) srv_name_input: Entity<InputState>,
@@ -300,6 +324,18 @@ impl TransparentPrefsState {
         let rule_hosts_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(t!(initial_lang, "prefs.transparent.placeholder.rule_hosts"))
+        });
+        let rule_udp_ports_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t!(
+                initial_lang,
+                "prefs.transparent.placeholder.udp_allow_ports"
+            ))
+        });
+        let default_udp_ports_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t!(
+                initial_lang,
+                "prefs.transparent.placeholder.udp_allow_ports"
+            ))
         });
         let initial_choices = vec![ProxyChoice {
             id: BUILTIN_SERVER_ID.to_string(),
@@ -381,6 +417,25 @@ impl TransparentPrefsState {
             |this| this.tp.syncing_inputs,
             |this, v| this.tp.syncing_inputs = v,
             |this| this.selected_custom_rule_mut().map(|r| &mut r.hosts),
+        ));
+        subscriptions.push(subscribe_port_tag_input(
+            &rule_udp_ports_input,
+            window,
+            cx,
+            |this| this.tp.syncing_inputs,
+            |this, v| this.tp.syncing_inputs = v,
+            |this| {
+                this.selected_custom_rule_mut()
+                    .map(|r| &mut r.udp_allow_ports)
+            },
+        ));
+        subscriptions.push(subscribe_port_tag_input(
+            &default_udp_ports_input,
+            window,
+            cx,
+            |this| this.tp.syncing_inputs,
+            |this, v| this.tp.syncing_inputs = v,
+            |this| Some(&mut this.tp.default_udp_allow_ports),
         ));
 
         subscriptions.push(cx.subscribe_in(
@@ -493,6 +548,8 @@ impl TransparentPrefsState {
             status: TransparentStatus::Stopped,
             default_action: TransparentAction::Proxy,
             default_proxy_id: None,
+            default_udp_block: false,
+            default_udp_allow_ports: Vec::new(),
             servers: Vec::new(),
             rules: Vec::new(),
             selected_rule: RuleSelection::DefaultFallback,
@@ -503,6 +560,8 @@ impl TransparentPrefsState {
             rule_name_input,
             rule_apps_input,
             rule_hosts_input,
+            rule_udp_ports_input,
+            default_udp_ports_input,
             rule_proxy_select,
             default_proxy_select,
             srv_name_input,
@@ -548,6 +607,9 @@ impl PrefsView {
         let pending_name = self.tp.rule_name_input.read(cx).value().to_string();
         let pending_apps = self.tp.rule_apps_input.read(cx).value().to_string();
         let pending_hosts = self.tp.rule_hosts_input.read(cx).value().to_string();
+        let pending_rule_udp_ports = self.tp.rule_udp_ports_input.read(cx).value().to_string();
+        let pending_default_udp_ports =
+            self.tp.default_udp_ports_input.read(cx).value().to_string();
 
         if let Some(idx) = self.selected_custom_rule_index()
             && let Some(rule) = self.tp.rules.get_mut(idx)
@@ -555,7 +617,12 @@ impl PrefsView {
             rule.name = pending_name;
             commit_tag_tokens(&mut rule.apps, &pending_apps);
             commit_tag_tokens(&mut rule.hosts, &pending_hosts);
+            commit_port_tokens(&mut rule.udp_allow_ports, &pending_rule_udp_ports);
         }
+        commit_port_tokens(
+            &mut self.tp.default_udp_allow_ports,
+            &pending_default_udp_ports,
+        );
 
         let prev = self.tp.syncing_inputs;
         self.tp.syncing_inputs = true;
@@ -567,6 +634,16 @@ impl PrefsView {
         if !pending_hosts.is_empty() {
             self.tp
                 .rule_hosts_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        if !pending_rule_udp_ports.is_empty() {
+            self.tp
+                .rule_udp_ports_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        if !pending_default_udp_ports.is_empty() {
+            self.tp
+                .default_udp_ports_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
         }
         self.tp.syncing_inputs = prev;
@@ -667,6 +744,9 @@ impl PrefsView {
             self.tp
                 .rule_hosts_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
+            self.tp
+                .rule_udp_ports_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
             let ix = self.proxy_choice_index(rule.proxy_id.as_deref());
             self.tp
                 .rule_proxy_select
@@ -759,6 +839,8 @@ impl PrefsView {
             ports: Vec::new(),
             action: TransparentAction::Proxy,
             proxy_id: None,
+            udp_block: false,
+            udp_allow_ports: Vec::new(),
         });
         self.tp.selected_rule = RuleSelection::Custom(id);
         self.load_selected_rule_into_inputs(window, cx);
@@ -881,11 +963,37 @@ impl PrefsView {
     pub(super) fn build_validated_transparent_payload(
         &self,
         lang: AppLanguage,
-    ) -> Result<(Vec<TransparentProxyServer>, Vec<TransparentRule>), String> {
+    ) -> Result<(UdpPolicy, Vec<TransparentProxyServer>, Vec<TransparentRule>), String> {
         let mut proxies = Vec::with_capacity(self.tp.servers.len());
         for srv in &self.tp.servers {
             proxies.push(srv.to_validated_model(lang)?);
         }
+
+        if self.tp.default_udp_block {
+            for port_tok in &self.tp.default_udp_allow_ports {
+                if let Some(kind) = classify_port_token(port_tok)
+                    && !kind.is_valid()
+                {
+                    let reason = port_token_error_detail(kind, lang);
+                    return Err(tf!(
+                        lang,
+                        "prefs.transparent.err.default_udp_port_invalid",
+                        token = port_tok,
+                        reason = reason
+                    ));
+                }
+            }
+        }
+        let default_udp = UdpPolicy {
+            block: self.tp.default_udp_block,
+            allow_ports: self
+                .tp
+                .default_udp_allow_ports
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        };
 
         let mut rules = Vec::with_capacity(self.tp.rules.len());
         for (idx, rule) in self.tp.rules.iter().enumerate() {
@@ -918,10 +1026,27 @@ impl PrefsView {
                     ));
                 }
             }
+            if rule.udp_block {
+                for port_tok in &rule.udp_allow_ports {
+                    if let Some(kind) = classify_port_token(port_tok)
+                        && !kind.is_valid()
+                    {
+                        let reason = port_token_error_detail(kind, lang);
+                        return Err(tf!(
+                            lang,
+                            "prefs.transparent.err.rule_udp_port_invalid",
+                            num = idx + 1,
+                            label = label,
+                            token = port_tok,
+                            reason = reason
+                        ));
+                    }
+                }
+            }
             rules.push(rule.to_model(lang));
         }
 
-        Ok((proxies, rules))
+        Ok((default_udp, proxies, rules))
     }
 
     fn simulate_live_match(&self, cx: &App) -> (DetailedMatchResult, bool) {
@@ -964,6 +1089,10 @@ impl PrefsView {
             Some(local_endpoint),
             self.tp.default_action,
             self.tp.default_proxy_id.clone(),
+            UdpPolicy {
+                block: self.tp.default_udp_block,
+                allow_ports: self.tp.default_udp_allow_ports.clone(),
+            },
             proxies,
             rules,
             mitm_cfg.clone(),
@@ -1363,6 +1492,17 @@ impl PrefsView {
     ) {
         self.tp.default_action = tp.default_action;
         self.tp.default_proxy_id = tp.default_proxy_id;
+        self.tp.default_udp_block = tp.default_udp.block;
+        self.tp.default_udp_allow_ports = tp
+            .default_udp
+            .allow_ports
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self.tp
+            .default_udp_ports_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
         self.tp.servers = tp
             .proxies
             .into_iter()
@@ -1384,10 +1524,10 @@ impl PrefsView {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppLanguage, RuleDraft, TransparentAction, TransparentRule};
+    use super::{AppLanguage, RuleDraft, TransparentAction, TransparentRule, UdpPolicy};
 
     #[test]
-    fn rule_draft_roundtrip_preserves_block_action_and_ports() {
+    fn rule_draft_roundtrip_preserves_block_action_ports_and_udp_policy() {
         let orig = TransparentRule {
             id: "blk-1".to_string(),
             name: "Block Telemetry".to_string(),
@@ -1397,12 +1537,19 @@ mod tests {
             ports: vec!["443".to_string(), "8000-8080".to_string()],
             action: TransparentAction::Block,
             proxy_id: None,
+            udp: UdpPolicy {
+                block: true,
+                allow_ports: vec!["53".to_string(), "0-123".to_string()],
+            },
         };
         let draft = RuleDraft::from_model(orig.clone());
         assert_eq!(draft.action, TransparentAction::Block);
         assert_eq!(draft.ports, orig.ports);
+        assert!(draft.udp_block);
+        assert_eq!(draft.udp_allow_ports, vec!["53", "0-123"]);
         let roundtripped = draft.to_model(AppLanguage::En);
         assert_eq!(roundtripped.action, TransparentAction::Block);
         assert_eq!(roundtripped.ports, orig.ports);
+        assert_eq!(roundtripped.udp, orig.udp);
     }
 }

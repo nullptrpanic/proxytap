@@ -8,7 +8,7 @@ use proxytap_mitm::net_match::{
 
 use crate::model::{
     ResolvedProxyEndpoint, TransparentAction, TransparentMode, TransparentRule,
-    TransparentRuntimeSnapshot,
+    TransparentRuntimeSnapshot, UdpPolicy,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -50,6 +50,203 @@ pub enum RuleMatchOrigin {
 pub struct DetailedMatchResult {
     pub origin: RuleMatchOrigin,
     pub decision: MatchDecision,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UdpDecision {
+    Allow,
+    Block,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortTokenError {
+    InvalidFormat,
+    OutOfRange,
+    ReversedRange,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortTokenKind {
+    ExactPort(u16),
+    PortRange(u16, u16),
+    Invalid(PortTokenError),
+}
+
+impl PortTokenKind {
+    pub const fn is_valid(self) -> bool {
+        !matches!(self, PortTokenKind::Invalid(_))
+    }
+}
+
+/// Classifies and validates a single UDP exception port token:
+/// - Single port: `0`..=`65535` (e.g. `53`, `123`)
+/// - Inclusive port range: `start-end` with `0 <= start <= end <= 65535` (e.g. `0-123`)
+pub fn classify_port_token(raw: &str) -> Option<PortTokenKind> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t.chars().any(char::is_whitespace) {
+        return Some(PortTokenKind::Invalid(PortTokenError::InvalidFormat));
+    }
+    if let Some((start_s, end_s)) = t.split_once('-') {
+        if start_s.is_empty()
+            || end_s.is_empty()
+            || end_s.contains('-')
+            || !start_s.bytes().all(|b| b.is_ascii_digit())
+            || !end_s.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Some(PortTokenKind::Invalid(PortTokenError::InvalidFormat));
+        }
+        let Ok(start) = start_s.parse::<u16>() else {
+            return Some(PortTokenKind::Invalid(PortTokenError::OutOfRange));
+        };
+        let Ok(end) = end_s.parse::<u16>() else {
+            return Some(PortTokenKind::Invalid(PortTokenError::OutOfRange));
+        };
+        if start > end {
+            return Some(PortTokenKind::Invalid(PortTokenError::ReversedRange));
+        }
+        return Some(PortTokenKind::PortRange(start, end));
+    }
+    if !t.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(PortTokenKind::Invalid(PortTokenError::InvalidFormat));
+    }
+    match t.parse::<u16>() {
+        Ok(port) => Some(PortTokenKind::ExactPort(port)),
+        Err(_) => Some(PortTokenKind::Invalid(PortTokenError::OutOfRange)),
+    }
+}
+
+/// Returns `true` if `port` is explicitly allowed by any valid port or range in `patterns`.
+/// An empty `patterns` list allows NO ports (returns `false`).
+pub fn matches_udp_allow_ports(patterns: &[String], port: u16) -> bool {
+    patterns.iter().any(|raw| {
+        raw.split(',')
+            .any(|token| match classify_port_token(token) {
+                Some(PortTokenKind::ExactPort(p)) => p == port,
+                Some(PortTokenKind::PortRange(start, end)) => port >= start && port <= end,
+                _ => false,
+            })
+    })
+}
+
+fn hosts_match_all(patterns: &[String]) -> bool {
+    patterns.is_empty()
+        || patterns.iter().any(|p| {
+            let t = p.trim();
+            t.is_empty() || t == "*"
+        })
+}
+
+fn is_ip_host_pattern(raw: &str) -> bool {
+    matches!(
+        classify_host_token(raw),
+        Some(
+            HostTokenKind::Any
+                | HostTokenKind::ExactIp
+                | HostTokenKind::Ipv4Cidr
+                | HostTokenKind::Ipv6Cidr
+                | HostTokenKind::IpRange
+        )
+    )
+}
+
+/// Matches UDP destination IP strictly against `*`, exact IP, CIDR, or IP range tokens.
+/// Domain patterns are ignored because UDP datagrams have no reliable hostname layer.
+fn matches_udp_hosts(patterns: &[String], remote_ip: Option<&str>) -> bool {
+    if hosts_match_all(patterns) {
+        return true;
+    }
+    let ip_only: Vec<String> = patterns
+        .iter()
+        .filter(|p| is_ip_host_pattern(p))
+        .cloned()
+        .collect();
+    if ip_only.is_empty() {
+        return false;
+    }
+    matches_hosts(&ip_only, None, remote_ip)
+}
+
+/// Fast app-level pre-open check mirroring `RuleEngine.udpFlowMayBeBlocked` in the Swift extension.
+/// Returns `false` when no enabled rule or default fallback could possibly block UDP for this app,
+/// letting the Network Extension immediately return `false` from `handleNewFlow` (zero UDP overhead).
+pub fn udp_flow_may_be_blocked(
+    snapshot: &TransparentRuntimeSnapshot,
+    app_identities: &[String],
+    verified_self_component: bool,
+    pid: Option<u32>,
+) -> bool {
+    if !snapshot.has_active_udp_blocking() {
+        return false;
+    }
+    if verified_self_component || (snapshot.host_pid > 0 && pid == Some(snapshot.host_pid)) {
+        return false;
+    }
+    for rule in &snapshot.rules {
+        if !rule.enabled {
+            continue;
+        }
+        if !matches_apps(&rule.apps, app_identities) {
+            continue;
+        }
+        let can_match_udp =
+            hosts_match_all(&rule.hosts) || rule.hosts.iter().any(|p| is_ip_host_pattern(p));
+        if !can_match_udp {
+            continue;
+        }
+        if rule.udp.block {
+            return true;
+        }
+        if hosts_match_all(&rule.hosts) {
+            return false;
+        }
+    }
+    snapshot.default_udp.block
+}
+
+fn evaluate_udp_policy(policy: &UdpPolicy, remote_port: u16) -> UdpDecision {
+    if policy.block && !matches_udp_allow_ports(&policy.allow_ports, remote_port) {
+        UdpDecision::Block
+    } else {
+        UdpDecision::Allow
+    }
+}
+
+/// Evaluates whether an outbound UDP datagram should be allowed or blocked using the same
+/// top-to-bottom rule precedence as TCP (`apps` + IP/CIDR `hosts`, ignoring domain patterns,
+/// falling back to `default_udp`).
+pub fn evaluate_udp_flow(snapshot: &TransparentRuntimeSnapshot, flow: &FlowContext) -> UdpDecision {
+    if is_self_process(flow, snapshot.host_pid) {
+        return UdpDecision::Allow;
+    }
+    if let Some(ip) = flow.remote_ip.as_deref()
+        && is_builtin_bypass_host(ip)
+    {
+        return UdpDecision::Allow;
+    }
+    if let Some(host) = flow.hostname.as_deref()
+        && is_builtin_bypass_host(host)
+    {
+        return UdpDecision::Allow;
+    }
+    if !snapshot.proxy_active {
+        return UdpDecision::Allow;
+    }
+
+    for rule in &snapshot.rules {
+        if !rule.enabled {
+            continue;
+        }
+        if matches_apps(&rule.apps, &flow.app_identities)
+            && matches_udp_hosts(&rule.hosts, flow.remote_ip.as_deref())
+        {
+            return evaluate_udp_policy(&rule.udp, flow.remote_port);
+        }
+    }
+
+    evaluate_udp_policy(&snapshot.default_udp, flow.remote_port)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -328,6 +525,7 @@ mod tests {
             local_http_port: 1087,
             default_action: TransparentAction::Proxy,
             default_proxy_id: None,
+            default_udp: UdpPolicy::default(),
             proxies: vec![TransparentProxyServer {
                 id: "corp".to_string(),
                 name: "Corp Proxy".to_string(),
@@ -359,6 +557,7 @@ mod tests {
             ports: vec![],
             action: TransparentAction::Proxy,
             proxy_id: None,
+            udp: UdpPolicy::default(),
         });
 
         let self_res = evaluate_flow_detailed(
@@ -438,6 +637,7 @@ mod tests {
                 ports: vec![],
                 action: TransparentAction::Block,
                 proxy_id: None,
+                udp: UdpPolicy::default(),
             },
             TransparentRule {
                 id: "r-corp".to_string(),
@@ -448,6 +648,7 @@ mod tests {
                 ports: vec![],
                 action: TransparentAction::Proxy,
                 proxy_id: Some("corp".to_string()),
+                udp: UdpPolicy::default(),
             },
         ];
 
@@ -720,6 +921,7 @@ mod tests {
                 local_http_port: 1087,
                 default_action: TransparentAction::Proxy,
                 default_proxy_id: None,
+                default_udp: UdpPolicy::default(),
                 proxies: fixture.proxies.clone(),
                 host_pid: 4242,
                 ss_server_host: Some("9.9.9.9".to_string()),
@@ -750,5 +952,306 @@ mod tests {
             };
             assert_eq!(actual, case.expect, "case '{}' failed", case.name);
         }
+    }
+
+    #[test]
+    fn classify_port_token_validates_single_ports_ranges_and_rejects_malformed() {
+        assert_eq!(classify_port_token(""), None);
+        assert_eq!(classify_port_token("  "), None);
+        assert_eq!(
+            classify_port_token("53"),
+            Some(PortTokenKind::ExactPort(53))
+        );
+        assert_eq!(classify_port_token("0"), Some(PortTokenKind::ExactPort(0)));
+        assert_eq!(
+            classify_port_token("65535"),
+            Some(PortTokenKind::ExactPort(65535))
+        );
+        assert_eq!(
+            classify_port_token("0-123"),
+            Some(PortTokenKind::PortRange(0, 123))
+        );
+        assert_eq!(
+            classify_port_token("1000-2000"),
+            Some(PortTokenKind::PortRange(1000, 2000))
+        );
+        assert_eq!(
+            classify_port_token("65536"),
+            Some(PortTokenKind::Invalid(PortTokenError::OutOfRange))
+        );
+        assert_eq!(
+            classify_port_token("0-70000"),
+            Some(PortTokenKind::Invalid(PortTokenError::OutOfRange))
+        );
+        assert_eq!(
+            classify_port_token("200-100"),
+            Some(PortTokenKind::Invalid(PortTokenError::ReversedRange))
+        );
+        for bad in ["abc", "*", "-53", "53-", "1-2-3", "53 123", "+53"] {
+            assert_eq!(
+                classify_port_token(bad),
+                Some(PortTokenKind::Invalid(PortTokenError::InvalidFormat)),
+                "expected InvalidFormat for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn udp_policy_evaluates_custom_rule_allow_ports_default_fallback_and_fast_bypass() {
+        let mut snap = base_snapshot(TransparentMode::Pac);
+        assert!(!snap.has_active_udp_blocking());
+        assert!(!udp_flow_may_be_blocked(
+            &snap,
+            &["Lark.app".into()],
+            false,
+            Some(99)
+        ));
+
+        // Rule 1: Lark blocks UDP except 53 and 0-123.
+        snap.rules.push(TransparentRule {
+            id: "r-lark".to_string(),
+            name: "Lark".to_string(),
+            enabled: true,
+            apps: vec!["Lark.app".to_string()],
+            hosts: vec!["*".to_string()],
+            ports: vec![],
+            action: TransparentAction::Proxy,
+            proxy_id: None,
+            udp: UdpPolicy {
+                block: true,
+                allow_ports: vec!["53".to_string(), "123".to_string(), "1000-1005".to_string()],
+            },
+        });
+        assert!(snap.has_active_udp_blocking());
+        assert!(udp_flow_may_be_blocked(
+            &snap,
+            &["Lark.app".into()],
+            false,
+            Some(99)
+        ));
+        assert!(!udp_flow_may_be_blocked(
+            &snap,
+            &["Safari.app".into()],
+            false,
+            Some(100)
+        ));
+
+        let lark_flow = |ip: &str, port: u16| FlowContext {
+            pid: Some(99),
+            app_identities: vec!["Lark.app".to_string()],
+            remote_ip: Some(ip.to_string()),
+            remote_port: port,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_udp_flow(&snap, &lark_flow("8.8.8.8", 53)),
+            UdpDecision::Allow
+        );
+        assert_eq!(
+            evaluate_udp_flow(&snap, &lark_flow("1.1.1.1", 123)),
+            UdpDecision::Allow
+        );
+        assert_eq!(
+            evaluate_udp_flow(&snap, &lark_flow("1.1.1.1", 1003)),
+            UdpDecision::Allow
+        );
+        assert_eq!(
+            evaluate_udp_flow(&snap, &lark_flow("1.1.1.1", 443)),
+            UdpDecision::Block
+        );
+        // LAN / loopback always bypassed even on non-allowed ports.
+        assert_eq!(
+            evaluate_udp_flow(&snap, &lark_flow("192.168.1.1", 443)),
+            UdpDecision::Allow
+        );
+        assert_eq!(
+            evaluate_udp_flow(&snap, &lark_flow("127.0.0.1", 443)),
+            UdpDecision::Allow
+        );
+
+        // Unmatched app falls through to default_udp (currently allow).
+        assert_eq!(
+            evaluate_udp_flow(
+                &snap,
+                &FlowContext {
+                    pid: Some(100),
+                    app_identities: vec!["Safari.app".to_string()],
+                    remote_ip: Some("1.1.1.1".to_string()),
+                    remote_port: 443,
+                    ..Default::default()
+                }
+            ),
+            UdpDecision::Allow
+        );
+
+        // Now enable default fallback UDP block with 0-123 allowed, plus an explicit allow rule for Zoom.
+        snap.default_udp = UdpPolicy {
+            block: true,
+            allow_ports: vec!["0-123".to_string()],
+        };
+        snap.rules.insert(
+            0,
+            TransparentRule {
+                id: "r-zoom".to_string(),
+                name: "Zoom allow UDP".to_string(),
+                enabled: true,
+                apps: vec!["Zoom.app".to_string()],
+                hosts: vec!["*".to_string()],
+                ports: vec![],
+                action: TransparentAction::Direct,
+                proxy_id: None,
+                udp: UdpPolicy::default(),
+            },
+        );
+        // Zoom hits catch-all-hosts allow rule -> fast pre-open bypass returns false!
+        assert!(!udp_flow_may_be_blocked(
+            &snap,
+            &["Zoom.app".into()],
+            false,
+            Some(200)
+        ));
+        assert!(udp_flow_may_be_blocked(
+            &snap,
+            &["Safari.app".into()],
+            false,
+            Some(100)
+        ));
+        assert_eq!(
+            evaluate_udp_flow(
+                &snap,
+                &FlowContext {
+                    pid: Some(100),
+                    app_identities: vec!["Safari.app".to_string()],
+                    remote_ip: Some("1.1.1.1".to_string()),
+                    remote_port: 53,
+                    ..Default::default()
+                }
+            ),
+            UdpDecision::Allow
+        );
+        assert_eq!(
+            evaluate_udp_flow(
+                &snap,
+                &FlowContext {
+                    pid: Some(100),
+                    app_identities: vec!["Safari.app".to_string()],
+                    remote_ip: Some("1.1.1.1".to_string()),
+                    remote_port: 443,
+                    ..Default::default()
+                }
+            ),
+            UdpDecision::Block
+        );
+        // Empty allow_ports blocks even port 53 for user app.
+        snap.default_udp.allow_ports.clear();
+        assert_eq!(
+            evaluate_udp_flow(
+                &snap,
+                &FlowContext {
+                    pid: Some(100),
+                    app_identities: vec!["Safari.app".to_string()],
+                    remote_ip: Some("8.8.8.8".to_string()),
+                    remote_port: 53,
+                    ..Default::default()
+                }
+            ),
+            UdpDecision::Block
+        );
+    }
+
+    #[test]
+    fn udp_host_matching_applies_app_and_ip_only_and_ignores_domains() {
+        let mut snap = base_snapshot(TransparentMode::Pac);
+        // Domain-only rule does not steal UDP or block raw UDP packets.
+        snap.rules.push(TransparentRule {
+            id: "r-domain".to_string(),
+            name: "Domain only".to_string(),
+            enabled: true,
+            apps: vec!["Lark.app".to_string()],
+            hosts: vec!["*.feishu.cn".to_string()],
+            ports: vec![],
+            action: TransparentAction::Proxy,
+            proxy_id: None,
+            udp: UdpPolicy {
+                block: true,
+                allow_ports: vec!["53".to_string()],
+            },
+        });
+        // App + IP/CIDR + domain mixed rule: matches ONLY app + IP/CIDR for UDP.
+        snap.rules.push(TransparentRule {
+            id: "r-ip".to_string(),
+            name: "Lark specific IP".to_string(),
+            enabled: true,
+            apps: vec!["Lark.app".to_string()],
+            hosts: vec![
+                "203.0.113.10".to_string(),
+                "198.51.100.0/24".to_string(),
+                "*.ignored-domain.example".to_string(),
+            ],
+            ports: vec![],
+            action: TransparentAction::Proxy,
+            proxy_id: None,
+            udp: UdpPolicy {
+                block: true,
+                allow_ports: vec!["53".to_string()],
+            },
+        });
+
+        // Domain-only rule does not match even if hostname is populated on FlowContext.
+        assert_eq!(
+            evaluate_udp_flow(
+                &snap,
+                &FlowContext {
+                    pid: Some(99),
+                    app_identities: vec!["Lark.app".to_string()],
+                    hostname: Some("open.feishu.cn".to_string()),
+                    remote_ip: Some("1.1.1.1".to_string()),
+                    remote_port: 443,
+                    ..Default::default()
+                }
+            ),
+            UdpDecision::Allow
+        );
+        // Exact IP & CIDR match for Lark -> blocked on 443, allowed on 53.
+        assert_eq!(
+            evaluate_udp_flow(
+                &snap,
+                &FlowContext {
+                    pid: Some(99),
+                    app_identities: vec!["Lark.app".to_string()],
+                    remote_ip: Some("203.0.113.10".to_string()),
+                    remote_port: 443,
+                    ..Default::default()
+                }
+            ),
+            UdpDecision::Block
+        );
+        assert_eq!(
+            evaluate_udp_flow(
+                &snap,
+                &FlowContext {
+                    pid: Some(99),
+                    app_identities: vec!["Lark.app".to_string()],
+                    remote_ip: Some("198.51.100.42".to_string()),
+                    remote_port: 53,
+                    ..Default::default()
+                }
+            ),
+            UdpDecision::Allow
+        );
+        // Different app to the same IP -> unaffected.
+        assert_eq!(
+            evaluate_udp_flow(
+                &snap,
+                &FlowContext {
+                    pid: Some(100),
+                    app_identities: vec!["Safari.app".to_string()],
+                    remote_ip: Some("203.0.113.10".to_string()),
+                    remote_port: 443,
+                    ..Default::default()
+                }
+            ),
+            UdpDecision::Allow
+        );
     }
 }

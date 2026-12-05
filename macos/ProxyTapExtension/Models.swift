@@ -21,6 +21,34 @@ struct ProxyServerConfig: Codable, Equatable {
     let password: String?
 }
 
+struct UdpPolicyConfig: Codable, Equatable {
+    let block: Bool
+    let allowPorts: [String]
+
+    static let allowAll = UdpPolicyConfig(block: false, allowPorts: [])
+
+    enum CodingKeys: String, CodingKey {
+        case block
+        case allowPorts = "allow_ports"
+    }
+
+    init(block: Bool = false, allowPorts: [String] = []) {
+        self.block = block
+        self.allowPorts = allowPorts
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        block = try c.decodeIfPresent(Bool.self, forKey: .block) ?? false
+        allowPorts = try c.decodeIfPresent([String].self, forKey: .allowPorts) ?? []
+    }
+}
+
+enum UdpDecision: Equatable {
+    case allow
+    case block
+}
+
 struct RuleConfig: Codable, Equatable {
     let id: String
     let name: String
@@ -30,10 +58,46 @@ struct RuleConfig: Codable, Equatable {
     let ports: [String]
     let action: RuleAction
     let proxyId: String?
+    let udp: UdpPolicyConfig
 
     enum CodingKeys: String, CodingKey {
-        case id, name, enabled, apps, hosts, ports, action
+        case id, name, enabled, apps, hosts, ports, action, udp
         case proxyId = "proxy_id"
+    }
+
+    init(
+        id: String,
+        name: String,
+        enabled: Bool,
+        apps: [String],
+        hosts: [String],
+        ports: [String],
+        action: RuleAction,
+        proxyId: String?,
+        udp: UdpPolicyConfig = .allowAll
+    ) {
+        self.id = id
+        self.name = name
+        self.enabled = enabled
+        self.apps = apps
+        self.hosts = hosts
+        self.ports = ports
+        self.action = action
+        self.proxyId = proxyId
+        self.udp = udp
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        apps = try c.decodeIfPresent([String].self, forKey: .apps) ?? []
+        hosts = try c.decodeIfPresent([String].self, forKey: .hosts) ?? []
+        ports = try c.decodeIfPresent([String].self, forKey: .ports) ?? []
+        action = try c.decodeIfPresent(RuleAction.self, forKey: .action) ?? .proxy
+        proxyId = try c.decodeIfPresent(String.self, forKey: .proxyId)
+        udp = try c.decodeIfPresent(UdpPolicyConfig.self, forKey: .udp) ?? .allowAll
     }
 }
 
@@ -480,6 +544,7 @@ struct RuntimeSnapshot: Codable, Equatable {
     let localHttpPort: UInt16
     let defaultAction: RuleAction
     let defaultProxyId: String?
+    let defaultUdp: UdpPolicyConfig
     let proxies: [ProxyServerConfig]
     let hostPid: UInt32
     let ssServerHost: String?
@@ -490,6 +555,10 @@ struct RuntimeSnapshot: Codable, Equatable {
     let mitm: MitmSnapshotConfig
     let mitmInternalToken: String?
 
+    var hasActiveUdpBlocking: Bool {
+        proxyActive && (defaultUdp.block || rules.contains { $0.enabled && $0.udp.block })
+    }
+
     enum CodingKeys: String, CodingKey {
         case cmd, mode, proxies, rules, mitm
         case proxyActive = "proxy_active"
@@ -497,6 +566,7 @@ struct RuntimeSnapshot: Codable, Equatable {
         case localHttpPort = "local_http_port"
         case defaultAction = "default_action"
         case defaultProxyId = "default_proxy_id"
+        case defaultUdp = "default_udp"
         case hostPid = "host_pid"
         case ssServerHost = "ss_server_host"
         case ssServerPort = "ss_server_port"
@@ -513,6 +583,7 @@ struct RuntimeSnapshot: Codable, Equatable {
         localHttpPort: UInt16,
         defaultAction: RuleAction = .proxy,
         defaultProxyId: String?,
+        defaultUdp: UdpPolicyConfig = .allowAll,
         proxies: [ProxyServerConfig],
         hostPid: UInt32,
         ssServerHost: String?,
@@ -530,6 +601,7 @@ struct RuntimeSnapshot: Codable, Equatable {
         self.localHttpPort = localHttpPort
         self.defaultAction = defaultAction
         self.defaultProxyId = defaultProxyId
+        self.defaultUdp = defaultUdp
         self.proxies = proxies
         self.hostPid = hostPid
         self.ssServerHost = ssServerHost
@@ -550,6 +622,7 @@ struct RuntimeSnapshot: Codable, Equatable {
         localHttpPort = try c.decode(UInt16.self, forKey: .localHttpPort)
         defaultAction = try c.decodeIfPresent(RuleAction.self, forKey: .defaultAction) ?? .proxy
         defaultProxyId = try c.decodeIfPresent(String.self, forKey: .defaultProxyId)
+        defaultUdp = try c.decodeIfPresent(UdpPolicyConfig.self, forKey: .defaultUdp) ?? .allowAll
         proxies = try c.decodeIfPresent([ProxyServerConfig].self, forKey: .proxies) ?? []
         hostPid = try c.decode(UInt32.self, forKey: .hostPid)
         ssServerHost = try c.decodeIfPresent(String.self, forKey: .ssServerHost)

@@ -28,6 +28,80 @@ final class RuleEngine {
         return snapshot
     }
 
+    func hasActiveUdpBlocking() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return snapshot.hasActiveUdpBlocking
+    }
+
+    /// Fast app-level pre-open check mirroring Rust `udp_flow_may_be_blocked`.
+    /// Returns `false` when no enabled rule or default fallback could possibly block UDP for this
+    /// app so `handleNewFlow` can immediately return `false` (zero UDP overhead for unrelated apps).
+    func udpFlowMayBeBlocked(
+        pid: pid_t?,
+        verifiedSelfComponent: Bool,
+        appIdentities: [String]
+    ) -> Bool {
+        lock.lock()
+        let snap = snapshot
+        lock.unlock()
+
+        guard snap.hasActiveUdpBlocking else {
+            return false
+        }
+        if verifiedSelfComponent || (snap.hostPid > 0 && pid == pid_t(snap.hostPid)) {
+            return false
+        }
+        for rule in snap.rules where rule.enabled {
+            guard matchesApps(rule.apps, identities: appIdentities) else {
+                continue
+            }
+            guard hostsCanMatchUdp(rule.hosts) else {
+                continue
+            }
+            if rule.udp.block {
+                return true
+            }
+            if hostsMatchAll(rule.hosts) {
+                return false
+            }
+        }
+        return snap.defaultUdp.block
+    }
+
+    /// Evaluates whether an outbound UDP datagram should be allowed or blocked using the same
+    /// top-to-bottom rule precedence as TCP (`apps` + IP/CIDR `hosts`, ignoring domain patterns,
+    /// falling back to `defaultUdp`).
+    func evaluateUdpDatagram(
+        pid: pid_t?,
+        verifiedSelfComponent: Bool,
+        appIdentities: [String],
+        remoteIP: String?,
+        remotePort: UInt16
+    ) -> UdpDecision {
+        lock.lock()
+        let snap = snapshot
+        lock.unlock()
+
+        if verifiedSelfComponent || (snap.hostPid > 0 && pid == pid_t(snap.hostPid)) {
+            return .allow
+        }
+        if let ip = remoteIP, IPAddressUtil.isBuiltinBypassHost(ip) {
+            return .allow
+        }
+        guard snap.proxyActive else {
+            return .allow
+        }
+
+        for rule in snap.rules where rule.enabled {
+            if matchesApps(rule.apps, identities: appIdentities),
+               matchesUdpHosts(rule.hosts, remoteIP: remoteIP) {
+                return evaluateUdpPolicy(rule.udp, remotePort: remotePort)
+            }
+        }
+        return evaluateUdpPolicy(snap.defaultUdp, remotePort: remotePort)
+    }
+
     /// Evaluates whether a flow can be decided before calling `flow.open` / peeking bytes.
     func evaluatePrePeek(_ flow: FlowInput) -> PrePeekDecision {
         lock.lock()
@@ -458,6 +532,82 @@ final class RuleEngine {
             }
         }
         return false
+    }
+
+    private func evaluateUdpPolicy(_ policy: UdpPolicyConfig, remotePort: UInt16) -> UdpDecision {
+        if policy.block && !Self.matchesUdpAllowPorts(policy.allowPorts, port: remotePort) {
+            return .block
+        }
+        return .allow
+    }
+
+    static func matchesUdpAllowPorts(_ patterns: [String], port: UInt16) -> Bool {
+        for raw in patterns {
+            for sub in raw.split(separator: ",") {
+                let t = sub.trimmingCharacters(in: .whitespacesAndNewlines)
+                if t.isEmpty || t.contains(where: { $0.isWhitespace }) {
+                    continue
+                }
+                if let dash = t.firstIndex(of: "-") {
+                    let s1 = String(t[..<dash])
+                    let s2 = String(t[t.index(after: dash)...])
+                    guard !s1.isEmpty,
+                          !s2.isEmpty,
+                          !s2.contains("-"),
+                          s1.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+                          s2.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+                          let p1 = UInt16(s1),
+                          let p2 = UInt16(s2),
+                          p1 <= p2 else {
+                        continue
+                    }
+                    if port >= p1 && port <= p2 {
+                        return true
+                    }
+                } else {
+                    guard t.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+                          let exact = UInt16(t) else {
+                        continue
+                    }
+                    if exact == port {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private func hostsMatchAll(_ patterns: [String]) -> Bool {
+        patterns.isEmpty || patterns.contains(where: {
+            let t = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            return t.isEmpty || t == "*"
+        })
+    }
+
+    private func isIpHostPattern(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "*" {
+            return true
+        }
+        return trimmed.contains("/") || IPAddressUtil.isIPLiteral(trimmed) || IPAddressUtil.isIPRange(trimmed)
+    }
+
+    private func hostsCanMatchUdp(_ patterns: [String]) -> Bool {
+        hostsMatchAll(patterns) || patterns.contains(where: { isIpHostPattern($0) })
+    }
+
+    /// Matches UDP destination IP strictly against `*`, exact IP, CIDR, or IP range tokens.
+    /// Domain patterns are ignored because UDP datagrams have no reliable hostname layer.
+    private func matchesUdpHosts(_ patterns: [String], remoteIP: String?) -> Bool {
+        if hostsMatchAll(patterns) {
+            return true
+        }
+        let ipOnly = patterns.filter { isIpHostPattern($0) }
+        guard !ipOnly.isEmpty else {
+            return false
+        }
+        return matchesHosts(ipOnly, hostname: nil, remoteIP: remoteIP)
     }
 
     private func matchesPorts(_ patterns: [String], port: UInt16) -> Bool {

@@ -17,7 +17,7 @@ use proxytap_tray::config::{AppLanguage, HttpConfig, PacConfig};
 use crate::platform::show_hud_toast;
 
 use super::i18n::format_controller_error;
-use super::tag_input::{commit_tag_tokens, extract_delimited_tokens};
+use super::tag_input::{commit_port_tokens, commit_tag_tokens, extract_delimited_tokens};
 use super::theme::{active_tab_bg, hover_tab_bg, soft_border, success_color};
 use super::tooltip::HoverTooltipExt;
 use super::window_shell::close_window_deferred;
@@ -84,6 +84,56 @@ pub(super) fn subscribe_tag_input(
                         if let Some(tags) = target_tags(this) {
                             for tok in tokens {
                                 commit_tag_tokens(tags, &tok);
+                            }
+                        }
+                        set_syncing(this, true);
+                        input.update(cx, |s, cx| s.set_value(remainder, window, cx));
+                        set_syncing(this, false);
+                        cx.notify();
+                    }
+                }
+                InputEvent::Focus => {
+                    cx.notify();
+                }
+            }
+        },
+    )
+}
+
+pub(super) fn subscribe_port_tag_input(
+    input: &Entity<InputState>,
+    window: &mut Window,
+    cx: &mut Context<PrefsView>,
+    is_syncing: impl Fn(&PrefsView) -> bool + 'static,
+    set_syncing: impl Fn(&mut PrefsView, bool) + 'static,
+    mut target_tags: impl FnMut(&mut PrefsView) -> Option<&mut Vec<String>> + 'static,
+) -> Subscription {
+    cx.subscribe_in(
+        input,
+        window,
+        move |this, input, event: &InputEvent, window, cx| {
+            if is_syncing(this) {
+                return;
+            }
+            match event {
+                InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                    let raw = input.read(cx).value().to_string();
+                    if !raw.trim().is_empty() {
+                        if let Some(tags) = target_tags(this) {
+                            commit_port_tokens(tags, &raw);
+                        }
+                        set_syncing(this, true);
+                        input.update(cx, |s, cx| s.set_value("", window, cx));
+                        set_syncing(this, false);
+                        cx.notify();
+                    }
+                }
+                InputEvent::Change => {
+                    let raw = input.read(cx).value().to_string();
+                    if let Some((tokens, remainder)) = extract_delimited_tokens(&raw) {
+                        if let Some(tags) = target_tags(this) {
+                            for tok in tokens {
+                                commit_port_tokens(tags, &tok);
                             }
                         }
                         set_syncing(this, true);
@@ -365,8 +415,8 @@ impl PrefsView {
         }
 
         // Validate Transparent Proxy servers & rules and MITM rules before persisting.
-        let (proxies, rules) = match self.build_validated_transparent_payload(lang) {
-            Ok(pair) => pair,
+        let (default_udp, proxies, rules) = match self.build_validated_transparent_payload(lang) {
+            Ok(tuple) => tuple,
             Err(err_msg) => {
                 (self.on_saved)(Some(err_msg), true, cx);
                 return;
@@ -424,6 +474,7 @@ impl PrefsView {
                         launch_at_login,
                         default_action,
                         default_proxy_id,
+                        default_udp,
                         proxies,
                         rules,
                         mitm,
