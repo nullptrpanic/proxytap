@@ -177,7 +177,7 @@
     },
     {
       "name": "ipv4 range end inclusive",
-      "mode": "manual",
+      "mode": "global",
       "app": "Google Chrome Helper",
       "hostname": null,
       "remote_ip": "2.2.2.2",

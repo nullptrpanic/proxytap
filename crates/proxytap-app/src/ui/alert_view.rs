@@ -21,6 +21,13 @@ use super::SharedController;
 use super::i18n::{format_controller_error, format_transparent_bridge_error};
 use super::window_shell::close_window_deferred;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorSettingsShortcut {
+    None,
+    NetworkExtensions,
+    LoginItems,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AlertKind {
     /// Proxifier-style wizard when macOS requires approving the Network System Extension.
@@ -34,7 +41,7 @@ pub enum AlertKind {
         title_key: Key,
         summary_key: Key,
         detail: String,
-        show_extension_settings: bool,
+        settings_shortcut: ErrorSettingsShortcut,
     },
 }
 
@@ -53,7 +60,7 @@ impl AlertKind {
             title_key: key!("alert.error.transparent_title"),
             summary_key: key!("alert.error.transparent_summary"),
             detail,
-            show_extension_settings: true,
+            settings_shortcut: ErrorSettingsShortcut::NetworkExtensions,
         }
     }
 
@@ -62,7 +69,25 @@ impl AlertKind {
             title_key: key!("alert.error.transparent_version_mismatch_title"),
             summary_key: key!("alert.error.transparent_version_mismatch_summary"),
             detail,
-            show_extension_settings: true,
+            settings_shortcut: ErrorSettingsShortcut::NetworkExtensions,
+        }
+    }
+
+    pub fn daemon_version_mismatch(lang: AppLanguage, detail: &str) -> Self {
+        let trimmed = detail.trim();
+        let message = if trimmed.is_empty() {
+            t!(lang, "error.sysproxy_detail.version_mismatch").to_string()
+        } else {
+            format!(
+                "{}: {trimmed}",
+                t!(lang, "error.sysproxy_detail.version_mismatch")
+            )
+        };
+        Self::Error {
+            title_key: key!("alert.error.daemon_version_mismatch_title"),
+            summary_key: key!("alert.error.daemon_version_mismatch_summary"),
+            detail: message,
+            settings_shortcut: ErrorSettingsShortcut::LoginItems,
         }
     }
 
@@ -95,7 +120,7 @@ impl AlertKind {
             title_key,
             summary_key,
             detail,
-            show_extension_settings: false,
+            settings_shortcut: ErrorSettingsShortcut::None,
         }
     }
 }
@@ -357,14 +382,14 @@ impl Render for AlertView {
                 title_key,
                 summary_key,
                 detail,
-                show_extension_settings,
+                settings_shortcut,
             } => self.render_error_dialog(
                 lang,
                 &theme,
                 t_key(lang, title_key),
                 t_key(lang, summary_key),
                 detail,
-                show_extension_settings,
+                settings_shortcut,
                 cx,
             ),
         }
@@ -804,7 +829,7 @@ impl AlertView {
         title: &'static str,
         summary: &'static str,
         detail: String,
-        show_extension_settings: bool,
+        settings_shortcut: ErrorSettingsShortcut,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let copy_menu_label = t!(lang, "common.copy");
@@ -931,15 +956,30 @@ impl AlertView {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .when(show_extension_settings, |el| {
-                                el.child(
-                                    Button::new("alert-err-settings")
-                                        .label(t!(lang, "alert.error.open_settings"))
-                                        .on_click(cx.listener(|this, _, _window, _cx| {
-                                            this.controller.open_network_extension_settings();
-                                        })),
-                                )
-                            })
+                            .when(
+                                settings_shortcut == ErrorSettingsShortcut::NetworkExtensions,
+                                |el| {
+                                    el.child(
+                                        Button::new("alert-err-settings")
+                                            .label(t!(lang, "alert.error.open_settings"))
+                                            .on_click(cx.listener(|this, _, _window, _cx| {
+                                                this.controller.open_network_extension_settings();
+                                            })),
+                                    )
+                                },
+                            )
+                            .when(
+                                settings_shortcut == ErrorSettingsShortcut::LoginItems,
+                                |el| {
+                                    el.child(
+                                        Button::new("alert-err-login-items")
+                                            .label(t!(lang, "alert.daemon.open_login_items"))
+                                            .on_click(cx.listener(|this, _, _window, _cx| {
+                                                this.controller.open_approval_settings();
+                                            })),
+                                    )
+                                },
+                            )
                             .child(
                                 Button::new("alert-err-ok")
                                     .min_w(px(72.))

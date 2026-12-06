@@ -7,7 +7,6 @@ pub enum TransparentMode {
     #[default]
     Pac,
     Global,
-    Manual,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use proxytap_logger::{LoggerEntry, debug, warn};
-use proxytap_mitm::net_match::strip_brackets;
+use proxytap_mitm::net_match::{is_builtin_bypass_host, strip_brackets};
 use proxytap_mitm::{BlockedConnectMatch, MitmFlowContext};
 use proxytap_traffic::protocol::parse_tls_client_hello;
 use proxytap_traffic::{
@@ -386,7 +386,7 @@ pub(crate) fn select_connect_dial_mode(
             UpstreamDialMode::Shadowsocks
         }
     } else if mitm_runtime.map_or_else(
-        || is_loopback_host(&parsed.host),
+        || is_builtin_bypass_host(&parsed.host),
         |rt| rt.should_route_direct(&parsed.host),
     ) {
         UpstreamDialMode::Direct

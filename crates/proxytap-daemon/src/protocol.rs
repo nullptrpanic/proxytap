@@ -42,6 +42,7 @@ pub enum DaemonErrorCode {
     ApplyPacFailed,
     ApplyGlobalFailed,
     ClearSystemProxyFailed,
+    DaemonVersionMismatch,
     #[serde(other)]
     Unknown,
 }

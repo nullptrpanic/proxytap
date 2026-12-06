@@ -178,12 +178,12 @@ fn sample_config(enabled: bool, mode: ProxyMode) -> Config {
 }
 
 #[test]
-fn manual_mode_never_triggers_helper_registration() {
+fn local_only_mode_never_triggers_helper_registration() {
     let dir = tempdir().unwrap();
     let store = ConfigStore::new(dir.path().to_path_buf());
-    store
-        .save(&sample_config(false, ProxyMode::Manual))
-        .unwrap();
+    let mut cfg = sample_config(false, ProxyMode::Pac);
+    cfg.system_proxy_enabled = false;
+    store.save(&cfg).unwrap();
 
     let engine = Arc::new(FakeEngine::default());
     let sys = Arc::new(FakeSysProxy::with_status(DaemonStatus::NotRegistered));
@@ -491,12 +491,12 @@ fn transparent_proxy_adapts_http_port_coexists_with_sysproxy_and_stops_on_disabl
     assert_eq!(last_snap.local_http_port, 2087);
     assert_eq!(last_snap.local_http_host, "127.0.0.1");
 
-    // 4. Switch to Manual mode -> clears system proxy, syncs Manual mode to transparent proxy.
-    ctrl.set_mode(ProxyMode::Manual).unwrap();
-    let manual_snap = transparent.snapshots().last().cloned().unwrap();
+    // 4. Switch to Global mode -> syncs Global mode to transparent proxy.
+    ctrl.set_mode(ProxyMode::Global).unwrap();
+    let global_snap = transparent.snapshots().last().cloned().unwrap();
     assert_eq!(
-        manual_snap.mode,
-        proxytap_transparent::TransparentMode::Manual
+        global_snap.mode,
+        proxytap_transparent::TransparentMode::Global
     );
 
     // 5. Disable master proxy -> stops BOTH transparent proxy and local engine!
@@ -1494,21 +1494,10 @@ fn stale_transparent_sync_follow_up_never_overwrites_newer_config_snapshot() {
     let t1 = std::thread::spawn(move || c1.set_mode(ProxyMode::Global).unwrap());
     entered_rx.recv().unwrap();
 
-    // Thread 2 updates mode to Manual (commits epoch N+1, waits on `transparent_lock`).
+    // Thread 2 updates mode to Pac (commits epoch N+1, waits on `transparent_lock`).
     let c2 = Arc::clone(&ctrl);
-    let t2 = std::thread::spawn(move || c2.set_mode(ProxyMode::Manual).unwrap());
-    // Wait until Thread 2 commits its config state before Thread 3 commits the final mode (Pac).
-    for _ in 0..50 {
-        if ctrl.config().mode == ProxyMode::Manual {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    assert_eq!(ctrl.config().mode, ProxyMode::Manual);
-
-    // Thread 3 updates mode to Pac (commits epoch N+2, waits on `transparent_lock`).
-    let c3 = Arc::clone(&ctrl);
-    let t3 = std::thread::spawn(move || c3.set_mode(ProxyMode::Pac).unwrap());
+    let t2 = std::thread::spawn(move || c2.set_mode(ProxyMode::Pac).unwrap());
+    // Wait until Thread 2 commits its config state before Thread 3 commits the final mode (Global).
     for _ in 0..50 {
         if ctrl.config().mode == ProxyMode::Pac {
             break;
@@ -1517,8 +1506,19 @@ fn stale_transparent_sync_follow_up_never_overwrites_newer_config_snapshot() {
     }
     assert_eq!(ctrl.config().mode, ProxyMode::Pac);
 
-    // Release Thread 1: Thread 2's stale `Manual` follow-up MUST be skipped by epoch check so
-    // the final synced mode is ALWAYS `Pac` regardless of lock wakeup order!
+    // Thread 3 updates mode to Global (commits epoch N+2, waits on `transparent_lock`).
+    let c3 = Arc::clone(&ctrl);
+    let t3 = std::thread::spawn(move || c3.set_mode(ProxyMode::Global).unwrap());
+    for _ in 0..50 {
+        if ctrl.config().mode == ProxyMode::Global {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(ctrl.config().mode, ProxyMode::Global);
+
+    // Release Thread 1: Thread 2's stale `Pac` follow-up MUST be skipped by epoch check so
+    // the final synced mode is ALWAYS `Global` regardless of lock wakeup order!
     let _ = release_tx.send(());
     t1.join().unwrap();
     t2.join().unwrap();
@@ -1527,12 +1527,12 @@ fn stale_transparent_sync_follow_up_never_overwrites_newer_config_snapshot() {
     let modes = tp.synced_modes.lock().unwrap().clone();
     assert_eq!(
         modes.last().copied(),
-        Some(proxytap_transparent::TransparentMode::Pac),
-        "final synced transparent mode must be the latest epoch (Pac), got {modes:?}"
+        Some(proxytap_transparent::TransparentMode::Global),
+        "final synced transparent mode must be the latest epoch (Global), got {modes:?}"
     );
     assert!(
-        !modes.contains(&proxytap_transparent::TransparentMode::Manual),
-        "superseded stale Manual follow-up must be skipped, got {modes:?}"
+        !modes.contains(&proxytap_transparent::TransparentMode::Pac),
+        "superseded stale Pac follow-up must be skipped, got {modes:?}"
     );
 }
 
@@ -1615,9 +1615,9 @@ fn unrelated_preferences_and_save_all_saves_do_not_cancel_pending_mode_sync() {
         );
         ctrl.reconcile_on_launch().unwrap();
 
-        // Thread 1 sets mode=Manual and holds `transparent_lock` inside a slow `sync_config`.
+        // Thread 1 sets mode=Pac and holds `transparent_lock` inside a slow `sync_config`.
         let c1 = Arc::clone(&ctrl);
-        let t1 = std::thread::spawn(move || c1.set_mode(ProxyMode::Manual).unwrap());
+        let t1 = std::thread::spawn(move || c1.set_mode(ProxyMode::Pac).unwrap());
         entered_rx.recv().unwrap();
 
         // Thread 2 sets mode=Global; its sync follow-up waits on `transparent_lock`.
@@ -1717,9 +1717,9 @@ fn manual_mode_clear_failure_sets_pending_and_refresh_helper_status_converges() 
     ctrl.reconcile_on_launch().unwrap();
 
     *sys.fail_clear_remaining.lock().unwrap() = 3;
-    let err = ctrl.set_mode(ProxyMode::Manual);
+    let err = ctrl.set_system_proxy_enabled(false);
     assert!(err.is_err());
-    assert_eq!(ctrl.config().mode, ProxyMode::Manual);
+    assert!(!ctrl.config().system_proxy_enabled);
     assert!(ctrl.has_pending_sysproxy_clear());
 
     // Backend recovers -> refresh_helper_status automatically flushes pending clear.
@@ -1727,7 +1727,7 @@ fn manual_mode_clear_failure_sets_pending_and_refresh_helper_status_converges() 
     ctrl.refresh_helper_status();
     assert!(!ctrl.has_pending_sysproxy_clear());
 
-    // Disabling in Manual mode after cleanup MUST NOT call clear again (protects third-party proxy).
+    // Disabling with system proxy off after cleanup MUST NOT call clear again (protects third-party proxy).
     let clears_before = sys.calls().iter().filter(|c| *c == "clear").count();
     ctrl.set_enabled(false).unwrap();
     let clears_after = sys.calls().iter().filter(|c| *c == "clear").count();
@@ -1794,7 +1794,7 @@ fn transparent_stop_failure_surfaces_error_instead_of_reporting_stopped() {
 
     let dir = tempdir().unwrap();
     let store = ConfigStore::new(dir.path().to_path_buf());
-    let mut cfg = sample_config(true, ProxyMode::Manual);
+    let mut cfg = sample_config(true, ProxyMode::Pac);
     cfg.system_proxy_enabled = false;
     cfg.transparent.enabled = true;
     store.save(&cfg).unwrap();
@@ -2132,18 +2132,94 @@ fn pac_rule_edits_hot_reload_local_route_policy_without_mutating_system_proxy() 
         "editing PAC rules in PAC mode must push LocalRoutePolicy::PacSplit to engine"
     );
 
-    // Switching to Manual clears the HTTP/HTTPS system proxy applied on enable.
-    ctrl.set_mode(ProxyMode::Manual).unwrap();
-    let calls = sys.calls();
-    assert!(
-        calls.iter().any(|c| c == "clear"),
-        "switching to Manual must clear system proxy (calls={calls:?})"
-    );
+    // Switching to Global switches local route policy to AlwaysProxy while keeping sysproxy active.
+    ctrl.set_mode(ProxyMode::Global).unwrap();
     assert_eq!(
         engine.route_policy_is_split.lock().unwrap().last().copied(),
         Some(false),
-        "switching to Manual must switch local route policy to AlwaysProxy"
+        "switching to Global must switch local route policy to AlwaysProxy"
     );
+
+    // Turning off system proxy clears the HTTP/HTTPS system proxy applied on enable.
+    ctrl.set_system_proxy_enabled(false).unwrap();
+    let calls = sys.calls();
+    assert!(
+        calls.iter().any(|c| c == "clear"),
+        "disabling system proxy must clear system proxy (calls={calls:?})"
+    );
+}
+
+#[test]
+fn legacy_manual_mode_config_migrates_to_pac_with_system_proxy_disabled() {
+    let dir = tempdir().unwrap();
+    let store = ConfigStore::new(dir.path().to_path_buf());
+    std::fs::write(
+        store.config_path(),
+        r#"{"enabled": true, "mode": "manual", "servers": []}"#,
+    )
+    .unwrap();
+
+    let loaded = store.load().expect("legacy manual config must load");
+    assert_eq!(loaded.mode, ProxyMode::Pac);
+    assert!(!loaded.system_proxy_enabled);
+}
+
+#[test]
+fn daemon_version_mismatch_surfaces_in_snapshot_and_clears_on_recovery() {
+    use proxytap_daemon::{DaemonErrorCode, SysProxyError};
+
+    struct MismatchSysProxy {
+        mismatch: Mutex<bool>,
+    }
+
+    impl SysProxyBackend for MismatchSysProxy {
+        fn daemon_status(&self) -> DaemonStatus {
+            DaemonStatus::Enabled
+        }
+        fn register_daemon(&self) -> Result<DaemonStatus, SysProxyError> {
+            Ok(DaemonStatus::Enabled)
+        }
+        fn open_login_items_settings(&self) {}
+        fn set_login_item(&self, _enabled: bool) -> Result<(), SysProxyError> {
+            Ok(())
+        }
+        fn apply_global(&self, _host: &str, _port: u16) -> Result<(), SysProxyError> {
+            if *self.mismatch.lock().unwrap() {
+                Err(SysProxyError::sys_config_with_detail(
+                    DaemonErrorCode::DaemonVersionMismatch,
+                    "running=0.1.0-old, expected=0.1.0-new",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        fn clear_if_approved(&self) -> Result<(), SysProxyError> {
+            Ok(())
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let store = ConfigStore::new(dir.path().to_path_buf());
+    store.save(&sample_config(false, ProxyMode::Pac)).unwrap();
+
+    let engine = Arc::new(FakeEngine::default());
+    let sys = Arc::new(MismatchSysProxy {
+        mismatch: Mutex::new(true),
+    });
+    let ctrl = TrayAppController::new(store, engine, sys.clone(), None).unwrap();
+
+    ctrl.set_enabled(true).unwrap();
+    let snap = ctrl.tray_snapshot();
+    assert!(!snap.helper_needs_approval);
+    assert_eq!(
+        snap.daemon_version_mismatch.as_deref(),
+        Some("running=0.1.0-old, expected=0.1.0-new")
+    );
+
+    // Once daemon updates/recycles, opening the tray menu (`refresh_helper_status`) re-applies and clears the mismatch.
+    *sys.mismatch.lock().unwrap() = false;
+    ctrl.refresh_helper_status();
+    assert_eq!(ctrl.tray_snapshot().daemon_version_mismatch, None);
 }
 
 #[test]

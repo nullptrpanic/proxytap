@@ -19,6 +19,7 @@ pub struct TraySnapshot {
     pub system_proxy_enabled: bool,
     pub language: AppLanguage,
     pub helper_needs_approval: bool,
+    pub daemon_version_mismatch: Option<String>,
     pub transparent_enabled: bool,
     pub transparent_status: TransparentStatus,
     pub mitm_enabled: bool,
@@ -36,6 +37,7 @@ impl Default for TraySnapshot {
             system_proxy_enabled: true,
             language: AppLanguage::Zh,
             helper_needs_approval: false,
+            daemon_version_mismatch: None,
             transparent_enabled: false,
             transparent_status: TransparentStatus::Stopped,
             mitm_enabled: false,
@@ -75,11 +77,13 @@ pub fn format_status_title(snapshot: &TraySnapshot) -> String {
         return String::new();
     }
     let mode_text = match snapshot.mode {
-        ProxyMode::Pac | ProxyMode::Manual => "PAC",
+        ProxyMode::Pac => "PAC",
         ProxyMode::Global => t!(snapshot.language, "tray.status.global"),
     };
-    let uses_sysproxy = snapshot.system_proxy_enabled && snapshot.mode != ProxyMode::Manual;
-    if uses_sysproxy && snapshot.helper_needs_approval {
+    let uses_sysproxy = snapshot.system_proxy_enabled;
+    if uses_sysproxy
+        && (snapshot.helper_needs_approval || snapshot.daemon_version_mismatch.is_some())
+    {
         format!("{mode_text} !")
     } else {
         mode_text.to_string()
@@ -113,11 +117,6 @@ pub fn format_mode_tooltip(mode: ProxyMode, snapshot: &TraySnapshot) -> String {
                 effective_connect_host(&snapshot.http_listen_addr),
                 snapshot.http_port
             )
-        ),
-        ProxyMode::Manual => tf!(
-            lang,
-            "tray.mode.tooltip_manual",
-            addr = format_host_port(&snapshot.http_listen_addr, snapshot.http_port)
         ),
     }
 }
@@ -157,7 +156,7 @@ pub fn format_transparent_badge(snapshot: &TraySnapshot) -> &'static str {
 
 pub fn format_proxy_mode_badge(snapshot: &TraySnapshot) -> &'static str {
     let lang = snapshot.language;
-    let sys = snapshot.system_proxy_enabled && snapshot.mode != ProxyMode::Manual;
+    let sys = snapshot.system_proxy_enabled;
     let tp = snapshot.transparent_enabled;
     match (sys, tp) {
         (true, true) => t!(lang, "tray.proxy_mode.badge_both"),
@@ -169,8 +168,7 @@ pub fn format_proxy_mode_badge(snapshot: &TraySnapshot) -> &'static str {
 
 pub fn format_system_proxy_badge(snapshot: &TraySnapshot) -> &'static str {
     let lang = snapshot.language;
-    let active = snapshot.system_proxy_enabled && snapshot.mode != ProxyMode::Manual;
-    if !active {
+    if !snapshot.system_proxy_enabled {
         return t!(lang, "common.off");
     }
     if !snapshot.enabled {
@@ -179,9 +177,11 @@ pub fn format_system_proxy_badge(snapshot: &TraySnapshot) -> &'static str {
     if snapshot.helper_needs_approval {
         return t!(lang, "tray.badge.needs_approval");
     }
+    if snapshot.daemon_version_mismatch.is_some() {
+        return t!(lang, "common.error");
+    }
     match snapshot.mode {
         ProxyMode::Pac => t!(lang, "tray.system_proxy.badge_pac_active"),
         ProxyMode::Global => t!(lang, "tray.system_proxy.badge_global_active"),
-        ProxyMode::Manual => t!(lang, "common.off"),
     }
 }

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use proxytap_mitm::net_match::pac_domain_should_proxy;
+use proxytap_mitm::net_match::{is_builtin_bypass_host, pac_domain_should_proxy};
 use proxytap_mitm::{
     BlockedConnectMatch, HeaderRewritePlan, HttpRequestPolicy, MitmCaManager, MitmConfig,
     MitmFlowContext, compute_wildcard_cert_plan, evaluate_connect_host_block,
@@ -20,8 +20,6 @@ use rustls::server::{ProducesTickets, ServerSessionMemoryCache, StoresServerSess
 use rustls::sign::CertifiedKey;
 use rustls::{ClientConfig, NamedGroup, ServerConfig};
 
-use super::connect::is_loopback_host;
-
 pub(crate) const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -35,7 +33,7 @@ const UPSTREAM_TLS_SESSION_TTL: Duration = Duration::from_secs(300);
 /// `http_proxy=http://127.0.0.1:<port>`) dial upstream, completely independent of MITM state.
 #[derive(Debug, Clone, Default)]
 pub enum LocalRoutePolicy {
-    /// Route all non-loopback traffic upstream via Shadowsocks (Global or Manual mode).
+    /// Route all non-LAN/non-loopback traffic upstream via Shadowsocks (Global mode).
     #[default]
     AlwaysProxy,
     /// In PAC / Rule mode, route matching GFWList + user proxy domains via Shadowsocks and
@@ -49,7 +47,7 @@ pub enum LocalRoutePolicy {
 impl LocalRoutePolicy {
     /// Returns `true` if `host` should dial upstream directly instead of via Shadowsocks.
     pub fn should_dial_direct(&self, host: &str) -> bool {
-        if is_loopback_host(host) {
+        if is_builtin_bypass_host(host) {
             return true;
         }
         let Self::PacSplit {
@@ -518,7 +516,7 @@ impl MitmRuntime {
         self.route_policy
             .read()
             .map(|p| p.should_dial_direct(host))
-            .unwrap_or_else(|_| is_loopback_host(host))
+            .unwrap_or_else(|_| is_builtin_bypass_host(host))
     }
 
     pub(crate) fn build_upstream_client_config(
@@ -1085,5 +1083,45 @@ mod tests {
             do_handshake(Arc::clone(&srv_cfg), Arc::clone(&client_cfg)).await,
             Some(HandshakeKind::Full)
         );
+    }
+
+    #[test]
+    fn global_route_policy_bypasses_loopback_and_private_lan_hosts() {
+        let policy = LocalRoutePolicy::AlwaysProxy;
+        for direct in [
+            "localhost",
+            "api.localhost",
+            "nas.local",
+            "127.0.0.1",
+            "127.0.0.2",
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.1",
+            "169.254.1.1",
+            "::1",
+            "[::1]",
+            "fe80::1",
+            "[fe80::1%en0]",
+            "fc00::1",
+            "fd12:3456::1",
+        ] {
+            assert!(
+                policy.should_dial_direct(direct),
+                "expected Global mode to bypass built-in local/LAN host: {direct}"
+            );
+        }
+        for proxied in [
+            "example.com",
+            "ipinfo.io",
+            "1.1.1.1",
+            "8.8.8.8",
+            "2606:4700::1",
+        ] {
+            assert!(
+                !policy.should_dial_direct(proxied),
+                "expected Global mode to proxy public host: {proxied}"
+            );
+        }
     }
 }

@@ -83,7 +83,6 @@ fn format_toggle_button_and_mode_tooltips_reflect_runtime_ports_and_language() {
 
     assert!(format_mode_tooltip(ProxyMode::Pac, &snap).contains("127.0.0.1:2087"));
     assert!(format_mode_tooltip(ProxyMode::Global, &snap).contains("127.0.0.1:2087"));
-    assert!(format_mode_tooltip(ProxyMode::Manual, &snap).contains("0.0.0.0:2087"));
 
     snap.language = AppLanguage::En;
     assert_eq!(
@@ -94,7 +93,6 @@ fn format_toggle_button_and_mode_tooltips_reflect_runtime_ports_and_language() {
     assert_eq!(format_toggle_button(&snap), ("Turn ProxyTap On", "Off"));
     assert!(format_mode_tooltip(ProxyMode::Pac, &snap).contains("127.0.0.1:2087"));
     assert!(format_mode_tooltip(ProxyMode::Global, &snap).contains("127.0.0.1:2087"));
-    assert!(format_mode_tooltip(ProxyMode::Manual, &snap).contains("0.0.0.0:2087"));
 }
 
 #[test]
@@ -117,6 +115,11 @@ fn format_transparent_and_proxy_mode_badges_reflect_runtime_state_and_language()
 
     snap.mode = ProxyMode::Global;
     assert_eq!(format_system_proxy_badge(&snap), "全局已应用");
+
+    snap.daemon_version_mismatch = Some("running=old, expected=new".to_string());
+    assert_eq!(format_status_title(&snap), "全局 !");
+    assert_eq!(format_system_proxy_badge(&snap), "异常");
+    snap.daemon_version_mismatch = None;
 
     snap.system_proxy_enabled = false;
     assert_eq!(format_proxy_mode_badge(&snap), "透明代理");

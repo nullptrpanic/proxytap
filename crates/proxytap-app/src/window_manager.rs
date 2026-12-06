@@ -11,7 +11,7 @@ use proxytap_i18n::t;
 use proxytap_logger::{LoggerEntry, error};
 use proxytap_tray::TrayController;
 
-use crate::platform::show_hud_toast;
+use crate::platform::{activate_app_deferred, show_hud_toast};
 use crate::tray_actions::trigger_toggle_mitm;
 use crate::ui::window_shell::{OpenLogsCallback, WindowShell, WindowTarget};
 use crate::ui::{Banner, SharedController, ToggleMitmCallback, WindowId};
@@ -55,7 +55,7 @@ pub fn open_or_focus_window(
                 window.activate_window();
             });
             if updated.is_ok() {
-                cx.activate(true);
+                activate_app_deferred(cx);
                 return;
             }
         }
@@ -120,7 +120,7 @@ pub fn open_or_focus_window(
                 .windows
                 .borrow_mut()
                 .insert(win_id, (handle, entity.downgrade()));
-            cx.activate(true);
+            activate_app_deferred(cx);
         }
         Err(err) => {
             let entry = LoggerEntry::new().with_error(err);

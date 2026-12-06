@@ -350,7 +350,7 @@ impl DaemonRuntime {
                 match res {
                     Ok(_) if outcome.fully_succeeded() => {
                         let exit = should_exit_after_request(req, true).then_some(mut_gen);
-                        (DaemonResponse::ok(), exit)
+                        (DaemonResponse::ok_with_version(DAEMON_VERSION), exit)
                     }
                     Ok(_) => (
                         DaemonResponse::err_code(DaemonErrorCode::ClearApplyIncomplete),
@@ -392,7 +392,7 @@ impl DaemonRuntime {
                     MutationTransition::NoChange => {}
                 }
                 match res {
-                    Ok(_) => (DaemonResponse::ok(), None),
+                    Ok(_) => (DaemonResponse::ok_with_version(DAEMON_VERSION), None),
                     Err(err) => {
                         let entry = LoggerEntry::new().with_error(&err);
                         error!(entry = entry, "daemon failed to apply system proxy");

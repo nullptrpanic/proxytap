@@ -66,6 +66,7 @@ pub enum ControllerError {
 struct ControllerState {
     config: Config,
     helper_needs_approval: bool,
+    daemon_version_mismatch: Option<String>,
     sysproxy_applied: bool,
     pending_sysproxy_clear: bool,
     transparent_status: TransparentStatus,
@@ -186,6 +187,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             state: Mutex::new(ControllerState {
                 config,
                 helper_needs_approval: false,
+                daemon_version_mismatch: None,
                 sysproxy_applied: false,
                 pending_sysproxy_clear: false,
                 transparent_status: TransparentStatus::Stopped,
@@ -313,6 +315,11 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             system_proxy_enabled: uses_sysproxy,
             language: cfg.language,
             helper_needs_approval: cfg.enabled && uses_sysproxy && guard.helper_needs_approval,
+            daemon_version_mismatch: if cfg.enabled && uses_sysproxy {
+                guard.daemon_version_mismatch.clone()
+            } else {
+                None
+            },
             transparent_enabled: cfg.transparent.enabled,
             transparent_status: guard.transparent_status.clone(),
             mitm_enabled: cfg.mitm.enabled,
@@ -609,7 +616,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         if self.is_shutting_down() {
             return Ok(());
         }
-        let (tp_follow_up, clear_err) = {
+        let tp_follow_up = {
             let _op = self
                 .op_lock
                 .lock()
@@ -624,24 +631,14 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                     Ok(())
                 },
                 |guard, _| {
-                    if mode == ProxyMode::Manual {
-                        guard.helper_needs_approval = false;
-                    }
                     epoch = bump_transparent_epoch(guard);
                 },
             )?;
             self.sync_engine_mitm_state(&cfg);
             on_local_ready();
 
-            let mut clear_err = None;
-            let follow_up = if cfg.enabled && !self.is_shutting_down() {
-                if mode == ProxyMode::Manual {
-                    if let Err(err) = self.clear_system_proxy_if_needed(1) {
-                        let entry = LoggerEntry::new().with_error(&err);
-                        warn!(entry = entry, "clear system proxy on Manual mode failed");
-                        clear_err = Some(err);
-                    }
-                } else if cfg.uses_system_proxy() {
+            if cfg.enabled && !self.is_shutting_down() {
+                if cfg.uses_system_proxy() {
                     self.apply_system_proxy_for_mode(mode, &cfg);
                     if self.is_shutting_down() {
                         let _ = self.sysproxy.clear_if_approved();
@@ -655,13 +652,9 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                 }
             } else {
                 TransparentFollowUp::None
-            };
-            (follow_up, clear_err)
+            }
         };
         self.run_transparent_follow_up(tp_follow_up);
-        if let Some(err) = clear_err {
-            return Err(ControllerError::SysProxy(err));
-        }
         Ok(())
     }
 
@@ -677,7 +670,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         if self.is_shutting_down() {
             return Ok(());
         }
-        let (tp_follow_up, clear_err) = {
+        let clear_err = {
             let _op = self
                 .op_lock
                 .lock()
@@ -685,22 +678,15 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             if self.is_shutting_down() {
                 return Ok(());
             }
-            let mut epoch = 0;
-            let (cfg, mode_changed) = self.save_and_commit(
+            let (cfg, _) = self.save_and_commit(
                 |cfg| {
-                    let prev_mode = cfg.mode;
                     cfg.system_proxy_enabled = enabled;
-                    if enabled && cfg.mode == ProxyMode::Manual {
-                        cfg.mode = ProxyMode::Pac;
-                    }
-                    Ok(cfg.mode != prev_mode)
+                    Ok(())
                 },
-                |guard, &mode_changed| {
+                |guard, _| {
                     if !enabled {
                         guard.helper_needs_approval = false;
-                    }
-                    if mode_changed {
-                        epoch = bump_transparent_epoch(guard);
+                        guard.daemon_version_mismatch = None;
                     }
                 },
             )?;
@@ -708,7 +694,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             on_local_ready();
 
             let mut clear_err = None;
-            let follow_up = if cfg.enabled && !self.is_shutting_down() {
+            if cfg.enabled && !self.is_shutting_down() {
                 if cfg.uses_system_proxy() {
                     self.apply_system_proxy_for_mode(cfg.mode, &cfg);
                     if self.is_shutting_down() {
@@ -720,17 +706,9 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                     warn!(entry = entry, "clear system proxy on toggle off failed");
                     clear_err = Some(err);
                 }
-                if mode_changed && cfg.transparent.enabled {
-                    TransparentFollowUp::Sync { epoch }
-                } else {
-                    TransparentFollowUp::None
-                }
-            } else {
-                TransparentFollowUp::None
-            };
-            (follow_up, clear_err)
+            }
+            clear_err
         };
-        self.run_transparent_follow_up(tp_follow_up);
         if let Some(err) = clear_err {
             return Err(ControllerError::SysProxy(err));
         }

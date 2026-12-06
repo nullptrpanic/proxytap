@@ -71,11 +71,16 @@ impl ConfigStore {
             Ok(mut cfg) => {
                 // Migrate legacy configs smoothly:
                 // 1) Older `"mode": "manual"` without `system_proxy_enabled` -> PAC mode with system proxy off.
+                let was_legacy_manual = raw_obj
+                    .as_ref()
+                    .and_then(|v| v.get("mode"))
+                    .and_then(|v| v.as_str())
+                    == Some("manual");
                 let has_sysproxy_key = raw_obj
                     .as_ref()
                     .and_then(|v| v.get("system_proxy_enabled"))
                     .is_some();
-                if cfg.mode == ProxyMode::Manual && !has_sysproxy_key {
+                if was_legacy_manual && !has_sysproxy_key {
                     cfg.system_proxy_enabled = false;
                     cfg.mode = ProxyMode::Pac;
                 }

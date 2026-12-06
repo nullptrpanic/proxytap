@@ -144,6 +144,7 @@ fn format_daemon_error(lang: AppLanguage, code: DaemonErrorCode, detail: Option<
         DaemonErrorCode::ApplyPacFailed => key!("error.sysproxy_detail.apply_pac_failed"),
         DaemonErrorCode::ApplyGlobalFailed => key!("error.sysproxy_detail.apply_global_failed"),
         DaemonErrorCode::ClearSystemProxyFailed => key!("error.sysproxy_detail.clear_failed"),
+        DaemonErrorCode::DaemonVersionMismatch => key!("error.sysproxy_detail.version_mismatch"),
         DaemonErrorCode::Unknown => key!("error.sysproxy_detail.unknown"),
     };
     format_with_optional_detail(lang, key, detail)

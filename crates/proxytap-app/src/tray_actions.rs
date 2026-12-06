@@ -135,6 +135,16 @@ pub fn handle_tray_event(event: TrayEvent, services: &AppServices, cx: &mut App)
                                 cx,
                             );
                         }
+                    } else if let Some(detail) = snapshot.daemon_version_mismatch.as_deref() {
+                        open_or_focus_window(
+                            WindowTarget::Alert(AlertKind::daemon_version_mismatch(
+                                snapshot.language,
+                                detail,
+                            )),
+                            None,
+                            services,
+                            cx,
+                        );
                     }
                 },
                 cx,
@@ -152,7 +162,6 @@ pub fn handle_tray_event(event: TrayEvent, services: &AppServices, cx: &mut App)
                     let msg = match mode {
                         ProxyMode::Pac => t!(lang, "toast.mode_pac"),
                         ProxyMode::Global => t!(lang, "toast.mode_global"),
-                        ProxyMode::Manual => t!(lang, "toast.mode_manual"),
                     };
                     show_hud_toast(msg, cx);
                 },
@@ -163,6 +172,16 @@ pub fn handle_tray_event(event: TrayEvent, services: &AppServices, cx: &mut App)
                                 key!("alert.error.switch_mode_title"),
                                 key!("alert.error.switch_mode_summary"),
                                 format_controller_error(snapshot.language, &err),
+                            )),
+                            None,
+                            services,
+                            cx,
+                        );
+                    } else if let Some(detail) = snapshot.daemon_version_mismatch.as_deref() {
+                        open_or_focus_window(
+                            WindowTarget::Alert(AlertKind::daemon_version_mismatch(
+                                snapshot.language,
+                                detail,
                             )),
                             None,
                             services,
@@ -304,6 +323,16 @@ pub fn handle_tray_event(event: TrayEvent, services: &AppServices, cx: &mut App)
                                 key!("alert.error.toggle_sysproxy_title"),
                                 key!("alert.error.toggle_sysproxy_summary"),
                                 format_controller_error(snapshot.language, &err),
+                            )),
+                            None,
+                            services,
+                            cx,
+                        );
+                    } else if let Some(detail) = snapshot.daemon_version_mismatch.as_deref() {
+                        open_or_focus_window(
+                            WindowTarget::Alert(AlertKind::daemon_version_mismatch(
+                                snapshot.language,
+                                detail,
                             )),
                             None,
                             services,

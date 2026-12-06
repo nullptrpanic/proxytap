@@ -1,5 +1,5 @@
 use proxytap_core::ProxyEngine;
-use proxytap_daemon::{DaemonStatus, SysProxyClient, SysProxyError};
+use proxytap_daemon::{DaemonErrorCode, DaemonStatus, SysProxyClient, SysProxyError};
 use proxytap_logger::{LoggerEntry, warn};
 use proxytap_transparent::TransparentProxyBackend;
 
@@ -69,24 +69,36 @@ pub(super) fn record_sysproxy_apply_outcome(
     match res {
         Ok(()) => {
             guard.helper_needs_approval = false;
+            guard.daemon_version_mismatch = None;
             guard.sysproxy_applied = true;
             guard.pending_sysproxy_clear = false;
         }
         Err(err) if error_indicates_helper_unapproved(err) => {
             guard.helper_needs_approval = true;
+            guard.daemon_version_mismatch = None;
         }
         Err(SysProxyError::XpcTransport { .. }) => {
             // Timeout or mid-flight XPC disconnect happens AFTER the request was transmitted to
             // a running daemon, so changes may already have taken effect. Keep cleanup obligation
             // armed so disabling/quitting always attempts an owned Clear before stopping the proxy.
+            guard.daemon_version_mismatch = None;
             guard.sysproxy_applied = true;
             guard.pending_sysproxy_clear = true;
+        }
+        Err(SysProxyError::SystemConfiguration {
+            code: DaemonErrorCode::DaemonVersionMismatch,
+            detail,
+        }) => {
+            guard.helper_needs_approval = false;
+            guard.daemon_version_mismatch = Some(detail.clone().unwrap_or_default());
+            guard.sysproxy_applied = true;
         }
         Err(_) => {
             // A SystemConfiguration error (e.g. partial service update) does NOT mean the
             // SMAppService helper lacks approval, and may have updated a subset of services,
             // so keep `sysproxy_applied = true` to guarantee owned Clear runs on disable.
             guard.helper_needs_approval = false;
+            guard.daemon_version_mismatch = None;
             guard.sysproxy_applied = true;
         }
     }
@@ -111,6 +123,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                         guard.sysproxy_applied = false;
                         guard.pending_sysproxy_clear = false;
                         guard.helper_needs_approval = false;
+                        guard.daemon_version_mismatch = None;
                     }
                     return Ok(());
                 }
@@ -134,9 +147,10 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         if self.is_shutting_down() {
             return;
         }
-        if !cfg.uses_system_proxy() || mode == ProxyMode::Manual {
+        if !cfg.uses_system_proxy() {
             if let Ok(mut guard) = self.state.lock() {
                 guard.helper_needs_approval = false;
+                guard.daemon_version_mismatch = None;
             }
             return;
         }
@@ -188,7 +202,6 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             ProxyMode::Pac | ProxyMode::Global => self
                 .sysproxy
                 .apply_global(&cfg.http.listen_addr, cfg.http.port),
-            ProxyMode::Manual => Ok(()),
         };
         if let Err(ref err) = res {
             let entry = LoggerEntry::new().with_error(err);
@@ -210,7 +223,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             (
                 guard.config.enabled,
                 guard.config.uses_system_proxy(),
-                guard.helper_needs_approval,
+                guard.helper_needs_approval || guard.daemon_version_mismatch.is_some(),
                 guard.pending_sysproxy_clear,
                 transparent_needs_reconcile(
                     guard.config.transparent.enabled,
@@ -246,6 +259,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             }
             if let Ok(mut guard) = self.state.lock() {
                 guard.helper_needs_approval = false;
+                guard.daemon_version_mismatch = None;
             }
             return;
         }
@@ -267,7 +281,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                     };
                     if !guard.config.enabled
                         || !guard.config.uses_system_proxy()
-                        || !guard.helper_needs_approval
+                        || (!guard.helper_needs_approval && guard.daemon_version_mismatch.is_none())
                     {
                         return;
                     }

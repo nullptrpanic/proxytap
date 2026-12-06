@@ -11,6 +11,7 @@ use hyper::service::service_fn;
 use hyper::{Request, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
 use proxytap_logger::{LoggerEntry, warn};
+use proxytap_mitm::net_match::is_builtin_bypass_host;
 use proxytap_traffic::{
     HttpAction, HttpKind, TrafficEvent, TrafficReporter, TrafficRoute, TrafficSource, now_unix_ms,
 };
@@ -25,8 +26,8 @@ use crate::traffic_tap::{ConnTelemetryGuard, MeteredTapStream};
 
 use super::body_rewrite::{MAX_JSON_REWRITE_BODY_BYTES, maybe_rewrite_json_body};
 use super::connect::{
-    SELF_LOOP_DIAL_ERR, UpstreamDialMode, is_loopback_host, is_self_proxy_host,
-    literal_or_loopback_ip, parse_authority_with_default,
+    SELF_LOOP_DIAL_ERR, UpstreamDialMode, is_self_proxy_host, literal_or_loopback_ip,
+    parse_authority_with_default,
 };
 use super::dial::{connect_direct_candidates, connect_upstream_tcp, resolve_direct_candidates};
 use super::runtime::MitmRuntime;
@@ -403,7 +404,7 @@ async fn forward_single_plain_http_request(
     let req_method = req.method().clone();
 
     let dial_direct = mitm_runtime.as_ref().map_or_else(
-        || is_loopback_host(&host),
+        || is_builtin_bypass_host(&host),
         |rt| rt.should_route_direct(&host),
     );
     let dial_mode = if dial_direct {

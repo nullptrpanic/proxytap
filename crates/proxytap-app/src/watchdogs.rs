@@ -35,6 +35,17 @@ pub fn spawn_launch_reconcile(services: AppServices, cx: &mut App) {
                 sync_tray_and_windows(&services, cx);
             }
             let snap = services.controller.tray_snapshot();
+            if let Some(detail) = snap.daemon_version_mismatch.as_deref()
+                && snap.enabled
+                && snap.system_proxy_enabled
+            {
+                open_or_focus_window(
+                    WindowTarget::Alert(AlertKind::daemon_version_mismatch(snap.language, detail)),
+                    None,
+                    &services,
+                    cx,
+                );
+            }
             if had_transparent_enabled {
                 match &snap.transparent_status {
                     TransparentStatus::NeedsApproval => {

@@ -338,10 +338,10 @@ func runRuleEngineTests() {
     )
 
     // Dynamic local HTTP port update applies cleanly to default proxy
-    let manualSnap = RuntimeSnapshot(
+    let globalPortSnap = RuntimeSnapshot(
         cmd: "update_config",
         proxyActive: true,
-        mode: .manual,
+        mode: .global,
         localHttpHost: "127.0.0.1",
         localHttpPort: 3087,
         defaultProxyId: nil,
@@ -351,7 +351,7 @@ func runRuleEngineTests() {
         ssServerPort: 8388,
         rules: []
     )
-    engine.update(snapshot: manualSnap)
+    engine.update(snapshot: globalPortSnap)
     assertEqual(
         engine.evaluateFull(FlowInput(pid: 123, appIdentities: ["curl"], hostname: "anything.org", remoteIP: "93.184.216.34", remotePort: 443)),
         .proxy(ResolvedProxy(host: "127.0.0.1", port: 3087, username: nil, password: nil, isLocalBuiltin: true)),

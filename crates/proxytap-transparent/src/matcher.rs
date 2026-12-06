@@ -748,24 +748,22 @@ mod tests {
         );
         assert_eq!(dl_google.decision, MatchDecision::Direct);
 
-        // Global / Manual modes route unmatched flows via default proxy.
-        for mode in [TransparentMode::Global, TransparentMode::Manual] {
-            let mut snap = base_snapshot(mode);
-            snap.local_http_port = 2087;
-            let detailed = evaluate_flow_detailed(
-                &snap,
-                &FlowContext {
-                    hostname: Some("baidu.com".to_string()),
-                    remote_port: 443,
-                    ..Default::default()
-                },
-            );
-            assert_eq!(detailed.origin, RuleMatchOrigin::DefaultFallback);
-            assert!(
-                matches!(detailed.decision, MatchDecision::Proxy(ep) if ep.host == "127.0.0.1" && ep.port == 2087),
-                "expected mode {mode:?} to fall through to default proxy"
-            );
-        }
+        // Global mode routes unmatched flows via default proxy.
+        let mut snap = base_snapshot(TransparentMode::Global);
+        snap.local_http_port = 2087;
+        let detailed = evaluate_flow_detailed(
+            &snap,
+            &FlowContext {
+                hostname: Some("baidu.com".to_string()),
+                remote_port: 443,
+                ..Default::default()
+            },
+        );
+        assert_eq!(detailed.origin, RuleMatchOrigin::DefaultFallback);
+        assert!(
+            matches!(detailed.decision, MatchDecision::Proxy(ep) if ep.host == "127.0.0.1" && ep.port == 2087),
+            "expected Global mode to fall through to default proxy"
+        );
 
         // Explicit `default_action = Direct` always stays direct even for PAC proxy domains.
         let mut direct_default = pac_snap;

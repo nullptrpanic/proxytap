@@ -3,7 +3,22 @@ import Foundation
 enum ProxyMode: String, Codable, Equatable {
     case pac
     case global
-    case manual
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self).lowercased()
+        switch raw {
+        case "global":
+            self = .global
+        case "pac", "manual":
+            self = .pac
+        default:
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "Unknown ProxyMode: \(raw)"
+            )
+        }
+    }
 }
 
 enum RuleAction: String, Codable, Equatable {

@@ -7,8 +7,8 @@ use gpui_kit::*;
 use proxytap_i18n::t;
 
 use crate::platform::{
-    bring_ns_window_front, close_hidden_ns_window, order_out_ns_window, show_hud_toast,
-    write_clipboard,
+    activate_app_deferred, close_hidden_ns_window, ns_window_addr, order_out_ns_window_addr,
+    show_hud_toast, write_clipboard,
 };
 
 use super::about_view::render_about_view;
@@ -42,40 +42,42 @@ pub fn restore_window_focus(window: &mut Window, cx: &mut App) {
 }
 
 fn bring_window_front_now(window: &mut Window, cx: &mut App) {
-    cx.activate(true);
+    // Both calls dispatch their AppKit activation / `makeKeyAndOrderFront:` onto the
+    // foreground executor so AppKit never re-enters `displayLayer:` while `App` is borrowed.
+    activate_app_deferred(cx);
     window.activate_window();
-    bring_ns_window_front(window);
 }
 
 /// Closes a GPUI window safely outside the synchronous `mouseUp:` / `performClose:` stack:
-/// 1. Next runloop tick: calls `-[NSWindow orderOut:]` so the window hides instantaneously
-///    and AppKit delivers `windowDidResignKey:` while GPUI still owns the window handle
-///    (preventing `"handling active status change: window not found"` errors).
+/// 1. Next runloop tick (outside GPUI's `App` borrow): calls `-[NSWindow orderOut:]` so the
+///    window hides instantaneously and AppKit delivers `windowDidResignKey:` while GPUI still
+///    owns the window handle without risking a re-entrant `RefCell` borrow error.
 /// 2. 120ms later (invisible to the user): verifies the GPUI window handle is still alive and
-///    invokes `-[NSWindow close]` to tear down `MacWindow` cleanly.
+///    invokes `-[NSWindow close]` outside `cx.update(...)` to tear down `MacWindow` cleanly.
 pub fn close_window_deferred(window: &mut Window, cx: &mut App) {
     // End any active text input / IME composition cleanly before closing.
     window.blur(cx);
 
     let handle = window.window_handle();
     cx.spawn(async move |cx| {
-        let ns_window_addr: Option<usize> = cx.update(|cx| {
+        let addr_opt: Option<usize> = cx.update(|cx| {
             let mut addr = None;
             let _ = handle.update(cx, |_, window, _| {
-                addr = order_out_ns_window(window);
+                addr = ns_window_addr(window);
             });
             addr
         });
 
-        if let Some(addr) = ns_window_addr {
+        if let Some(addr) = addr_opt
+            && order_out_ns_window_addr(addr)
+        {
             cx.background_executor()
                 .timer(Duration::from_millis(120))
                 .await;
-            cx.update(|cx| {
-                let _ = handle.update(cx, |_, _window, _| {
-                    close_hidden_ns_window(addr);
-                });
-            });
+            let handle_alive = cx.update(|cx| handle.update(cx, |_, _, _| ()).is_ok());
+            if handle_alive {
+                close_hidden_ns_window(addr);
+            }
             return;
         }
 

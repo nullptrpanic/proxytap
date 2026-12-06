@@ -230,7 +230,7 @@ impl TrayMenuDelegate {
         proxy_mode_menu.setAutoenablesItems(false);
 
         let sys_title = t!(lang, "tray.system_proxy.title");
-        let sys_checked = snapshot.system_proxy_enabled && snapshot.mode != ProxyMode::Manual;
+        let sys_checked = snapshot.system_proxy_enabled;
         let sys_item = self.action_item(sys_title, TrayEvent::ToggleSystemProxy, sys_checked);
         apply_badge_or_suffix(
             &sys_item,

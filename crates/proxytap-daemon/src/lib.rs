@@ -10,17 +10,20 @@ pub const APP_BUNDLE_ID: &str = "com.nullptrpanic.proxytap";
 pub const DAEMON_LABEL: &str = "com.nullptrpanic.proxytap.daemon";
 pub const DAEMON_PLIST_NAME: &str = "com.nullptrpanic.proxytap.daemon.plist";
 pub const TEAM_ID: &str = "3U9S9CK5PJ";
-pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const DAEMON_VERSION: &str = env!("PROXYTAP_DAEMON_BUILD_VERSION");
 
 pub const GLOBAL_EXCEPTIONS: &[&str] = &[
     "localhost",
     "127.0.0.1",
+    "127.0.0.0/8",
     "::1",
     "*.local",
     "169.254.0.0/16",
     "10.0.0.0/8",
     "172.16.0.0/12",
     "192.168.0.0/16",
+    "fe80::/10",
+    "fc00::/7",
 ];
 
 pub use protocol::{DaemonErrorCode, DaemonMode, DaemonRequest, DaemonResponse};

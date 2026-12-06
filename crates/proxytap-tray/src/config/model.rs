@@ -11,13 +11,26 @@ pub const DEFAULT_GFWLIST_URL: &str =
     "https://raw.githubusercontent.com/gfwlist/gfwlist/master/gfwlist.txt";
 pub const DEFAULT_LOG_MAX_SIZE_MB: u64 = 10;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProxyMode {
     #[default]
     Pac,
     Global,
-    Manual,
+}
+
+impl<'de> Deserialize<'de> for ProxyMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        match raw.as_str() {
+            "pac" | "manual" => Ok(Self::Pac),
+            "global" => Ok(Self::Global),
+            other => Err(serde::de::Error::unknown_variant(other, &["pac", "global"])),
+        }
+    }
 }
 
 impl From<ProxyMode> for TransparentMode {
@@ -25,7 +38,6 @@ impl From<ProxyMode> for TransparentMode {
         match mode {
             ProxyMode::Pac => TransparentMode::Pac,
             ProxyMode::Global => TransparentMode::Global,
-            ProxyMode::Manual => TransparentMode::Manual,
         }
     }
 }
@@ -153,7 +165,7 @@ impl Default for Config {
 
 impl Config {
     pub fn uses_system_proxy(&self) -> bool {
-        self.system_proxy_enabled && self.mode != ProxyMode::Manual
+        self.system_proxy_enabled
     }
 
     pub fn selected(&self) -> Option<&ServerConfig> {
