@@ -6,8 +6,8 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use proxytap_i18n::{t, tf};
 use proxytap_traffic::{
-    Direction, HttpExchangeSnapshot, HttpExchangeSummary, HttpKind, JsonBodyRewriteOp,
-    JsonBodyRewriteRecord, JsonBodyRewriteStatus, now_unix_ms,
+    Direction, HttpExchangeMeta, HttpExchangeSnapshot, HttpExchangeSummary, HttpKind,
+    JsonBodyRewriteOp, JsonBodyRewriteRecord, JsonBodyRewriteStatus, now_unix_ms,
 };
 use proxytap_tray::AppLanguage;
 
@@ -27,8 +27,7 @@ use super::kv_panel::{
 };
 use super::sse_pane::{assemble_sse_text, format_raw_sse};
 use super::tables::{
-    fmt_duration, fmt_time_ms, format_hex_dump, render_http_status_badge,
-    render_http_summary_status_badge, render_method_badge,
+    fmt_duration, fmt_time_ms, format_hex_dump, render_http_status_badge, render_method_badge,
 };
 use super::{
     BodyFormat, BodySubTab, HttpInspectorTab, ResolvedHttpSelection, SseViewMode, TcpInspectorTab,
@@ -43,13 +42,16 @@ impl TrafficView {
     fn compute_editor_payload(&self, _cx: &App) -> Option<(&'static str, String)> {
         match self.area {
             TrafficArea::Tcp => {
-                let (grp, conn) = self.resolved_tcp_selection(&self.cached_tcp_groups)?;
+                let (grp, conn) = super::query::selected_tcp(
+                    &self.cached_tcp_groups,
+                    self.selected_tcp.as_ref(),
+                )?;
                 match self.tcp_tab {
                     TcpInspectorTab::Overview | TcpInspectorTab::Connections => None,
                     TcpInspectorTab::RawJson => {
                         let json = match conn {
-                            Some(c) => serde_json::to_string_pretty(&c).unwrap_or_default(),
-                            None => serde_json::to_string_pretty(&grp).unwrap_or_default(),
+                            Some(c) => serde_json::to_string_pretty(c).unwrap_or_default(),
+                            None => serde_json::to_string_pretty(grp).unwrap_or_default(),
                         };
                         Some(("json", json))
                     }
@@ -219,14 +221,11 @@ impl TrafficView {
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_selectable_editor(
         &self,
         title: String,
-        copy_btn_label: String,
         copy_payload: String,
         copy_toast: String,
-        secondary_copy: Option<(String, String, String)>,
         theme: &gpui_kit::component::Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -311,22 +310,6 @@ impl TrafficView {
                                         .child(t!(lang, "common.unfold")),
                                 )
                             })
-                            .when_some(secondary_copy, |el, (btn_lbl, payload, toast)| {
-                                el.child(
-                                    div()
-                                        .id("traffic-editor-copy-secondary")
-                                        .cursor_pointer()
-                                        .flex_shrink_0()
-                                        .whitespace_nowrap()
-                                        .text_color(theme.primary)
-                                        .hover(|s| s.underline())
-                                        .on_click(cx.listener(move |_this, _, _window, cx| {
-                                            write_clipboard(&payload);
-                                            show_hud_toast(&toast, cx);
-                                        }))
-                                        .child(btn_lbl),
-                                )
-                            })
                             .child(
                                 div()
                                     .id("traffic-editor-copy")
@@ -339,7 +322,7 @@ impl TrafficView {
                                         write_clipboard(&copy_payload);
                                         show_hud_toast(&copy_toast, cx);
                                     }))
-                                    .child(copy_btn_label),
+                                    .child(t!(lang, "traffic.tcp.copy_content")),
                             ),
                     ),
             )
@@ -459,7 +442,7 @@ impl TrafficView {
         let port_for_jump = ex.port;
         let body: AnyElement = match active_tab {
             HttpInspectorTab::Overview => {
-                let rows = http_overview_rows(&ex, lang, now_ms);
+                let rows = http_overview_rows(&ex.meta, Some(&ex), lang, now_ms);
                 let overview_copy = format_headers_text(&rows, "");
                 let kv_panel = self.render_kv_panel(
                     "http-overview-kv",
@@ -498,6 +481,9 @@ impl TrafficView {
                             ),
                             None,
                         ))
+                    } else if ex.blocked {
+                        // The overview still shows the block after the rule details were shed.
+                        None
                     } else if let Some(err_msg) = ex.error.as_deref() {
                         let title = if ex.method == "TLS" {
                             t!(lang, "traffic.http.err.tls_failed")
@@ -605,7 +591,6 @@ impl TrafficView {
                                         &ex,
                                         lang,
                                         is_dark,
-                                        theme.muted_foreground,
                                     ))
                                     .when_some(
                                         ex.rewrite
@@ -901,7 +886,7 @@ impl TrafficView {
             .ttfb_ms
             .map(|ms| format!("TTFB {}", fmt_duration(ms)))
             .unwrap_or_else(|| "TTFB —".to_string());
-        let rows = http_summary_overview_rows(summary, lang, now_ms);
+        let rows = http_overview_rows(&summary.meta, None, lang, now_ms);
         let overview_copy_text = format_headers_text(&rows, "");
         let evicted_desc = tf!(
             lang,
@@ -968,12 +953,11 @@ impl TrafficView {
                                         summary.kind,
                                         is_dark,
                                     ))
-                                    .child(render_http_summary_status_badge(
+                                    .child(render_http_status_badge(
                                         "http-ev-hdr-dot",
                                         summary,
                                         lang,
                                         is_dark,
-                                        theme.muted_foreground,
                                     ))
                                     .child(
                                         div()
@@ -1208,10 +1192,8 @@ impl TrafficView {
             ),
             BodySubTab::Raw => self.render_selectable_editor(
                 t!(lang, "traffic.http.raw_request_hint").to_string(),
-                t!(lang, "traffic.tcp.copy_content").to_string(),
                 build_raw_http_request(ex),
                 t!(lang, "traffic.toast.copied_raw_req").to_string(),
-                None,
                 theme,
                 cx,
             ),
@@ -1227,14 +1209,12 @@ impl TrafficView {
                 };
                 let editor = self.render_selectable_editor(
                     format!("Request Body · {:?}{enc_note}", self.body_format),
-                    t!(lang, "traffic.tcp.copy_content").to_string(),
                     self.format_body_bytes(
                         &ex.request_body,
                         ex.request_body_truncated,
                         t!(lang, "traffic.placeholder.no_req_body"),
                     ),
                     t!(lang, "traffic.toast.copied_req_body").to_string(),
-                    None,
                     theme,
                     cx,
                 );
@@ -1342,10 +1322,8 @@ impl TrafficView {
             ),
             BodySubTab::Raw => self.render_selectable_editor(
                 t!(lang, "traffic.http.raw_response_hint").to_string(),
-                t!(lang, "traffic.tcp.copy_content").to_string(),
                 build_raw_http_response(ex),
                 t!(lang, "traffic.toast.copied_raw_resp").to_string(),
-                None,
                 theme,
                 cx,
             ),
@@ -1393,14 +1371,12 @@ impl TrafficView {
                     };
                     let editor = self.render_selectable_editor(
                         format!("Response Body · {:?}{enc_note}", self.body_format),
-                        t!(lang, "traffic.tcp.copy_content").to_string(),
                         self.format_body_bytes(
                             &ex.response_body,
                             ex.response_body_truncated,
                             t!(lang, "traffic.placeholder.empty_resp_body"),
                         ),
                         t!(lang, "traffic.toast.copied_resp_body").to_string(),
-                        None,
                         theme,
                         cx,
                     );
@@ -1565,42 +1541,31 @@ impl TrafficView {
     }
 }
 
-fn http_summary_overview_rows(
-    ex: &HttpExchangeSummary,
+pub(super) fn http_overview_rows(
+    ex: &HttpExchangeMeta,
+    detail: Option<&HttpExchangeSnapshot>,
     lang: AppLanguage,
     now_ms: i64,
 ) -> Vec<(String, String)> {
     let status_str = match ex.status {
-        Some(s) if !ex.status_text.is_empty() => {
+        _ if ex.blocked => t!(lang, "traffic.status.blocked").to_string(),
+        Some(code) => {
+            let mut label = code.to_string();
+            if !ex.status_text.is_empty() {
+                label.push(' ');
+                label.push_str(&ex.status_text);
+            }
             if ex.incomplete {
-                format!(
-                    "{s} {} ({})",
-                    ex.status_text,
-                    t!(lang, "traffic.kv.incomplete")
-                )
-            } else {
-                format!("{s} {}", ex.status_text)
+                label.push_str(" (");
+                label.push_str(t!(lang, "traffic.kv.incomplete"));
+                label.push(')');
             }
+            label
         }
-        Some(s) => {
-            if ex.incomplete {
-                format!("{s} ({})", t!(lang, "traffic.kv.incomplete"))
-            } else {
-                s.to_string()
-            }
-        }
-        None if !ex.active => {
-            if ex.blocked {
-                t!(lang, "traffic.status.blocked").to_string()
-            } else if ex.method == "TLS" {
-                t!(lang, "traffic.http.err.tls_failed").to_string()
-            } else if ex.error.is_some() {
-                t!(lang, "traffic.kv.request_failed").to_string()
-            } else {
-                t!(lang, "traffic.kv.aborted_no_resp").to_string()
-            }
-        }
-        None => t!(lang, "traffic.kv.pending").to_string(),
+        None if ex.active => t!(lang, "traffic.kv.pending").to_string(),
+        None if ex.method == "TLS" => t!(lang, "traffic.http.err.tls_failed").to_string(),
+        None if ex.error.is_some() => t!(lang, "traffic.kv.request_failed").to_string(),
+        None => t!(lang, "traffic.kv.aborted_no_resp").to_string(),
     };
     let proc_str = ex
         .process
@@ -1613,131 +1578,16 @@ fn http_summary_overview_rows(
             }
         })
         .unwrap_or_else(|| "—".to_string());
-    let enc_str = ex
-        .content_encoding
-        .clone()
-        .unwrap_or_else(|| t!(lang, "traffic.kv.no_compression").to_string());
-    let ttfb_str = ex
-        .ttfb_ms
-        .map(fmt_duration)
-        .unwrap_or_else(|| "—".to_string());
-    let mut rows = vec![
-        ("URL".to_string(), ex.full_url()),
-        (
-            t!(lang, "traffic.kv.method_status").to_string(),
-            format!("{}  →  {status_str}", ex.method),
-        ),
-    ];
-    if let Some(err) = ex.error.as_deref() {
-        rows.push((
-            t!(lang, "traffic.kv.error_msg").to_string(),
-            err.to_string(),
-        ));
-        if let Some(hint) = diagnose_traffic_error(err, lang) {
-            rows.push((
-                t!(lang, "traffic.kv.troubleshoot_hint").to_string(),
-                hint.to_string(),
-            ));
-        }
-    }
-    rows.extend(vec![
-        (
-            t!(lang, "traffic.col.protocol").to_string(),
-            match ex.stream_id {
-                Some(sid) => format!("{} (stream #{sid})", ex.protocol),
-                None => ex.protocol.clone(),
-            },
-        ),
-        (
-            "Content-Type".to_string(),
-            ex.content_type.clone().unwrap_or_else(|| "—".to_string()),
-        ),
-        (t!(lang, "traffic.kv.encoding").to_string(), enc_str),
-        (
-            t!(lang, "traffic.kv.connection").to_string(),
-            format!("TCP #{} ({}:{})", ex.conn_id, ex.host, ex.port),
-        ),
-        (t!(lang, "traffic.kv.source_process").to_string(), proc_str),
-        (
-            t!(lang, "traffic.kv.egress_route").to_string(),
-            ex.route.as_str().to_string(),
-        ),
-        (
-            t!(lang, "traffic.kv.timing").to_string(),
-            format!(
-                "{} · TTFB {} · Total {}",
-                fmt_time_ms(ex.started_at_ms),
-                ttfb_str,
-                fmt_duration(ex.duration_ms(now_ms))
-            ),
-        ),
-        (
-            t!(lang, "traffic.kv.sizes").to_string(),
-            format!(
-                "↑ {}  ·  ↓ {}",
-                format_byte_size(ex.req_bytes),
-                format_byte_size(ex.resp_bytes)
-            ),
-        ),
-    ]);
-    rows
-}
-
-fn http_overview_rows(
-    ex: &HttpExchangeSnapshot,
-    lang: AppLanguage,
-    now_ms: i64,
-) -> Vec<(String, String)> {
-    let status_str = match ex.status {
-        Some(s) if !ex.status_text.is_empty() => {
-            if ex.incomplete {
-                format!(
-                    "{s} {} ({})",
-                    ex.status_text,
-                    t!(lang, "traffic.kv.incomplete")
-                )
-            } else {
-                format!("{s} {}", ex.status_text)
-            }
-        }
-        Some(s) => {
-            if ex.incomplete {
-                format!("{s} ({})", t!(lang, "traffic.kv.incomplete"))
-            } else {
-                s.to_string()
-            }
-        }
-        None if !ex.active => {
-            if ex.rewrite.as_ref().is_some_and(|r| r.blocked) {
-                t!(lang, "traffic.status.blocked").to_string()
-            } else if ex.method == "TLS" {
-                t!(lang, "traffic.http.err.tls_failed").to_string()
-            } else if ex.error.is_some() {
-                t!(lang, "traffic.kv.request_failed").to_string()
-            } else {
-                t!(lang, "traffic.kv.aborted_no_resp").to_string()
-            }
-        }
-        None => t!(lang, "traffic.kv.pending").to_string(),
-    };
-    let proc_str = ex
-        .process
-        .as_ref()
-        .map(|p| {
-            if let Some(d) = p.detail.as_deref() {
-                format!("{} ({d})", p.display_label())
-            } else {
-                p.display_label()
-            }
-        })
-        .unwrap_or_else(|| "—".to_string());
-    let enc_str = match (ex.content_encoding.as_deref(), ex.response_decompressed) {
-        (Some(enc), true) => format!(
+    let enc_str = match (
+        ex.content_encoding.as_deref(),
+        detail.filter(|d| d.response_decompressed),
+    ) {
+        (Some(enc), Some(d)) => format!(
             "{enc} ({} → {})",
-            format_byte_size(ex.resp_wire_bytes),
+            format_byte_size(d.resp_wire_bytes),
             format_byte_size(ex.resp_bytes)
         ),
-        (Some(enc), false) => enc.to_string(),
+        (Some(enc), None) => enc.to_string(),
         (None, _) => t!(lang, "traffic.kv.no_compression").to_string(),
     };
     let ttfb_str = ex
@@ -1763,59 +1613,61 @@ fn http_overview_rows(
             ));
         }
     }
-    if let Some(rw) = ex.rewrite.as_ref().filter(|r| !r.is_empty()) {
-        let rule_label = rw
-            .matched_rule_name
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| t!(lang, "traffic.kv.mitm_rule"));
-        if rw.blocked {
-            let url_label = rw.matched_rule_url.as_deref().unwrap_or("*");
-            rows.push((
-                t!(lang, "traffic.kv.policy_rule").to_string(),
-                tf!(
+    if let Some(ex) = detail {
+        if let Some(rw) = ex.rewrite.as_ref().filter(|r| !r.is_empty()) {
+            let rule_label = rw
+                .matched_rule_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| t!(lang, "traffic.kv.mitm_rule"));
+            if rw.blocked {
+                let url_label = rw.matched_rule_url.as_deref().unwrap_or("*");
+                rows.push((
+                    t!(lang, "traffic.kv.policy_rule").to_string(),
+                    tf!(
+                        lang,
+                        "traffic.kv.blocked_value",
+                        rule = rule_label,
+                        url = url_label
+                    ),
+                ));
+            } else {
+                let req_b = rw
+                    .request_body_changes
+                    .iter()
+                    .filter(|r| r.status == JsonBodyRewriteStatus::Applied)
+                    .count();
+                let resp_b = rw
+                    .response_body_changes
+                    .iter()
+                    .filter(|r| r.status == JsonBodyRewriteStatus::Applied)
+                    .count();
+                let mut summary_text = tf!(
                     lang,
-                    "traffic.kv.blocked_value",
+                    "traffic.rewrite.summary_full",
                     rule = rule_label,
-                    url = url_label
-                ),
-            ));
-        } else {
-            let req_b = rw
-                .request_body_changes
-                .iter()
-                .filter(|r| r.status == JsonBodyRewriteStatus::Applied)
-                .count();
-            let resp_b = rw
-                .response_body_changes
-                .iter()
-                .filter(|r| r.status == JsonBodyRewriteStatus::Applied)
-                .count();
-            let mut summary_text = tf!(
-                lang,
-                "traffic.rewrite.summary_full",
-                rule = rule_label,
-                req_h = rw.request_changes.len(),
-                resp_h = rw.response_changes.len(),
-                req_b = req_b,
-                resp_b = resp_b,
-                total = rw.total_changes()
-            );
-            if let Some(url) = rw.matched_rule_url.as_deref() {
-                summary_text.push_str(&format!(" · {url}"));
+                    req_h = rw.request_changes.len(),
+                    resp_h = rw.response_changes.len(),
+                    req_b = req_b,
+                    resp_b = resp_b,
+                    total = rw.total_changes()
+                );
+                if let Some(url) = rw.matched_rule_url.as_deref() {
+                    summary_text.push_str(&format!(" · {url}"));
+                }
+                rows.push((t!(lang, "traffic.kv.policy_rule").to_string(), summary_text));
             }
-            rows.push((t!(lang, "traffic.kv.policy_rule").to_string(), summary_text));
+        }
+        if let Some(req_enc) = ex.request_content_encoding.as_deref() {
+            let req_enc_val = if ex.request_decompressed {
+                format!("{req_enc} ({})", t!(lang, "traffic.http.decompressed"))
+            } else {
+                req_enc.to_string()
+            };
+            rows.push((t!(lang, "traffic.kv.req_encoding").to_string(), req_enc_val));
         }
     }
-    if let Some(req_enc) = ex.request_content_encoding.as_deref() {
-        let req_enc_val = if ex.request_decompressed {
-            format!("{req_enc} ({})", t!(lang, "traffic.http.decompressed"))
-        } else {
-            req_enc.to_string()
-        };
-        rows.push((t!(lang, "traffic.kv.req_encoding").to_string(), req_enc_val));
-    }
-    rows.extend(vec![
+    rows.extend([
         (
             t!(lang, "traffic.col.protocol").to_string(),
             match ex.stream_id {
@@ -1891,6 +1743,8 @@ fn format_body_skip_reason(code: &str, lang: AppLanguage) -> String {
         "decompressed_too_large" => {
             t!(lang, "traffic.rewrite.skip_decompressed_too_large").to_string()
         }
+        "buffer_timeout" => t!(lang, "traffic.rewrite.skip_buffer_timeout").to_string(),
+        "rewrite_busy" => t!(lang, "traffic.rewrite.skip_rewrite_busy").to_string(),
         "unsupported_encoding" => t!(lang, "traffic.rewrite.skip_unsupported_encoding").to_string(),
         other => other.to_string(),
     }

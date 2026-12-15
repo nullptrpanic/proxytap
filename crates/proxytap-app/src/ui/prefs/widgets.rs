@@ -3,11 +3,122 @@ use std::time::Duration;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::Icon;
 use gpui_kit::component::hover_card::HoverCard;
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::super::theme::{elevated_card_bg, soft_border, soft_pill_bg};
+use super::super::theme::{
+    elevated_card_bg, section_card_bg, segmented_active_bg, segmented_track_bg, soft_border,
+    soft_pill_bg,
+};
 use super::super::tooltip::HoverTooltipExt;
+
+pub(super) fn settings_page(
+    id: &'static str,
+    title: &'static str,
+    description: &'static str,
+    theme: &gpui_kit::component::Theme,
+    content: impl FnOnce(Div) -> Div,
+) -> AnyElement {
+    div()
+        .flex_1()
+        .min_h(px(0.))
+        .flex()
+        .flex_col()
+        .overflow_y_scrollbar()
+        .id(id)
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .px_6()
+                .py_6()
+                .child(content(
+                    div()
+                        .w_full()
+                        .max_w(px(620.))
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.foreground)
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(description),
+                                ),
+                        ),
+                )),
+        )
+        .into_any_element()
+}
+
+pub(super) fn settings_card(is_dark: bool) -> Div {
+    div()
+        .p_5()
+        .rounded(px(12.))
+        .border_1()
+        .border_color(soft_border(is_dark))
+        .bg(section_card_bg(is_dark))
+        .flex()
+        .flex_col()
+}
+
+pub(super) fn subtab_track(is_dark: bool) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_0p5()
+        .p_0p5()
+        .rounded(px(8.))
+        .bg(segmented_track_bg(is_dark))
+}
+
+pub(super) fn subtab_button(
+    id: &'static str,
+    active: bool,
+    theme: &gpui_kit::component::Theme,
+) -> Stateful<Div> {
+    let is_dark = theme.is_dark();
+    div()
+        .id(id)
+        .cursor_pointer()
+        .px_3()
+        .py_1()
+        .rounded(px(6.))
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .text_xs()
+        .font_weight(if active {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .bg(if active {
+            segmented_active_bg(is_dark)
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .when(active, |el| el.shadow_xs())
+        .text_color(if active {
+            theme.foreground
+        } else {
+            theme.muted_foreground
+        })
+}
 
 pub(super) fn aligned_row(
     label: &'static str,

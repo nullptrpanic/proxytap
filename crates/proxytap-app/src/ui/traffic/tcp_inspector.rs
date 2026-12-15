@@ -29,7 +29,8 @@ impl TrafficView {
         let lang = self.lang;
         let is_dark = theme.is_dark();
 
-        let Some((grp, sel_conn)) = self.resolved_tcp_selection(groups) else {
+        let Some((grp, sel_conn)) = super::query::selected_tcp(groups, self.selected_tcp.as_ref())
+        else {
             return div()
                 .size_full()
                 .flex()
@@ -41,22 +42,17 @@ impl TrafficView {
                 .into_any_element();
         };
 
-        let sample_conn = sel_conn
-            .as_ref()
-            .or_else(|| grp.connections.first())
-            .cloned();
+        let sample_conn = sel_conn.or_else(|| grp.connections.first());
         let target_addr = format!("{}:{}", grp.group_addr, grp.dest_port);
         let sent_total = sel_conn
-            .as_ref()
             .map(|c| c.sent_bytes)
             .unwrap_or(grp.total_sent_bytes);
         let recv_total = sel_conn
-            .as_ref()
             .map(|c| c.recv_bytes)
             .unwrap_or(grp.total_recv_bytes);
-        let json_payload = match sel_conn.as_ref() {
+        let json_payload = match sel_conn {
             Some(c) => serde_json::to_string_pretty(c).unwrap_or_default(),
-            None => serde_json::to_string_pretty(&grp).unwrap_or_default(),
+            None => serde_json::to_string_pretty(grp).unwrap_or_default(),
         };
 
         let copy_addr = target_addr.clone();
@@ -64,7 +60,7 @@ impl TrafficView {
 
         // Compute linked HTTP target cleanly across both single connection and IP:Port group.
         let group_conn_ids: HashSet<u64> = grp.connections.iter().map(|c| c.conn_id).collect();
-        let conn_http_count = sel_conn.as_ref().map_or(0, |sc| {
+        let conn_http_count = sel_conn.map_or(0, |sc| {
             let live = self
                 .snapshot
                 .http_exchanges
@@ -83,22 +79,9 @@ impl TrafficView {
             let sum: usize = grp.connections.iter().map(|c| c.http_count).sum();
             live.max(sum)
         };
-        let jump_http_target: Option<(HttpConnFilter, usize, bool)> =
-            if let Some(sc) = sel_conn.as_ref() {
-                if conn_http_count > 0 {
-                    Some((HttpConnFilter::Single(sc.conn_id), conn_http_count, false))
-                } else if group_http_count > 0 {
-                    Some((
-                        HttpConnFilter::Group {
-                            label: target_addr.clone(),
-                            conn_ids: group_conn_ids,
-                        },
-                        group_http_count,
-                        true,
-                    ))
-                } else {
-                    None
-                }
+        let jump_http_target: Option<(HttpConnFilter, usize, bool)> = if let Some(sc) = sel_conn {
+            if conn_http_count > 0 {
+                Some((HttpConnFilter::Single(sc.conn_id), conn_http_count, false))
             } else if group_http_count > 0 {
                 Some((
                     HttpConnFilter::Group {
@@ -106,11 +89,23 @@ impl TrafficView {
                         conn_ids: group_conn_ids,
                     },
                     group_http_count,
-                    false,
+                    true,
                 ))
             } else {
                 None
-            };
+            }
+        } else if group_http_count > 0 {
+            Some((
+                HttpConnFilter::Group {
+                    label: target_addr.clone(),
+                    conn_ids: group_conn_ids,
+                },
+                group_http_count,
+                false,
+            ))
+        } else {
+            None
+        };
 
         let tabs: Vec<(TcpInspectorTab, String)> = if sel_conn.is_some() {
             vec![
@@ -149,10 +144,8 @@ impl TrafficView {
         let body: AnyElement = match active_tab {
             TcpInspectorTab::RawJson => self.render_selectable_editor(
                 t!(lang, "traffic.tcp.json_hint").to_string(),
-                t!(lang, "traffic.tcp.copy_content").to_string(),
                 json_payload,
                 t!(lang, "traffic.toast.copied_tcp_json").to_string(),
-                None,
                 theme,
                 cx,
             ),
@@ -260,7 +253,7 @@ impl TrafficView {
             }
             TcpInspectorTab::Overview => {
                 let now_ms = now_unix_ms();
-                let overview_rows = tcp_overview_rows(&grp, sel_conn.as_ref(), lang, now_ms);
+                let overview_rows = tcp_overview_rows(grp, sel_conn, lang, now_ms);
                 let overview_copy = format_headers_text(&overview_rows, "");
                 let mut cards = vec![KvCardSpec {
                     id_prefix: "tcp-ov",
@@ -275,7 +268,7 @@ impl TrafficView {
                     empty_placeholder: None,
                 }];
 
-                if let Some(tls) = sample_conn.as_ref().and_then(|c| c.tls.as_ref()) {
+                if let Some(tls) = sample_conn.and_then(|c| c.tls.as_ref()) {
                     let tls_rows = tcp_tls_rows(tls, lang);
                     cards.push(KvCardSpec {
                         id_prefix: "tcp-tls",
@@ -337,7 +330,7 @@ impl TrafficView {
                             .into_any_element()
                     });
 
-                let tcp_err_banner: Option<(String, String)> = if let Some(sc) = sel_conn.as_ref() {
+                let tcp_err_banner: Option<(String, String)> = if let Some(sc) = sel_conn {
                     sc.error
                         .as_ref()
                         .map(|err| (t!(lang, "traffic.tcp.conn_error").to_string(), err.clone()))
@@ -388,7 +381,7 @@ impl TrafficView {
             }
         };
 
-        let header_domains = if let Some(sc) = sel_conn.as_ref() {
+        let header_domains = if let Some(sc) = sel_conn {
             sc.tls
                 .as_ref()
                 .and_then(|t| t.sni.clone())
@@ -445,7 +438,7 @@ impl TrafficView {
                                             .full_text_tooltip(target_addr.clone(), true)
                                             .child(target_addr),
                                     )
-                                    .when_some(sample_conn.as_ref(), |el, sc| {
+                                    .when_some(sample_conn, |el, sc| {
                                         el.child(render_tcp_proto_badge(
                                             sc,
                                             is_dark,
@@ -458,7 +451,7 @@ impl TrafficView {
                                             .text_size(px(11.))
                                             .text_color(theme.muted_foreground)
                                             .flex_shrink_0()
-                                            .child(if let Some(sc) = sel_conn.as_ref() {
+                                            .child(if let Some(sc) = sel_conn {
                                                 tf!(
                                                     lang,
                                                     "traffic.tcp.conn_badge",

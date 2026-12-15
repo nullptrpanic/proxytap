@@ -388,16 +388,13 @@ impl PrefsView {
                 return;
             }
         };
-        let existing = self.controller.config();
-        let mut mitm = match self.build_validated_mitm_payload(lang) {
+        let mitm = match self.build_validated_mitm_payload(lang) {
             Ok(cfg) => cfg,
             Err(err_msg) => {
                 (self.on_saved)(Some(err_msg), true, cx);
                 return;
             }
         };
-        // Master MITM enable/disable lives in Tray Menu & Traffic Dashboard; preserve live state on save.
-        mitm.enabled = existing.mitm.enabled;
 
         let log_dir_raw = self
             .general
@@ -414,8 +411,7 @@ impl PrefsView {
         };
         let pac = PacConfig {
             gfwlist_url,
-            last_updated: existing.pac.last_updated,
-            rule_count: existing.pac.rule_count,
+            ..Default::default()
         };
         let launch_at_login = self.general.launch_at_login;
         let default_action = self.tp.default_action;

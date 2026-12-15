@@ -74,80 +74,46 @@ impl TrafficReporter {
     /// Attempts to emit a telemetry event when recording is active, returning `true` if queued
     /// and `false` if paused, inactive, or dropped due to event/byte saturation or active overflow.
     #[inline]
-    pub fn try_emit(&self, mut event: TrafficEvent) -> bool {
-        if !self.is_recording() {
-            return false;
-        }
-        let Some(shared) = self.queue.as_ref() else {
-            return false;
-        };
-        cap_event_before_enqueue(&mut event, self.max_header_cap, self.max_rewrite_cap);
-        let ev_bytes = estimate_event_bytes(&event);
-
-        let Ok(mut state) = shared.state.lock() else {
-            return false;
-        };
-        if state.closed {
-            return false;
-        }
-        // Strict causality guard: while lifecycle events are buffered in `overflow`, reject all
-        // `try_emit` events (including new `ConnOpened` / `RequestStarted` and body chunks) so no
-        // event can land in `queue` and be drained AHEAD of older events in `overflow`.
-        if !state.overflow.is_empty()
-            || state.queue.len() >= state.max_events
-            || state.queue_bytes.saturating_add(ev_bytes) > state.max_queue_bytes
-        {
-            self.dropped_events.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-        let was_empty = !state.has_pending_work();
-        let queued = QueuedTrafficEvent {
-            clear_epoch: self.clear_epoch.load(Ordering::Acquire),
-            event,
-        };
-        state.queue.push_back((queued, ev_bytes));
-        state.queue_bytes = state.queue_bytes.saturating_add(ev_bytes);
-        if was_empty {
-            shared.cvar.notify_one();
-        }
-        true
+    pub fn try_emit(&self, event: TrafficEvent) -> bool {
+        self.is_recording() && self.enqueue(event, false)
     }
 
     /// Emits a lifecycle event even if recording was toggled off mid-connection or the main queue
     /// is saturated, coalescing terminal transitions into the bounded overflow buffer so active
     /// exchanges and connections never get stuck open indefinitely.
     #[inline]
-    pub fn emit_lifecycle(&self, mut event: TrafficEvent) {
+    pub fn emit_lifecycle(&self, event: TrafficEvent) {
+        self.enqueue(event, true);
+    }
+
+    fn enqueue(&self, mut event: TrafficEvent, lifecycle: bool) -> bool {
         let Some(shared) = self.queue.as_ref() else {
-            return;
+            return false;
         };
         cap_event_before_enqueue(&mut event, self.max_header_cap, self.max_rewrite_cap);
-        let ev_bytes = estimate_event_bytes(&event);
-
+        let bytes = estimate_event_bytes(&event);
         let Ok(mut state) = shared.state.lock() else {
-            return;
+            return false;
         };
         if state.closed {
-            return;
+            return false;
         }
         let was_empty = !state.has_pending_work();
         let queued = QueuedTrafficEvent {
             clear_epoch: self.clear_epoch.load(Ordering::Acquire),
             event,
         };
-        if state.overflow.is_empty()
-            && state.queue.len() < state.max_events
-            && state.queue_bytes.saturating_add(ev_bytes) <= state.max_queue_bytes
-        {
-            state.queue.push_back((queued, ev_bytes));
-            state.queue_bytes = state.queue_bytes.saturating_add(ev_bytes);
-        } else {
+        if let Some(queued) = state.try_push(queued, bytes) {
             self.dropped_events.fetch_add(1, Ordering::Relaxed);
-            state.overflow.push(queued, ev_bytes);
+            if !lifecycle {
+                return false;
+            }
+            state.overflow.push(queued, bytes);
         }
         if was_empty || !state.overflow.is_empty() {
             shared.cvar.notify_one();
         }
+        true
     }
 }
 

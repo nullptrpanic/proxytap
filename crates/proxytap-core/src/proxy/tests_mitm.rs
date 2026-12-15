@@ -27,10 +27,58 @@ use http_body_util::Full;
 use hyper::Response;
 use hyper::body::Bytes;
 use proxytap_mitm::{MitmRule, MitmRuleAction};
-use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256, SanType};
+use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256};
 use rustls::RootCertStore;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
+
+fn unused_ss_endpoint() -> crate::shadowsocks::EndpointConfig {
+    crate::shadowsocks::EndpointConfig {
+        host: "127.0.0.1".to_string(),
+        port: 1,
+        cipher: crate::shadowsocks::ShadowsocksCipher::Aes128Gcm,
+        password: "test-password".to_string(),
+    }
+}
+
+fn test_ca_der(ca: &MitmCaManager) -> CertificateDer<'static> {
+    use rustls_pki_types::pem::PemObject;
+    let info = ca.ensure_ca().expect("ensure MITM CA");
+    CertificateDer::from_pem_file(info.cert_path).unwrap()
+}
+
+fn test_tls_origin(name: &str, protocols: &[&[u8]]) -> (TlsAcceptor, Vec<u8>) {
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let cert = CertificateParams::new(vec![name.to_string()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let der = cert.der().to_vec();
+    let mut config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(der.clone())],
+            PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
+        )
+        .unwrap();
+    config.alpn_protocols = protocols.iter().map(|p| p.to_vec()).collect();
+    (TlsAcceptor::from(Arc::new(config)), der)
+}
+
+async fn connect_to_origin(proxy_addr: SocketAddr, origin_addr: SocketAddr) -> TcpStream {
+    let mut tcp = TcpStream::connect(proxy_addr).await.unwrap();
+    let request = format!("CONNECT {origin_addr} HTTP/1.1\r\nHost: {origin_addr}\r\n\r\n");
+    tcp.write_all(request.as_bytes()).await.unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        assert!(head.len() < 4096);
+        head.push(tcp.read_u8().await.unwrap());
+    }
+    assert!(head.starts_with(b"HTTP/1.1 200"));
+    tcp
+}
 
 #[test]
 fn parse_connect_authenticates_internal_transparent_headers() {
@@ -129,31 +177,10 @@ fn select_connect_dial_mode_honors_pac_split_regardless_of_mitm_state() {
 async fn system_proxy_connect_enforces_mitm_app_filter_via_libproc() {
     let dir = tempfile::tempdir().unwrap();
     let mitm_ca = Arc::new(MitmCaManager::new(dir.path().to_path_buf()));
-    let ca_info = mitm_ca.ensure_ca().expect("ensure MITM CA");
-    let mitm_ca_der = {
-        use rustls_pki_types::pem::PemObject;
-        let pem = std::fs::read(&ca_info.cert_path).unwrap();
-        CertificateDer::from_pem_slice(&pem).unwrap().into_owned()
-    };
-
-    let origin_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let mut origin_params = CertificateParams::default();
-    origin_params.subject_alt_names = vec![SanType::IpAddress("127.0.0.1".parse().unwrap())];
-    let origin_cert = origin_params.self_signed(&origin_key).unwrap();
-    let origin_cert_der = origin_cert.der().as_ref().to_vec();
-    let origin_key_der = origin_key.serialize_der();
+    let mitm_ca_der = test_ca_der(&mitm_ca);
 
     let provider = Arc::new(ring::default_provider());
-    let origin_tls_cfg = ServerConfig::builder_with_provider(Arc::clone(&provider))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from(origin_cert_der.clone())],
-            PrivateKeyDer::try_from(origin_key_der).unwrap(),
-        )
-        .unwrap();
-    let origin_acceptor = TlsAcceptor::from(Arc::new(origin_tls_cfg));
+    let (origin_acceptor, origin_cert_der) = test_tls_origin("127.0.0.1", &[]);
 
     let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin_addr = origin_listener.local_addr().unwrap();
@@ -193,12 +220,7 @@ async fn system_proxy_connect_enforces_mitm_app_filter_via_libproc() {
     let proxy = crate::shadowsocks::ShadowsocksHttpServer::start_with_mitm(
         "127.0.0.1",
         0,
-        &crate::shadowsocks::EndpointConfig {
-            host: "127.0.0.1".to_string(),
-            port: 1,
-            cipher: crate::shadowsocks::ShadowsocksCipher::Aes128Gcm,
-            password: "test-password".to_string(),
-        },
+        &unused_ss_endpoint(),
         tokio_util::sync::CancellationToken::new(),
         Some(Arc::clone(&mitm_runtime)),
     )
@@ -292,33 +314,12 @@ async fn system_proxy_connect_enforces_mitm_app_filter_via_libproc() {
 async fn live_tls_mitm_decrypts_and_re_signs_with_local_root_ca_and_preserves_alpn() {
     let dir = tempfile::tempdir().unwrap();
     let mitm_ca = Arc::new(MitmCaManager::new(dir.path().to_path_buf()));
-    let ca_info = mitm_ca.ensure_ca().expect("ensure MITM CA");
-    let mitm_ca_der = {
-        use rustls_pki_types::pem::PemObject;
-        let pem = std::fs::read(&ca_info.cert_path).unwrap();
-        CertificateDer::from_pem_slice(&pem).unwrap().into_owned()
-    };
+    let mitm_ca_der = test_ca_der(&mitm_ca);
 
     // Start a local origin HTTPS server on 127.0.0.1 with its own separate origin certificate.
-    let origin_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let mut origin_params = CertificateParams::default();
-    origin_params.subject_alt_names = vec![SanType::IpAddress("127.0.0.1".parse().unwrap())];
-    let origin_cert = origin_params.self_signed(&origin_key).unwrap();
-    let origin_cert_der = origin_cert.der().as_ref().to_vec();
-    let origin_key_der = origin_key.serialize_der();
-
     let provider = Arc::new(ring::default_provider());
-    let mut origin_tls_cfg = ServerConfig::builder_with_provider(Arc::clone(&provider))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from(origin_cert_der.clone())],
-            PrivateKeyDer::try_from(origin_key_der).unwrap(),
-        )
-        .unwrap();
-    origin_tls_cfg.alpn_protocols = vec![b"custom-proto".to_vec(), b"http/1.1".to_vec()];
-    let origin_acceptor = TlsAcceptor::from(Arc::new(origin_tls_cfg));
+    let (origin_acceptor, origin_cert_der) =
+        test_tls_origin("127.0.0.1", &[b"custom-proto", b"http/1.1"]);
 
     let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin_addr = origin_listener.local_addr().unwrap();
@@ -370,22 +371,7 @@ async fn live_tls_mitm_decrypts_and_re_signs_with_local_root_ca_and_preserves_al
     .expect("start proxy with MITM");
 
     // Connect as a TLS client via HTTP CONNECT to our proxy, trusting ONLY our ProxyTap MITM Root CA.
-    let mut proxy_conn = tokio::net::TcpStream::connect(proxy.local_addr())
-        .await
-        .unwrap();
-    let connect_req = format!(
-        "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
-        origin_addr.port(),
-        origin_addr.port()
-    );
-    proxy_conn.write_all(connect_req.as_bytes()).await.unwrap();
-    let mut resp = [0u8; 64];
-    let n = proxy_conn.read(&mut resp).await.unwrap();
-    assert!(
-        std::str::from_utf8(&resp[..n])
-            .unwrap()
-            .starts_with("HTTP/1.1 200")
-    );
+    let proxy_conn = connect_to_origin(proxy.local_addr(), origin_addr).await;
 
     let mut client_roots = RootCertStore::empty();
     client_roots.add(mitm_ca_der).unwrap();
@@ -429,32 +415,10 @@ async fn live_tls_mitm_alpn_http1_keeps_rewrites_after_delayed_first_byte() {
 
     let dir = tempfile::tempdir().unwrap();
     let mitm_ca = Arc::new(MitmCaManager::new(dir.path().to_path_buf()));
-    let ca_info = mitm_ca.ensure_ca().expect("ensure MITM CA");
-    let mitm_ca_der = {
-        use rustls_pki_types::pem::PemObject;
-        let pem = std::fs::read(&ca_info.cert_path).unwrap();
-        CertificateDer::from_pem_slice(&pem).unwrap().into_owned()
-    };
-
-    let origin_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let mut origin_params = CertificateParams::default();
-    origin_params.subject_alt_names = vec![SanType::IpAddress("127.0.0.1".parse().unwrap())];
-    let origin_cert = origin_params.self_signed(&origin_key).unwrap();
-    let origin_cert_der = origin_cert.der().as_ref().to_vec();
-    let origin_key_der = origin_key.serialize_der();
+    let mitm_ca_der = test_ca_der(&mitm_ca);
 
     let provider = Arc::new(ring::default_provider());
-    let mut origin_tls_cfg = ServerConfig::builder_with_provider(Arc::clone(&provider))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from(origin_cert_der.clone())],
-            PrivateKeyDer::try_from(origin_key_der).unwrap(),
-        )
-        .unwrap();
-    origin_tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let origin_acceptor = TlsAcceptor::from(Arc::new(origin_tls_cfg));
+    let (origin_acceptor, origin_cert_der) = test_tls_origin("127.0.0.1", &[b"http/1.1"]);
 
     let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin_addr = origin_listener.local_addr().unwrap();
@@ -509,34 +473,14 @@ async fn live_tls_mitm_alpn_http1_keeps_rewrites_after_delayed_first_byte() {
     let proxy = crate::shadowsocks::ShadowsocksHttpServer::start_with_mitm(
         "127.0.0.1",
         0,
-        &crate::shadowsocks::EndpointConfig {
-            host: "127.0.0.1".to_string(),
-            port: 1,
-            cipher: crate::shadowsocks::ShadowsocksCipher::Aes128Gcm,
-            password: "test-password".to_string(),
-        },
+        &unused_ss_endpoint(),
         tokio_util::sync::CancellationToken::new(),
         Some(mitm_runtime),
     )
     .await
     .expect("start proxy with MITM");
 
-    let mut proxy_conn = tokio::net::TcpStream::connect(proxy.local_addr())
-        .await
-        .unwrap();
-    let connect_req = format!(
-        "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
-        origin_addr.port(),
-        origin_addr.port()
-    );
-    proxy_conn.write_all(connect_req.as_bytes()).await.unwrap();
-    let mut resp = [0u8; 64];
-    let n = proxy_conn.read(&mut resp).await.unwrap();
-    assert!(
-        std::str::from_utf8(&resp[..n])
-            .unwrap()
-            .starts_with("HTTP/1.1 200")
-    );
+    let proxy_conn = connect_to_origin(proxy.local_addr(), origin_addr).await;
 
     let mut client_roots = RootCertStore::empty();
     client_roots.add(mitm_ca_der).unwrap();
@@ -577,36 +521,14 @@ async fn live_tls_mitm_alpn_http1_keeps_rewrites_after_delayed_first_byte() {
 async fn live_traffic_telemetry_records_mitm_https_sse_passthrough_and_plaintext_http() {
     let dir = tempfile::tempdir().unwrap();
     let mitm_ca = Arc::new(MitmCaManager::new(dir.path().to_path_buf()));
-    let ca_info = mitm_ca.ensure_ca().expect("ensure MITM CA");
-    let mitm_ca_der = {
-        use rustls_pki_types::pem::PemObject;
-        let pem = std::fs::read(&ca_info.cert_path).unwrap();
-        CertificateDer::from_pem_slice(&pem).unwrap().into_owned()
-    };
+    let mitm_ca_der = test_ca_der(&mitm_ca);
 
     // Origin HTTPS server serving 3 connections:
     // 1) GET /hello (JSON, MITM ON)
     // 2) POST /v1/chat/completions (chunked SSE, MITM ON)
     // 3) GET /secret (HTTPS pass-through, MITM OFF)
-    let origin_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let mut origin_params = CertificateParams::default();
-    origin_params.subject_alt_names = vec![SanType::IpAddress("127.0.0.1".parse().unwrap())];
-    let origin_cert = origin_params.self_signed(&origin_key).unwrap();
-    let origin_cert_der = origin_cert.der().as_ref().to_vec();
-    let origin_key_der = origin_key.serialize_der();
-
     let provider = Arc::new(ring::default_provider());
-    let mut origin_tls_cfg = ServerConfig::builder_with_provider(Arc::clone(&provider))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from(origin_cert_der.clone())],
-            PrivateKeyDer::try_from(origin_key_der).unwrap(),
-        )
-        .unwrap();
-    origin_tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let origin_acceptor = TlsAcceptor::from(Arc::new(origin_tls_cfg));
+    let (origin_acceptor, origin_cert_der) = test_tls_origin("127.0.0.1", &[b"http/1.1"]);
 
     let https_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let https_addr = https_listener.local_addr().unwrap();
@@ -705,12 +627,7 @@ async fn live_traffic_telemetry_records_mitm_https_sse_passthrough_and_plaintext
     let proxy = crate::shadowsocks::ShadowsocksHttpServer::start_with_mitm_and_traffic(
         "127.0.0.1",
         0,
-        &crate::shadowsocks::EndpointConfig {
-            host: "127.0.0.1".to_string(),
-            port: 1,
-            cipher: crate::shadowsocks::ShadowsocksCipher::Aes128Gcm,
-            password: "test-password".to_string(),
-        },
+        &unused_ss_endpoint(),
         tokio_util::sync::CancellationToken::new(),
         Some(mitm_runtime.clone()),
         reporter,
@@ -956,12 +873,7 @@ async fn keepalive_plain_http_routes_each_request_independently_and_handles_bina
     let proxy = crate::shadowsocks::ShadowsocksHttpServer::start_with_mitm_and_traffic(
         "127.0.0.1",
         0,
-        &crate::shadowsocks::EndpointConfig {
-            host: "127.0.0.1".to_string(),
-            port: 1,
-            cipher: crate::shadowsocks::ShadowsocksCipher::Aes128Gcm,
-            password: "test-password".to_string(),
-        },
+        &unused_ss_endpoint(),
         tokio_util::sync::CancellationToken::new(),
         None,
         hub.reporter(),
@@ -1063,12 +975,7 @@ async fn mitm_connect_does_not_block_server_speaks_first_protocols() {
     let proxy = crate::shadowsocks::ShadowsocksHttpServer::start_with_mitm_and_traffic(
         "127.0.0.1",
         0,
-        &crate::shadowsocks::EndpointConfig {
-            host: "127.0.0.1".to_string(),
-            port: 1,
-            cipher: crate::shadowsocks::ShadowsocksCipher::Aes128Gcm,
-            password: "test-password".to_string(),
-        },
+        &unused_ss_endpoint(),
         tokio_util::sync::CancellationToken::new(),
         Some(mitm_runtime),
         hub.reporter(),
@@ -1232,12 +1139,7 @@ async fn live_header_rewrite_works_for_plain_http_and_connect_http_with_mitm_off
     let proxy = crate::shadowsocks::ShadowsocksHttpServer::start_with_mitm_and_traffic(
         "127.0.0.1",
         0,
-        &crate::shadowsocks::EndpointConfig {
-            host: "127.0.0.1".to_string(),
-            port: 1,
-            cipher: crate::shadowsocks::ShadowsocksCipher::Aes128Gcm,
-            password: "test-password".to_string(),
-        },
+        &unused_ss_endpoint(),
         tokio_util::sync::CancellationToken::new(),
         Some(mitm_runtime),
         hub.reporter(),
@@ -1380,32 +1282,9 @@ async fn live_mitm_https_http2_rewrites_headers_and_mitm_off_passes_https_untouc
 
     let dir = tempfile::tempdir().unwrap();
     let mitm_ca = Arc::new(MitmCaManager::new(dir.path().to_path_buf()));
-    let ca_info = mitm_ca.ensure_ca().expect("ensure MITM CA");
-    let mitm_ca_der = {
-        use rustls_pki_types::pem::PemObject;
-        let pem = std::fs::read(&ca_info.cert_path).unwrap();
-        CertificateDer::from_pem_slice(&pem).unwrap().into_owned()
-    };
+    let mitm_ca_der = test_ca_der(&mitm_ca);
 
-    let origin_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let mut origin_params = CertificateParams::default();
-    origin_params.subject_alt_names = vec![SanType::IpAddress("127.0.0.1".parse().unwrap())];
-    let origin_cert = origin_params.self_signed(&origin_key).unwrap();
-    let origin_cert_der = origin_cert.der().as_ref().to_vec();
-    let origin_key_der = origin_key.serialize_der();
-
-    let mut origin_srv_cfg =
-        ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![CertificateDer::from(origin_cert_der.clone())],
-                PrivateKeyDer::try_from(origin_key_der).unwrap(),
-            )
-            .unwrap();
-    origin_srv_cfg.alpn_protocols = vec![b"h2".to_vec()];
-    let origin_acceptor = TlsAcceptor::from(Arc::new(origin_srv_cfg));
+    let (origin_acceptor, origin_cert_der) = test_tls_origin("127.0.0.1", &[b"h2"]);
 
     let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin_addr = origin_listener.local_addr().unwrap();
@@ -1483,12 +1362,7 @@ async fn live_mitm_https_http2_rewrites_headers_and_mitm_off_passes_https_untouc
     let proxy = crate::shadowsocks::ShadowsocksHttpServer::start_with_mitm_and_traffic(
         "127.0.0.1",
         0,
-        &crate::shadowsocks::EndpointConfig {
-            host: "127.0.0.1".to_string(),
-            port: 1,
-            cipher: crate::shadowsocks::ShadowsocksCipher::Aes128Gcm,
-            password: "test-password".to_string(),
-        },
+        &unused_ss_endpoint(),
         tokio_util::sync::CancellationToken::new(),
         Some(Arc::clone(&mitm_runtime)),
         hub.reporter(),
@@ -1585,32 +1459,9 @@ async fn live_persistent_http2_connection_hot_applies_newly_added_header_rewrite
 
     let dir = tempfile::tempdir().unwrap();
     let mitm_ca = Arc::new(MitmCaManager::new(dir.path().to_path_buf()));
-    let ca_info = mitm_ca.ensure_ca().expect("ensure MITM CA");
-    let mitm_ca_der = {
-        use rustls_pki_types::pem::PemObject;
-        let pem = std::fs::read(&ca_info.cert_path).unwrap();
-        CertificateDer::from_pem_slice(&pem).unwrap().into_owned()
-    };
+    let mitm_ca_der = test_ca_der(&mitm_ca);
 
-    let origin_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let mut origin_params = CertificateParams::default();
-    origin_params.subject_alt_names = vec![SanType::IpAddress("127.0.0.1".parse().unwrap())];
-    let origin_cert = origin_params.self_signed(&origin_key).unwrap();
-    let origin_cert_der = origin_cert.der().as_ref().to_vec();
-    let origin_key_der = origin_key.serialize_der();
-
-    let mut origin_srv_cfg =
-        ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![CertificateDer::from(origin_cert_der.clone())],
-                PrivateKeyDer::try_from(origin_key_der).unwrap(),
-            )
-            .unwrap();
-    origin_srv_cfg.alpn_protocols = vec![b"h2".to_vec()];
-    let origin_acceptor = TlsAcceptor::from(Arc::new(origin_srv_cfg));
+    let (origin_acceptor, origin_cert_der) = test_tls_origin("127.0.0.1", &[b"h2"]);
 
     let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin_addr = origin_listener.local_addr().unwrap();
@@ -1660,12 +1511,7 @@ async fn live_persistent_http2_connection_hot_applies_newly_added_header_rewrite
     let proxy = crate::shadowsocks::ShadowsocksHttpServer::start_with_mitm_and_traffic(
         "127.0.0.1",
         0,
-        &crate::shadowsocks::EndpointConfig {
-            host: "127.0.0.1".to_string(),
-            port: 1,
-            cipher: crate::shadowsocks::ShadowsocksCipher::Aes128Gcm,
-            password: "test-password".to_string(),
-        },
+        &unused_ss_endpoint(),
         tokio_util::sync::CancellationToken::new(),
         Some(Arc::clone(&mitm_runtime)),
         hub.reporter(),
@@ -1983,26 +1829,8 @@ async fn ip_connect_rechecks_client_hello_sni_and_bypasses_mitm_when_sni_rule_is
     let _ = mitm_ca.ensure_ca().expect("ensure MITM CA");
 
     // Origin HTTPS server with its own self-signed cert for `bypass.example.com`.
-    let origin_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let mut origin_params = CertificateParams::default();
-    origin_params.subject_alt_names = vec![SanType::DnsName(
-        "bypass.example.com".to_string().try_into().unwrap(),
-    )];
-    let origin_cert = origin_params.self_signed(&origin_key).unwrap();
-    let origin_cert_der = origin_cert.der().as_ref().to_vec();
-    let origin_key_der = origin_key.serialize_der();
-
     let provider = Arc::new(ring::default_provider());
-    let origin_tls_cfg = ServerConfig::builder_with_provider(Arc::clone(&provider))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from(origin_cert_der.clone())],
-            PrivateKeyDer::try_from(origin_key_der).unwrap(),
-        )
-        .unwrap();
-    let origin_acceptor = TlsAcceptor::from(Arc::new(origin_tls_cfg));
+    let (origin_acceptor, origin_cert_der) = test_tls_origin("bypass.example.com", &[]);
 
     let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin_addr = origin_listener.local_addr().unwrap();
@@ -2053,12 +1881,7 @@ async fn ip_connect_rechecks_client_hello_sni_and_bypasses_mitm_when_sni_rule_is
     let proxy = crate::shadowsocks::ShadowsocksHttpServer::start_with_mitm(
         "127.0.0.1",
         0,
-        &crate::shadowsocks::EndpointConfig {
-            host: "127.0.0.1".to_string(),
-            port: 1,
-            cipher: crate::shadowsocks::ShadowsocksCipher::Aes128Gcm,
-            password: "test-password".to_string(),
-        },
+        &unused_ss_endpoint(),
         tokio_util::sync::CancellationToken::new(),
         Some(mitm_runtime),
     )
@@ -2162,12 +1985,7 @@ async fn websocket_upgrade_tracks_frames_while_open_and_closes_silent_upstream_o
         let proxy = crate::shadowsocks::ShadowsocksHttpServer::start_with_mitm_and_traffic(
             "127.0.0.1",
             0,
-            &crate::shadowsocks::EndpointConfig {
-                host: "127.0.0.1".to_string(),
-                port: 1,
-                cipher: crate::shadowsocks::ShadowsocksCipher::Aes128Gcm,
-                password: "test-password".to_string(),
-            },
+            &unused_ss_endpoint(),
             CancellationToken::new(),
             Some(Arc::clone(&mitm_runtime)),
             hub.reporter(),
@@ -2287,12 +2105,7 @@ async fn direct_http_mid_body_pause_prevents_stitched_body_and_marks_incomplete(
     let proxy = crate::shadowsocks::ShadowsocksHttpServer::start_with_mitm_and_traffic(
         "127.0.0.1",
         0,
-        &crate::shadowsocks::EndpointConfig {
-            host: "127.0.0.1".to_string(),
-            port: 1,
-            cipher: crate::shadowsocks::ShadowsocksCipher::Aes128Gcm,
-            password: "test-password".to_string(),
-        },
+        &unused_ss_endpoint(),
         CancellationToken::new(),
         Some(mitm_runtime),
         hub.reporter(),
@@ -2405,12 +2218,7 @@ async fn plain_http_absolute_form_normalizes_conflicting_host_header() {
     let proxy = crate::shadowsocks::ShadowsocksHttpServer::start_with_mitm(
         "127.0.0.1",
         0,
-        &crate::shadowsocks::EndpointConfig {
-            host: "127.0.0.1".to_string(),
-            port: 1,
-            cipher: crate::shadowsocks::ShadowsocksCipher::Aes128Gcm,
-            password: "test-password".to_string(),
-        },
+        &unused_ss_endpoint(),
         CancellationToken::new(),
         Some(mitm_runtime),
     )
@@ -2446,12 +2254,7 @@ async fn connect_blocks_oversized_non_utf8_and_unspecified_self_loops() {
     let proxy = crate::shadowsocks::ShadowsocksHttpServer::start_with_mitm(
         "127.0.0.1",
         0,
-        &crate::shadowsocks::EndpointConfig {
-            host: "127.0.0.1".to_string(),
-            port: 1,
-            cipher: crate::shadowsocks::ShadowsocksCipher::Aes128Gcm,
-            password: "test-password".to_string(),
-        },
+        &unused_ss_endpoint(),
         CancellationToken::new(),
         None,
     )
@@ -2631,12 +2434,7 @@ async fn keepalive_cross_target_plain_http_records_exact_per_upstream_endpoints(
     let proxy = crate::shadowsocks::ShadowsocksHttpServer::start_with_mitm_and_traffic(
         "127.0.0.1",
         0,
-        &crate::shadowsocks::EndpointConfig {
-            host: "127.0.0.1".to_string(),
-            port: 1,
-            cipher: crate::shadowsocks::ShadowsocksCipher::Aes128Gcm,
-            password: "test-password".to_string(),
-        },
+        &unused_ss_endpoint(),
         CancellationToken::new(),
         None,
         hub.reporter(),
@@ -2725,12 +2523,7 @@ async fn plain_http_absolute_form_strips_userinfo_from_upstream_host_header() {
     let proxy = crate::shadowsocks::ShadowsocksHttpServer::start_with_mitm_and_traffic(
         "127.0.0.1",
         0,
-        &crate::shadowsocks::EndpointConfig {
-            host: "127.0.0.1".to_string(),
-            port: 1,
-            cipher: crate::shadowsocks::ShadowsocksCipher::Aes128Gcm,
-            password: "test-password".to_string(),
-        },
+        &unused_ss_endpoint(),
         CancellationToken::new(),
         None,
         TrafficReporter::noop(),
@@ -2855,12 +2648,7 @@ async fn mitm_https_websocket_upgrade_relays_frames_and_records_websocket_kind()
     let proxy = crate::shadowsocks::ShadowsocksHttpServer::start_with_mitm_and_traffic(
         "127.0.0.1",
         0,
-        &crate::shadowsocks::EndpointConfig {
-            host: "127.0.0.1".to_string(),
-            port: 1,
-            cipher: crate::shadowsocks::ShadowsocksCipher::Aes128Gcm,
-            password: "test-password".to_string(),
-        },
+        &unused_ss_endpoint(),
         CancellationToken::new(),
         Some(mitm_rt),
         hub.reporter(),
@@ -3023,12 +2811,7 @@ async fn mitm_downstream_tls_cert_rejection_is_recorded_in_tcp_and_http_views() 
     let proxy = crate::shadowsocks::ShadowsocksHttpServer::start_with_mitm_and_traffic(
         "127.0.0.1",
         0,
-        &crate::shadowsocks::EndpointConfig {
-            host: "127.0.0.1".to_string(),
-            port: 1,
-            cipher: crate::shadowsocks::ShadowsocksCipher::Aes128Gcm,
-            password: "test-password".to_string(),
-        },
+        &unused_ss_endpoint(),
         CancellationToken::new(),
         Some(mitm_rt),
         hub.reporter(),
@@ -3123,12 +2906,7 @@ async fn non_connect_https_absolute_uri_is_rejected_without_dialing_upstream() {
     let proxy = crate::shadowsocks::ShadowsocksHttpServer::start_with_mitm_and_traffic(
         "127.0.0.1",
         0,
-        &crate::shadowsocks::EndpointConfig {
-            host: "127.0.0.1".to_string(),
-            port: 1,
-            cipher: crate::shadowsocks::ShadowsocksCipher::Aes128Gcm,
-            password: "test-password".to_string(),
-        },
+        &unused_ss_endpoint(),
         CancellationToken::new(),
         None,
         TrafficReporter::noop(),
@@ -3174,30 +2952,9 @@ async fn non_connect_https_absolute_uri_is_rejected_without_dialing_upstream() {
 async fn platform_upstream_verifier_rejects_untrusted_self_signed_and_accepts_extra_root() {
     let dir = tempfile::tempdir().unwrap();
     let ca_mgr = Arc::new(MitmCaManager::new(dir.path().to_path_buf()));
-    let ca_info = ca_mgr.ensure_ca().expect("ensure MITM CA");
-    let mitm_ca_der = {
-        use rustls_pki_types::pem::PemObject;
-        let pem = std::fs::read(&ca_info.cert_path).unwrap();
-        CertificateDer::from_pem_slice(&pem).unwrap().into_owned()
-    };
+    let mitm_ca_der = test_ca_der(&ca_mgr);
 
-    let origin_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let mut origin_params = CertificateParams::default();
-    origin_params.subject_alt_names = vec![SanType::IpAddress("127.0.0.1".parse().unwrap())];
-    let origin_cert = origin_params.self_signed(&origin_key).unwrap();
-    let origin_cert_der = origin_cert.der().as_ref().to_vec();
-    let origin_key_der = origin_key.serialize_der();
-
-    let origin_srv_cfg = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from(origin_cert_der.clone())],
-            PrivateKeyDer::try_from(origin_key_der).unwrap(),
-        )
-        .unwrap();
-    let origin_acceptor = TlsAcceptor::from(Arc::new(origin_srv_cfg));
+    let (origin_acceptor, origin_cert_der) = test_tls_origin("127.0.0.1", &[]);
     let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin_port = origin_listener.local_addr().unwrap().port();
     let origin_task = tokio::spawn(async move {
@@ -3240,12 +2997,7 @@ async fn platform_upstream_verifier_rejects_untrusted_self_signed_and_accepts_ex
     let proxy_default = crate::shadowsocks::ShadowsocksHttpServer::start_with_mitm_and_traffic(
         "127.0.0.1",
         0,
-        &crate::shadowsocks::EndpointConfig {
-            host: "127.0.0.1".to_string(),
-            port: 1,
-            cipher: crate::shadowsocks::ShadowsocksCipher::Aes128Gcm,
-            password: "test-password".to_string(),
-        },
+        &unused_ss_endpoint(),
         CancellationToken::new(),
         Some(default_rt),
         TrafficReporter::noop(),
@@ -3295,12 +3047,7 @@ async fn platform_upstream_verifier_rejects_untrusted_self_signed_and_accepts_ex
     let proxy_extra = crate::shadowsocks::ShadowsocksHttpServer::start_with_mitm_and_traffic(
         "127.0.0.1",
         0,
-        &crate::shadowsocks::EndpointConfig {
-            host: "127.0.0.1".to_string(),
-            port: 1,
-            cipher: crate::shadowsocks::ShadowsocksCipher::Aes128Gcm,
-            password: "test-password".to_string(),
-        },
+        &unused_ss_endpoint(),
         CancellationToken::new(),
         Some(extra_rt),
         TrafficReporter::noop(),
@@ -3341,35 +3088,12 @@ async fn transparent_direct_dials_original_remote_ip_while_preserving_logical_ho
 
     let dir = tempfile::tempdir().unwrap();
     let ca_mgr = Arc::new(MitmCaManager::new(dir.path().to_path_buf()));
-    let ca_info = ca_mgr.ensure_ca().expect("ensure MITM CA");
-    let mitm_ca_der = {
-        use rustls_pki_types::pem::PemObject;
-        let pem = std::fs::read(&ca_info.cert_path).unwrap();
-        CertificateDer::from_pem_slice(&pem).unwrap().into_owned()
-    };
+    let mitm_ca_der = test_ca_der(&ca_mgr);
 
     // Origin server on 127.0.0.1 whose cert is valid ONLY for the unresolvable logical
     // hostname `split-dns.proxytap.invalid`. If ProxyTap tried to re-resolve that hostname
     // via DNS instead of dialing `X-ProxyTap-Remote-IP: 127.0.0.1`, connecting would fail!
-    let origin_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
-    let mut origin_params = CertificateParams::default();
-    origin_params.subject_alt_names = vec![SanType::DnsName(
-        "split-dns.proxytap.invalid".try_into().unwrap(),
-    )];
-    let origin_cert = origin_params.self_signed(&origin_key).unwrap();
-    let origin_cert_der = origin_cert.der().as_ref().to_vec();
-    let origin_key_der = origin_key.serialize_der();
-
-    let origin_srv_cfg = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from(origin_cert_der.clone())],
-            PrivateKeyDer::try_from(origin_key_der).unwrap(),
-        )
-        .unwrap();
-    let origin_acceptor = TlsAcceptor::from(Arc::new(origin_srv_cfg));
+    let (origin_acceptor, origin_cert_der) = test_tls_origin("split-dns.proxytap.invalid", &[]);
     let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin_port = origin_listener.local_addr().unwrap().port();
     let origin_task = tokio::spawn(async move {
@@ -3427,12 +3151,7 @@ async fn transparent_direct_dials_original_remote_ip_while_preserving_logical_ho
     let proxy = crate::shadowsocks::ShadowsocksHttpServer::start_with_mitm_and_traffic(
         "127.0.0.1",
         0,
-        &crate::shadowsocks::EndpointConfig {
-            host: "127.0.0.1".to_string(),
-            port: 1,
-            cipher: crate::shadowsocks::ShadowsocksCipher::Aes128Gcm,
-            password: "test-password".to_string(),
-        },
+        &unused_ss_endpoint(),
         CancellationToken::new(),
         Some(mitm_rt),
         hub.reporter(),
@@ -3554,12 +3273,7 @@ async fn ip_connect_with_domain_only_https_block_peeks_sni_and_drops_without_ups
     let proxy = crate::shadowsocks::ShadowsocksHttpServer::start_with_mitm(
         "127.0.0.1",
         0,
-        &crate::shadowsocks::EndpointConfig {
-            host: "127.0.0.1".to_string(),
-            port: 1,
-            cipher: crate::shadowsocks::ShadowsocksCipher::Aes128Gcm,
-            password: "test-password".to_string(),
-        },
+        &unused_ss_endpoint(),
         tokio_util::sync::CancellationToken::new(),
         Some(mitm_runtime),
     )

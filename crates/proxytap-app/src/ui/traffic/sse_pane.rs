@@ -36,19 +36,15 @@ impl TrafficView {
         let main_view: AnyElement = match self.sse_mode {
             SseViewMode::Assembled => self.render_selectable_editor(
                 t!(lang, "traffic.sse.assembled_hint").to_string(),
-                t!(lang, "traffic.tcp.copy_content").to_string(),
                 assembled,
                 t!(lang, "traffic.toast.copied_sse_assembled").to_string(),
-                None,
                 theme,
                 cx,
             ),
             SseViewMode::Raw => self.render_selectable_editor(
                 t!(lang, "traffic.sse.raw_hint").to_string(),
-                t!(lang, "traffic.tcp.copy_content").to_string(),
                 raw_sse.clone(),
                 t!(lang, "traffic.toast.copied_sse_raw").to_string(),
-                None,
                 theme,
                 cx,
             ),
@@ -243,10 +239,8 @@ impl TrafficView {
                     )
                     .child(self.render_selectable_editor(
                         sel_title,
-                        t!(lang, "traffic.tcp.copy_content").to_string(),
                         sel_copy,
                         t!(lang, "traffic.toast.copied_sse_event").to_string(),
-                        None,
                         theme,
                         cx,
                     ))

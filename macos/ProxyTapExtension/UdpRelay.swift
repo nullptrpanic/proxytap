@@ -180,34 +180,10 @@ final class UdpPolicySession: CancellableSession {
         guard let (remoteHost, remotePort) = Self.extractHostPort(from: endpoint) else {
             return
         }
-        let remoteIP = IPAddressUtil.isIPLiteral(remoteHost) ? remoteHost : nil
-        let decision = ruleEngine.evaluateUdpDatagram(
-            pid: pid,
-            verifiedSelfComponent: verifiedSelfComponent,
-            appIdentities: appIdentities,
-            remoteIP: remoteIP,
-            remotePort: remotePort
-        )
-        if decision == .block {
-            if !hasRelayedAllowedDatagram {
-                let err = NSError(
-                    domain: NEAppProxyErrorDomain,
-                    code: NEAppProxyFlowError.refused.rawValue
-                )
-                teardown(error: err)
-            }
-            return
+        processDatagram(payload: payload, host: remoteHost, port: remotePort) { [weak self] reply in
+            guard let self = self, !self.closed else { return }
+            self.flow.writeDatagrams([(reply, endpoint)]) { _ in }
         }
-        hasRelayedAllowedDatagram = true
-        forwardDatagram(
-            payload: payload,
-            host: remoteHost,
-            port: remotePort,
-            writeBack: { [weak self] reply in
-                guard let self = self, !self.closed else { return }
-                self.flow.writeDatagrams([(reply, endpoint)]) { _ in }
-            }
-        )
     }
 
     @available(macOS, deprecated: 15.0)
@@ -216,6 +192,18 @@ final class UdpPolicySession: CancellableSession {
             return
         }
         let remoteHost = IPAddressUtil.normalize(endpoint.hostname)
+        processDatagram(payload: payload, host: remoteHost, port: remotePort) { [weak self] reply in
+            guard let self = self, !self.closed else { return }
+            self.flow.writeDatagrams([reply], sentBy: [endpoint]) { _ in }
+        }
+    }
+
+    private func processDatagram(
+        payload: Data,
+        host remoteHost: String,
+        port remotePort: UInt16,
+        writeBack: @escaping (Data) -> Void
+    ) {
         let remoteIP = IPAddressUtil.isIPLiteral(remoteHost) ? remoteHost : nil
         let decision = ruleEngine.evaluateUdpDatagram(
             pid: pid,
@@ -235,15 +223,7 @@ final class UdpPolicySession: CancellableSession {
             return
         }
         hasRelayedAllowedDatagram = true
-        forwardDatagram(
-            payload: payload,
-            host: remoteHost,
-            port: remotePort,
-            writeBack: { [weak self] reply in
-                guard let self = self, !self.closed else { return }
-                self.flow.writeDatagrams([reply], sentBy: [endpoint]) { _ in }
-            }
-        )
+        forwardDatagram(payload: payload, host: remoteHost, port: remotePort, writeBack: writeBack)
     }
 
     private func forwardDatagram(
@@ -308,7 +288,8 @@ final class UdpPolicySession: CancellableSession {
         guard !closed, upstreams[channel.key] === channel else { return }
         channel.connection.receiveMessage { [weak self, weak channel] content, _, _, error in
             guard let self = self, let channel = channel, !self.closed else { return }
-            if let data = content, !data.isEmpty {
+            // UDP has no stream EOF. An empty datagram is still a complete message.
+            if let data = content {
                 channel.lastActivity = CFAbsoluteTimeGetCurrent()
                 writeBack(data)
             }

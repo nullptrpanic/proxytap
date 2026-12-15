@@ -1,3 +1,5 @@
+use super::body_rewrite::BodyRewriteResult;
+use super::exchange::{Exchange, RequestTarget};
 use super::http_relay::*;
 use super::runtime::*;
 use super::telemetry_body::*;
@@ -14,7 +16,7 @@ use hyper::service::service_fn;
 use hyper::{HeaderMap, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use proxytap_mitm::{HeaderRewriteAction, HeaderRewriteOp};
-use proxytap_traffic::{HttpAction, TrafficEvent, TrafficRewriteOp, now_unix_ms};
+use proxytap_traffic::{TrafficEvent, TrafficRewriteOp, now_unix_ms};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
@@ -505,7 +507,7 @@ async fn bridge_upgraded_streams_reaps_half_closed_socket_even_without_telemetry
     let bridge = tokio::spawn(bridge_upgraded_streams_with_grace(
         proxy_client,
         proxy_upstream,
-        None,
+        Exchange::default(),
         false,
         CancellationToken::new(),
         Duration::from_millis(60),
@@ -520,9 +522,14 @@ async fn bridge_upgraded_streams_reaps_half_closed_socket_even_without_telemetry
         .unwrap();
 }
 
-#[tokio::test]
-async fn exchange_finish_guard_emits_aborted_finish_when_dropped_before_disarm() {
-    let hub = proxytap_traffic::TrafficHub::new(proxytap_traffic::TrafficConfig::default());
+fn begin_test_exchange(
+    version: hyper::Version,
+    header_bytes: usize,
+) -> (Arc<proxytap_traffic::TrafficHub>, Exchange) {
+    let hub = proxytap_traffic::TrafficHub::new(proxytap_traffic::TrafficConfig {
+        max_total_payload_bytes: 16 * 1024,
+        ..Default::default()
+    });
     let rep = hub.reporter();
     let conn_id = rep.next_conn_id();
     rep.emit(TrafficEvent::ConnOpened {
@@ -535,43 +542,118 @@ async fn exchange_finish_guard_emits_aborted_finish_when_dropped_before_disarm()
         source: proxytap_traffic::TrafficSource::SystemProxy,
         process: None,
     });
-    assert!(rep.try_emit(TrafficEvent::HttpDirectAction {
-        conn_id,
-        action: HttpAction::RequestStarted {
-            exchange_id: 7,
-            stream_id: None,
-            method: "GET".to_string(),
-            scheme: "https".to_string(),
-            host: "h2.example.com".to_string(),
+    let (req, ()) = Request::builder()
+        .version(version)
+        .uri("https://h2.example.com/cancel-me")
+        .header("x-test", "a".repeat(header_bytes))
+        .body(())
+        .unwrap()
+        .into_parts();
+    let telemetry = (conn_id, rep.clone());
+    let (exchange, _) = Exchange::begin(
+        Some(&telemetry),
+        7,
+        &req,
+        RequestTarget {
+            scheme: "https",
+            host: "h2.example.com",
             port: 443,
-            path: "/cancel-me".to_string(),
-            protocol: "HTTP/2".to_string(),
-            headers: Vec::new(),
-            header_bytes: 0,
-            timestamp_ms: now_unix_ms(),
+            path: "/cancel-me".into(),
         },
-        rewrite: None,
-    }));
-    {
-        let _guard = ExchangeFinishGuard::new(conn_id, 7, rep.clone());
-        // Simulates Hyper dropping an HTTP/2 service future upon RST_STREAM before response headers.
-    }
-    let mut finalized = false;
-    for _ in 0..40 {
-        let snap = hub.snapshot();
-        if let Some(ex) = snap.http_exchanges.first()
-            && !ex.active
-            && ex.incomplete
-        {
-            finalized = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(
-        finalized,
-        "dropping ExchangeFinishGuard must finalize exchange as aborted/incomplete"
+        &Default::default(),
+        Vec::new(),
+        BodyRewriteResult::passthrough(empty_status_response(StatusCode::OK).into_body(), None),
     );
+    (hub, exchange)
+}
+
+async fn finished_exchange(
+    hub: &proxytap_traffic::TrafficHub,
+) -> proxytap_traffic::HttpExchangeSnapshot {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let [ex] = hub.snapshot().http_exchanges.as_slice()
+                && !ex.active
+            {
+                return hub.http_exchange(ex.id).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("exchange still active after its owner was dropped")
+}
+
+#[test]
+fn rejected_request_start_has_no_telemetry_to_hand_off() {
+    // The retained header fits by itself, but the event plus metadata exceeds the byte budget.
+    let (hub, exchange) = begin_test_exchange(hyper::Version::HTTP_11, 16 * 1024 - 64);
+    assert_eq!(hub.snapshot().dropped_events, 1);
+    assert!(exchange.upgrade_telemetry().is_none());
+    exchange.bad_gateway("failed".into());
+    assert_eq!(hub.snapshot().dropped_events, 1);
+}
+
+#[tokio::test]
+async fn cancelled_exchange_finishes_after_recording_is_paused() {
+    let (hub, exchange) = begin_test_exchange(hyper::Version::HTTP_2, 0);
+    hub.set_recording(false);
+    drop(exchange);
+    assert!(finished_exchange(&hub).await.incomplete);
+}
+
+#[tokio::test]
+async fn dropping_upgrade_before_first_poll_finishes_the_exchange() {
+    let (hub, mut exchange) = begin_test_exchange(hyper::Version::HTTP_11, 0);
+    let (parts, body) = empty_status_response(StatusCode::SWITCHING_PROTOCOLS).into_parts();
+    let kind = proxytap_traffic::HttpKind::WebSocket;
+    let _ = exchange.response_started(
+        &parts,
+        kind,
+        &Default::default(),
+        vec![],
+        BodyRewriteResult::passthrough(body, None),
+        true,
+    );
+    let (client, upstream) = tokio::io::duplex(128);
+    let bridge = bridge_upgraded_streams_with_grace(
+        client,
+        upstream,
+        exchange,
+        true,
+        CancellationToken::new(),
+        Duration::from_secs(1),
+        None,
+    );
+    drop(bridge);
+    let ex = finished_exchange(&hub).await;
+    assert_eq!(ex.status, Some(101));
+    assert!(ex.incomplete && ex.ws_truncated);
+}
+
+#[tokio::test]
+async fn empty_response_and_gateway_error_keep_their_own_outcome() {
+    let (hub, mut exchange) = begin_test_exchange(hyper::Version::HTTP_2, 0);
+    let (parts, body) = empty_status_response(StatusCode::NO_CONTENT).into_parts();
+    let kind = proxytap_traffic::HttpKind::Http;
+    let stream = exchange.response_started(
+        &parts,
+        kind,
+        &Default::default(),
+        vec![],
+        BodyRewriteResult::passthrough(body, None),
+        true,
+    );
+    drop(exchange.into_response(stream, kind, &parts.headers, None));
+    let ex = finished_exchange(&hub).await;
+    assert_eq!(ex.status, Some(204));
+    assert!(!ex.incomplete && ex.error.is_none());
+
+    let (hub, exchange) = begin_test_exchange(hyper::Version::HTTP_11, 0);
+    exchange.bad_gateway("upstream closed".into());
+    let ex = finished_exchange(&hub).await;
+    assert_eq!(ex.status, Some(502));
+    assert_eq!(ex.error.as_deref(), Some("upstream closed"));
 }
 
 #[tokio::test]

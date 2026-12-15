@@ -17,22 +17,19 @@ use crate::window_manager::{
     AppServices, open_or_focus_window, refresh_pac_window_in_place, sync_tray_and_windows,
 };
 
-/// Runs a two-stage controller action off the main thread:
-/// - Stage 1 (`on_stage1`): fires as soon as the fast local engine flip notifies `on_ready`,
-///   refreshing tray + open windows and displaying an immediate HUD toast.
-/// - Stage 2 (`on_finish`): fires once background XPC / transparent sync finishes, re-syncing
-///   tray + open windows and surfacing any error dialog.
-fn spawn_two_stage_action<W, S1, F, R>(
+/// Refresh local state immediately, but announce success only after IPC completes.
+fn spawn_two_stage_action<W, S, F>(
     services: &AppServices,
     work: W,
-    on_stage1: S1,
+    on_success: S,
     on_finish: F,
     cx: &mut App,
 ) where
-    W: FnOnce(SharedController, Box<dyn FnOnce() + Send>) -> R + Send + 'static,
-    S1: FnOnce(&TraySnapshot, &mut App) + 'static,
-    F: FnOnce(R, &TraySnapshot, &AppServices, &mut App) + 'static,
-    R: Send + 'static,
+    W: FnOnce(SharedController, Box<dyn FnOnce() + Send>) -> Result<(), ControllerError>
+        + Send
+        + 'static,
+    S: FnOnce(&TraySnapshot, &mut App) + 'static,
+    F: FnOnce(Result<(), ControllerError>, &TraySnapshot, &AppServices, &mut App) + 'static,
 {
     let (ready_tx, ready_rx) = async_channel::bounded::<()>(1);
 
@@ -41,8 +38,6 @@ fn spawn_two_stage_action<W, S1, F, R>(
         if ready_rx.recv().await.is_ok() {
             cx.update(|cx| {
                 sync_tray_and_windows(&fast_services, cx);
-                let snapshot = fast_services.controller.tray_snapshot();
-                on_stage1(&snapshot, cx);
             });
         }
     })
@@ -65,6 +60,13 @@ fn spawn_two_stage_action<W, S1, F, R>(
         cx.update(|cx| {
             sync_tray_and_windows(&bg_services, cx);
             let snapshot = bg_services.controller.tray_snapshot();
+            if res.is_ok()
+                && snapshot.daemon_version_mismatch.is_none()
+                && !snapshot.helper_needs_approval
+                && !bg_services.controller.has_pending_proxy_recovery()
+            {
+                on_success(&snapshot, cx);
+            }
             on_finish(res, &snapshot, &bg_services, cx);
         });
     })
@@ -127,7 +129,13 @@ pub fn handle_tray_event(event: TrayEvent, services: &AppServices, cx: &mut App)
                             open_or_focus_window(
                                 WindowTarget::Alert(AlertKind::general_error(
                                     key!("alert.error.toggle_proxy_title"),
-                                    key!("alert.error.toggle_proxy_summary"),
+                                    if !snapshot.enabled
+                                        && matches!(err, ControllerError::Transparent(_))
+                                    {
+                                        key!("alert.error.toggle_proxy_stop_pending")
+                                    } else {
+                                        key!("alert.error.toggle_proxy_summary")
+                                    },
                                     detail,
                                 )),
                                 None,

@@ -127,7 +127,9 @@ impl SysProxyClient {
         if self.daemon_status() == DaemonStatus::Enabled {
             self.clear()
         } else {
-            Ok(())
+            Err(SysProxyError::ServiceManagement(
+                "System proxy cleanup pending helper approval".into(),
+            ))
         }
     }
 }

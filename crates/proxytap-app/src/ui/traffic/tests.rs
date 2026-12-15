@@ -2,8 +2,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use proxytap_traffic::{
-    HeaderRewriteRecord, HttpExchangeMeta, HttpExchangeSnapshot, HttpExchangeSummary, HttpKind,
-    TrafficRewriteOp, TrafficRoute, TrafficSource,
+    HeaderRewriteRecord, HttpExchangeMeta, HttpExchangeSnapshot, HttpKind, TrafficRewriteOp,
+    TrafficRoute, TrafficSource,
 };
 use proxytap_tray::AppLanguage;
 
@@ -185,9 +185,8 @@ fn diagnose_traffic_error_gives_actionable_hint_for_common_network_failures() {
     assert!(diagnose_traffic_error("plain tcp reset", AppLanguage::En).is_none());
 }
 
-#[test]
-fn resolve_http_selection_falls_back_to_evicted_summary_instead_of_blank() {
-    let make_meta = |id: u64| HttpExchangeMeta {
+fn exchange(id: u64) -> HttpExchangeSnapshot {
+    let meta = HttpExchangeMeta {
         id,
         conn_id: 1,
         stream_id: None,
@@ -215,24 +214,8 @@ fn resolve_http_selection_falls_back_to_evicted_summary_instead_of_blank() {
         blocked: false,
         error: None,
     };
-    let summaries = vec![
-        HttpExchangeSummary {
-            meta: make_meta(10),
-            sse_event_count: 0,
-            ws_frame_count: 0,
-            rewrite_count: 0,
-            body_rewrite_warning: false,
-        },
-        HttpExchangeSummary {
-            meta: make_meta(11),
-            sse_event_count: 0,
-            ws_frame_count: 0,
-            rewrite_count: 0,
-            body_rewrite_warning: false,
-        },
-    ];
-    let full_11 = Arc::new(HttpExchangeSnapshot {
-        meta: make_meta(11),
+    HttpExchangeSnapshot {
+        meta,
         request_headers: Vec::new(),
         request_body: Vec::new(),
         request_body_truncated: false,
@@ -249,8 +232,83 @@ fn resolve_http_selection_falls_back_to_evicted_summary_instead_of_blank() {
         ws_frames: Vec::new(),
         ws_truncated: false,
         rewrite: None,
-    });
+    }
+}
 
+#[test]
+fn overview_keeps_block_after_rewrite_details_are_shed() {
+    let mut ex = exchange(1);
+    ex.status = None;
+    ex.status_text.clear();
+    ex.blocked = true;
+    ex.incomplete = true;
+    let blocked = proxytap_i18n::t!(AppLanguage::En, "traffic.status.blocked");
+    // RequestStarted carries the decision even if ResponseFinished is in the next batch.
+    for active in [false, true] {
+        ex.active = active;
+        let rows =
+            super::http_inspector::http_overview_rows(&ex.meta, Some(&ex), AppLanguage::En, 2000);
+        let summary = ex.to_summary();
+        assert_eq!(
+            rows,
+            super::http_inspector::http_overview_rows(&summary.meta, None, AppLanguage::En, 2000)
+        );
+        assert!(rows.iter().any(|(_, v)| v.contains(blocked)), "{rows:?}");
+    }
+}
+
+#[test]
+fn tcp_error_filter_excludes_successful_domain_in_shared_group() {
+    use proxytap_traffic::{TrafficConfig, TrafficEvent, store::TrafficStore};
+    let mut store = TrafficStore::new(TrafficConfig::default());
+    for (conn_id, host) in [(1, "ok.example"), (2, "failed.example")] {
+        store.apply(TrafficEvent::ConnOpened {
+            conn_id,
+            started_at_ms: 1,
+            dest_host: host.into(),
+            dest_ip: Some("192.0.2.1".into()),
+            dest_port: 443,
+            route: TrafficRoute::Direct,
+            source: TrafficSource::SystemProxy,
+            process: None,
+        });
+        store.apply(TrafficEvent::ConnClosed {
+            conn_id,
+            ended_at_ms: 2,
+            error: (conn_id == 2).then(|| "timeout".into()),
+        });
+    }
+    let groups = store.snapshot(1, true, 0).tcp_groups;
+    assert_eq!(groups.len(), 1);
+    let filter = |q| {
+        super::query::filtered_tcp_groups(
+            &groups,
+            q,
+            super::TcpFilter::Errors,
+            None,
+            super::TimeSort::Desc,
+        )
+    };
+    assert!(filter("ok.example").is_empty());
+    let result = filter("failed.example");
+    assert_eq!(result[0].domains, ["failed.example"]);
+    assert_eq!((result[0].total_count, result[0].error_count), (1, 1));
+
+    // The selection may still have its pre-DNS group key.
+    let selected = super::TcpSelection::Conn {
+        group_key: "failed.example:443".into(),
+        conn_id: 2,
+    };
+    let (group, conn) = super::query::selected_tcp(&groups, Some(&selected)).unwrap();
+    assert_eq!(group.group_key, "192.0.2.1:443");
+    assert_eq!(conn.unwrap().conn_id, 2);
+    assert_eq!(groups[0].total_count, 2);
+}
+
+#[test]
+fn resolve_http_selection_falls_back_to_evicted_summary_instead_of_blank() {
+    let full_11 = Arc::new(exchange(11));
+    let summaries = [exchange(10).to_summary(), full_11.to_summary()];
     // Empty list -> None.
     assert!(resolve_http_selection(Some(10), None, &[]).is_none());
 

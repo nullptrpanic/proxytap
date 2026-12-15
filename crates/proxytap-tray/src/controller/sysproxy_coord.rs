@@ -1,11 +1,20 @@
 use proxytap_core::ProxyEngine;
 use proxytap_daemon::{DaemonErrorCode, DaemonStatus, SysProxyClient, SysProxyError};
 use proxytap_logger::{LoggerEntry, warn};
-use proxytap_transparent::TransparentProxyBackend;
+use proxytap_transparent::{TransparentProxyBackend, TransparentStatus};
 
 use super::transparent_coord::transparent_needs_reconcile;
 use super::{ControllerState, TrayAppController};
-use crate::config::{Config, ProxyMode};
+use crate::config::Config;
+
+/// State used by the application to schedule the next watchdog tick.
+#[derive(Debug)]
+pub enum ProxyRecovery {
+    Idle,
+    WaitingForEngine,
+    Pending,
+    Monitor(TransparentStatus),
+}
 
 pub trait SysProxyBackend: Send + Sync {
     fn daemon_status(&self) -> DaemonStatus;
@@ -62,54 +71,103 @@ pub(super) fn error_indicates_helper_unapproved(err: &SysProxyError) -> bool {
     )
 }
 
-pub(super) fn record_sysproxy_apply_outcome(
-    guard: &mut ControllerState,
-    res: &Result<(), SysProxyError>,
-) {
-    match res {
-        Ok(()) => {
-            guard.helper_needs_approval = false;
-            guard.daemon_version_mismatch = None;
-            guard.sysproxy_applied = true;
-            guard.pending_sysproxy_clear = false;
+/// All states except Idle can own system settings, even when only some
+/// network services accepted the latest update.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SystemProxyState {
+    Idle,
+    Applied,
+    ApplyPending,
+    ClearPending,
+}
+
+impl ControllerState {
+    fn record_sysproxy_apply(&mut self, result: &Result<(), SysProxyError>) {
+        self.helper_needs_approval = false;
+        self.daemon_version_mismatch = None;
+        match result {
+            Ok(()) => self.system_proxy = SystemProxyState::Applied,
+            Err(err) if error_indicates_helper_unapproved(err) => {
+                // No write was sent. Retain any previous cleanup obligation.
+                self.helper_needs_approval = true;
+            }
+            Err(err) => {
+                // Transport failures may arrive after the daemon applied the changes.
+                self.system_proxy = SystemProxyState::ApplyPending;
+                if let SysProxyError::SystemConfiguration {
+                    code: DaemonErrorCode::DaemonVersionMismatch,
+                    detail,
+                } = err
+                {
+                    self.daemon_version_mismatch = Some(detail.clone().unwrap_or_default());
+                }
+            }
         }
-        Err(err) if error_indicates_helper_unapproved(err) => {
-            guard.helper_needs_approval = true;
-            guard.daemon_version_mismatch = None;
-        }
-        Err(SysProxyError::XpcTransport { .. }) => {
-            // Timeout or mid-flight XPC disconnect happens AFTER the request was transmitted to
-            // a running daemon, so changes may already have taken effect. Keep cleanup obligation
-            // armed so disabling/quitting always attempts an owned Clear before stopping the proxy.
-            guard.daemon_version_mismatch = None;
-            guard.sysproxy_applied = true;
-            guard.pending_sysproxy_clear = true;
-        }
-        Err(SysProxyError::SystemConfiguration {
-            code: DaemonErrorCode::DaemonVersionMismatch,
-            detail,
-        }) => {
-            guard.helper_needs_approval = false;
-            guard.daemon_version_mismatch = Some(detail.clone().unwrap_or_default());
-            guard.sysproxy_applied = true;
-        }
-        Err(_) => {
-            // A SystemConfiguration error (e.g. partial service update) does NOT mean the
-            // SMAppService helper lacks approval, and may have updated a subset of services,
-            // so keep `sysproxy_applied = true` to guarantee owned Clear runs on disable.
-            guard.helper_needs_approval = false;
-            guard.daemon_version_mismatch = None;
-            guard.sysproxy_applied = true;
-        }
+    }
+
+    fn recovery_pending(&self) -> bool {
+        self.pending_transparent_stop
+            || if self.config.enabled && self.config.uses_system_proxy() {
+                self.system_proxy == SystemProxyState::ApplyPending
+                    && !self.helper_needs_approval
+                    && self.daemon_version_mismatch.is_none()
+            } else {
+                self.system_proxy == SystemProxyState::ClearPending
+            }
+    }
+
+    fn needs_apply(&self) -> bool {
+        self.helper_needs_approval || self.system_proxy == SystemProxyState::ApplyPending
     }
 }
 
 impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppController<E, B, T> {
+    pub(super) fn sysproxy_apply_pending(&self) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|g| g.system_proxy == SystemProxyState::ApplyPending)
+    }
+
+    /// Cheap watchdog check. No daemon calls when there is nothing to repair.
+    pub fn has_pending_proxy_recovery(&self) -> bool {
+        self.state.lock().is_ok_and(|g| g.recovery_pending())
+    }
+
+    /// Read one consistent local snapshot. A pending stop or clear survives a disabled switch.
+    pub fn proxy_recovery(&self) -> ProxyRecovery {
+        let Ok(g) = self.state.lock() else {
+            return ProxyRecovery::Idle;
+        };
+        if self.is_shutting_down() {
+            ProxyRecovery::Idle
+        } else if g.recovery_pending() {
+            ProxyRecovery::Pending
+        } else if !g.config.enabled || !g.config.transparent.enabled {
+            ProxyRecovery::Idle
+        } else if !self.is_local_proxy_ready(&g.config) {
+            ProxyRecovery::WaitingForEngine
+        } else {
+            ProxyRecovery::Monitor(g.transparent_status.clone())
+        }
+    }
+
+    /// Recheck intent on the worker after the timer fires. No state lock spans daemon or NE IPC.
+    pub fn recover_proxy_if_needed(&self) -> bool {
+        match self.proxy_recovery() {
+            ProxyRecovery::Pending => {
+                self.refresh_helper_status();
+                true
+            }
+            ProxyRecovery::Monitor(_) => self.ensure_transparent_running_if_needed(),
+            ProxyRecovery::Idle | ProxyRecovery::WaitingForEngine => false,
+        }
+    }
+
     pub(super) fn clear_system_proxy_if_needed(&self, retries: usize) -> Result<(), SysProxyError> {
         let should_clear = self
             .state
             .lock()
-            .map(|g| g.sysproxy_applied || g.pending_sysproxy_clear)
+            .map(|g| g.system_proxy != SystemProxyState::Idle)
             .unwrap_or(true);
         if !should_clear {
             return Ok(());
@@ -117,11 +175,16 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
 
         let mut last_err = None;
         for attempt in 0..=retries {
+            if self.sysproxy.daemon_status() != DaemonStatus::Enabled {
+                last_err = Some(SysProxyError::ServiceManagement(
+                    "System proxy cleanup pending helper approval".into(),
+                ));
+                break;
+            }
             match self.sysproxy.clear_if_approved() {
                 Ok(()) => {
                     if let Ok(mut guard) = self.state.lock() {
-                        guard.sysproxy_applied = false;
-                        guard.pending_sysproxy_clear = false;
+                        guard.system_proxy = SystemProxyState::Idle;
                         guard.helper_needs_approval = false;
                         guard.daemon_version_mismatch = None;
                     }
@@ -137,28 +200,27 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         }
 
         if let Ok(mut guard) = self.state.lock() {
-            guard.sysproxy_applied = true;
-            guard.pending_sysproxy_clear = true;
+            guard.system_proxy = SystemProxyState::ClearPending;
         }
         Err(last_err.expect("at least one clear attempt executed"))
     }
 
-    pub(super) fn apply_system_proxy_for_mode(&self, mode: ProxyMode, cfg: &Config) {
+    pub(super) fn apply_system_proxy(&self, cfg: &Config) -> Result<(), SysProxyError> {
         if self.is_shutting_down() {
-            return;
+            return Ok(());
         }
         if !cfg.uses_system_proxy() {
             if let Ok(mut guard) = self.state.lock() {
                 guard.helper_needs_approval = false;
                 guard.daemon_version_mismatch = None;
             }
-            return;
+            return Ok(());
         }
 
         let mut status = self.sysproxy.daemon_status();
         if status != DaemonStatus::Enabled {
             if self.is_shutting_down() {
-                return;
+                return Ok(());
             }
             match self.sysproxy.register_daemon() {
                 Ok(next_status) => status = next_status,
@@ -171,7 +233,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                     if let Ok(mut guard) = self.state.lock() {
                         guard.helper_needs_approval = true;
                     }
-                    return;
+                    return Ok(());
                 }
             }
         }
@@ -182,27 +244,20 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             {
                 guard.helper_needs_approval = true;
             }
-            return;
+            return Ok(());
         }
 
-        let apply_res = self.apply_to_enabled_daemon(mode, cfg);
-        if let Ok(mut guard) = self.state.lock() {
-            record_sysproxy_apply_outcome(&mut guard, &apply_res);
-        }
+        self.apply_to_enabled_daemon(cfg)
     }
 
-    pub(super) fn apply_to_enabled_daemon(
-        &self,
-        mode: ProxyMode,
-        cfg: &Config,
-    ) -> Result<(), SysProxyError> {
-        let res = match mode {
-            // Both PAC (rule split) and Global modes point macOS HTTP/HTTPS system proxy
-            // directly at the local ProxyTap HTTP listener; split-tunneling runs centrally in Rust.
-            ProxyMode::Pac | ProxyMode::Global => self
-                .sysproxy
-                .apply_global(&cfg.http.listen_addr, cfg.http.port),
-        };
+    // Both modes route via the same local listener. Only the local router uses mode.
+    fn apply_to_enabled_daemon(&self, cfg: &Config) -> Result<(), SysProxyError> {
+        let res = self
+            .sysproxy
+            .apply_global(&cfg.http.listen_addr, cfg.http.port);
+        if let Ok(mut guard) = self.state.lock() {
+            guard.record_sysproxy_apply(&res);
+        }
         if let Err(ref err) = res {
             let entry = LoggerEntry::new().with_error(err);
             warn!(entry = entry, "failed to apply system proxy via daemon");
@@ -223,12 +278,13 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             (
                 guard.config.enabled,
                 guard.config.uses_system_proxy(),
-                guard.helper_needs_approval || guard.daemon_version_mismatch.is_some(),
-                guard.pending_sysproxy_clear,
-                transparent_needs_reconcile(
-                    guard.config.transparent.enabled,
-                    &guard.transparent_status,
-                ),
+                guard.needs_apply(),
+                guard.system_proxy == SystemProxyState::ClearPending,
+                guard.pending_transparent_stop
+                    || transparent_needs_reconcile(
+                        guard.config.transparent.enabled,
+                        &guard.transparent_status,
+                    ),
             )
         };
 
@@ -249,7 +305,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                     .state
                     .lock()
                     .map(|g| {
-                        g.pending_sysproxy_clear
+                        g.system_proxy == SystemProxyState::ClearPending
                             && (!g.config.enabled || !g.config.uses_system_proxy())
                     })
                     .unwrap_or(false);
@@ -257,7 +313,9 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                     let _ = self.clear_system_proxy_if_needed(0);
                 }
             }
-            if let Ok(mut guard) = self.state.lock() {
+            if let Ok(mut guard) = self.state.lock()
+                && (!guard.config.enabled || !guard.config.uses_system_proxy())
+            {
                 guard.helper_needs_approval = false;
                 guard.daemon_version_mismatch = None;
             }
@@ -267,12 +325,15 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         let status = self.sysproxy.daemon_status();
         if status == DaemonStatus::Enabled {
             if was_pending {
-                // Only take `op_lock` when transitioning from pending-approval -> enabled
+                // Only take `op_lock` when retrying a pending apply
                 // so we serialize applying system proxy with concurrent user toggles & shutdown.
                 let Ok(_op) = self.op_lock.lock() else {
                     return;
                 };
                 if self.is_shutting_down() {
+                    return;
+                }
+                if !self.engine.status().running {
                     return;
                 }
                 let current_cfg = {
@@ -281,24 +342,21 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                     };
                     if !guard.config.enabled
                         || !guard.config.uses_system_proxy()
-                        || (!guard.helper_needs_approval && guard.daemon_version_mismatch.is_none())
+                        || !guard.needs_apply()
                     {
                         return;
                     }
                     guard.config.clone()
                 };
-                let res = self.apply_to_enabled_daemon(current_cfg.mode, &current_cfg);
+                let _ = self.apply_to_enabled_daemon(&current_cfg);
                 if self.is_shutting_down() {
                     let _ = self.sysproxy.clear_if_approved();
-                    return;
                 }
-                if let Ok(mut guard) = self.state.lock() {
-                    record_sysproxy_apply_outcome(&mut guard, &res);
-                }
-            } else if let Ok(mut guard) = self.state.lock() {
-                guard.helper_needs_approval = false;
             }
-        } else if let Ok(mut guard) = self.state.lock() {
+        } else if let Ok(mut guard) = self.state.lock()
+            && guard.config.enabled
+            && guard.config.uses_system_proxy()
+        {
             guard.helper_needs_approval = true;
         }
     }

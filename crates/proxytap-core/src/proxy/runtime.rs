@@ -31,7 +31,7 @@ const UPSTREAM_TLS_SESSION_TTL: Duration = Duration::from_secs(300);
 
 /// Controls how non-transparent connections (macOS System Proxy or manually configured
 /// `http_proxy=http://127.0.0.1:<port>`) dial upstream, completely independent of MITM state.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum LocalRoutePolicy {
     /// Route all non-LAN/non-loopback traffic upstream via Shadowsocks (Global mode).
     #[default]
@@ -361,7 +361,9 @@ impl MitmRuntime {
     }
 
     pub fn set_ca_trusted(&self, trusted: bool) {
-        self.ca_trusted.store(trusted, Ordering::Release);
+        if self.ca_trusted.swap(trusted, Ordering::AcqRel) == trusted {
+            return;
+        }
         self.upstream_session_store.clear();
         self.bump_policy_epoch();
     }
@@ -372,6 +374,9 @@ impl MitmRuntime {
 
     pub fn update_config(&self, config: MitmConfig) {
         if let Ok(mut guard) = self.config.write() {
+            if *guard == config {
+                return;
+            }
             *guard = config;
         }
         self.upstream_session_store.clear();
@@ -380,6 +385,9 @@ impl MitmRuntime {
 
     pub fn update_route_policy(&self, policy: LocalRoutePolicy) {
         if let Ok(mut guard) = self.route_policy.write() {
+            if *guard == policy {
+                return;
+            }
             *guard = policy;
         }
         self.upstream_session_store.clear();
@@ -724,6 +732,29 @@ mod tests {
     use rustls::{HandshakeKind, RootCertStore};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+    #[test]
+    fn unchanged_trust_keeps_sessions_and_policy_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = MitmRuntime::new(
+            Arc::new(MitmCaManager::new(dir.path().into())),
+            Default::default(),
+            "test".into(),
+        );
+        let name = ServerName::try_from("session.example.org").unwrap();
+        rt.upstream_session_store
+            .set_kx_hint(name.clone(), NamedGroup::X25519);
+        let epoch = rt.policy_epoch();
+        rt.set_ca_trusted(true);
+        assert_eq!(rt.policy_epoch(), epoch);
+        assert_eq!(
+            rt.upstream_session_store.kx_hint(&name),
+            Some(NamedGroup::X25519)
+        );
+        rt.set_ca_trusted(false);
+        assert!(rt.policy_epoch() > epoch);
+        assert!(rt.upstream_session_store.kx_hint(&name).is_none());
+    }
 
     #[cfg(target_os = "macos")]
     #[tokio::test]

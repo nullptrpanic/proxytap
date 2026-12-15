@@ -1063,11 +1063,8 @@ impl PrefsView {
                                             .checked(ur.enabled)
                                             .on_click(cx.listener(
                                                 move |this, checked: &bool, _window, cx| {
-                                                    if let Some(r) = this.selected_mitm_rule_mut()
-                                                        && let Some(u) = r
-                                                            .url_rules
-                                                            .iter_mut()
-                                                            .find(|x| x.id == uid_cb)
+                                                    if let Some(u) =
+                                                        this.selected_mitm_url_mut(&uid_cb)
                                                     {
                                                         u.enabled = *checked;
                                                         cx.notify();
@@ -1086,10 +1083,7 @@ impl PrefsView {
                                     .items_center()
                                     .gap_1p5()
                                     .on_click(cx.listener(move |this, _, _window, cx| {
-                                        if let Some(r) = this.selected_mitm_rule_mut()
-                                            && let Some(u) =
-                                                r.url_rules.iter_mut().find(|x| x.id == uid_toggle)
-                                        {
+                                        if let Some(u) = this.selected_mitm_url_mut(&uid_toggle) {
                                             u.expanded = !u.expanded;
                                             cx.notify();
                                         }
@@ -1275,12 +1269,8 @@ impl PrefsView {
                                                 .hover(move |s| s.bg(pill_col))
                                                 .on_click(move |_, window, cx| {
                                                     prefs_h.update(cx, |this, cx| {
-                                                        if let Some(r) =
-                                                            this.selected_mitm_rule_mut()
-                                                            && let Some(u) = r
-                                                                .url_rules
-                                                                .iter_mut()
-                                                                .find(|x| x.id == uid_s)
+                                                        if let Some(u) =
+                                                            this.selected_mitm_url_mut(&uid_s)
                                                         {
                                                             u.scheme = sch;
                                                             cx.notify();
@@ -1446,12 +1436,8 @@ impl PrefsView {
                                                 })
                                                 .on_click(cx.listener(
                                                     move |this, _, _window, cx| {
-                                                        if let Some(r) =
-                                                            this.selected_mitm_rule_mut()
-                                                            && let Some(u) = r
-                                                                .url_rules
-                                                                .iter_mut()
-                                                                .find(|x| x.id == uid_act_rw)
+                                                        if let Some(u) =
+                                                            this.selected_mitm_url_mut(&uid_act_rw)
                                                         {
                                                             u.action = UrlRuleAction::Rewrite;
                                                             u.stop_after_match = false;
@@ -1490,12 +1476,8 @@ impl PrefsView {
                                                 })
                                                 .on_click(cx.listener(
                                                     move |this, _, _window, cx| {
-                                                        if let Some(r) =
-                                                            this.selected_mitm_rule_mut()
-                                                            && let Some(u) = r
-                                                                .url_rules
-                                                                .iter_mut()
-                                                                .find(|x| x.id == uid_act_ret)
+                                                        if let Some(u) =
+                                                            this.selected_mitm_url_mut(&uid_act_ret)
                                                         {
                                                             u.action = UrlRuleAction::Rewrite;
                                                             u.stop_after_match = true;
@@ -1534,12 +1516,8 @@ impl PrefsView {
                                                 })
                                                 .on_click(cx.listener(
                                                     move |this, _, _window, cx| {
-                                                        if let Some(r) =
-                                                            this.selected_mitm_rule_mut()
-                                                            && let Some(u) = r
-                                                                .url_rules
-                                                                .iter_mut()
-                                                                .find(|x| x.id == uid_act_blk)
+                                                        if let Some(u) =
+                                                            this.selected_mitm_url_mut(&uid_act_blk)
                                                         {
                                                             u.action = UrlRuleAction::Block;
                                                             u.stop_after_match = false;
@@ -1664,9 +1642,7 @@ impl PrefsView {
                                 theme.muted_foreground
                             })
                             .on_click(cx.listener(move |this, _, _window, cx| {
-                                if let Some(r) = this.selected_mitm_rule_mut()
-                                    && let Some(u) = r.url_rules.iter_mut().find(|x| x.id == uid)
-                                {
+                                if let Some(u) = this.selected_mitm_url_mut(&uid) {
                                     u.active_tab = tab;
                                     cx.notify();
                                 }
@@ -1865,11 +1841,8 @@ impl PrefsView {
                                             .checked(act.enabled)
                                             .on_click(cx.listener(
                                                 move |this, checked: &bool, _window, cx| {
-                                                    if let Some(r) = this.selected_mitm_rule_mut()
-                                                        && let Some(u) = r
-                                                            .url_rules
-                                                            .iter_mut()
-                                                            .find(|x| x.id == uid_cb)
+                                                    if let Some(u) =
+                                                        this.selected_mitm_url_mut(&uid_cb)
                                                         && let Some(a) = u
                                                             .header_rewrites
                                                             .iter_mut()
@@ -2187,11 +2160,8 @@ impl PrefsView {
                                             .checked(act.enabled)
                                             .on_click(cx.listener(
                                                 move |this, checked: &bool, _window, cx| {
-                                                    if let Some(r) = this.selected_mitm_rule_mut()
-                                                        && let Some(u) = r
-                                                            .url_rules
-                                                            .iter_mut()
-                                                            .find(|x| x.id == uid_cb)
+                                                    if let Some(u) =
+                                                        this.selected_mitm_url_mut(&uid_cb)
                                                         && let Some(a) = u
                                                             .json_rewrites
                                                             .iter_mut()
@@ -2478,8 +2448,7 @@ impl PrefsView {
         cx: &mut Context<Self>,
     ) {
         let lang = self.language;
-        if let Some(rule) = self.selected_mitm_rule_mut()
-            && let Some(ur) = rule.url_rules.iter_mut().find(|u| u.id == url_rule_id)
+        if let Some(ur) = self.selected_mitm_url_mut(url_rule_id)
             && let Some(act) = ur.header_rewrites.iter_mut().find(|a| a.id == action_id)
         {
             act.op = op;
@@ -2505,8 +2474,7 @@ impl PrefsView {
         cx: &mut Context<Self>,
     ) {
         let lang = self.language;
-        if let Some(rule) = self.selected_mitm_rule_mut()
-            && let Some(ur) = rule.url_rules.iter_mut().find(|u| u.id == url_rule_id)
+        if let Some(ur) = self.selected_mitm_url_mut(url_rule_id)
             && let Some(act) = ur.json_rewrites.iter_mut().find(|a| a.id == action_id)
         {
             act.op = op;

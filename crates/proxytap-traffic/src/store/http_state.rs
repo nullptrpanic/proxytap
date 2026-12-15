@@ -16,7 +16,6 @@ impl TrafficStore {
         &mut self,
         conn_id: u64,
         ended_at_ms: i64,
-        mark_truncated_if_mid_body: bool,
         conn_error: Option<&str>,
     ) {
         for ex in self.http_exchanges.values_mut() {
@@ -31,7 +30,7 @@ impl TrafficStore {
                         cap_retained_string(err.to_string(), MAX_RETAINED_ERROR_BYTES);
                     ex.error = Some(capped);
                 }
-                if mark_truncated_if_mid_body && ex.status.is_some() {
+                if ex.status.is_some() {
                     ex.response_body_truncated = true;
                 }
             }

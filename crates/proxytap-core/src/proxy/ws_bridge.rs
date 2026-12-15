@@ -1,5 +1,5 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
@@ -12,14 +12,15 @@ use tokio_util::sync::CancellationToken;
 
 use crate::traffic_tap::ConnTelemetryGuard;
 
+use super::exchange::Exchange;
 use super::telemetry_body::LiveAuthGate;
 
 const WS_HALF_CLOSE_GRACE: Duration = Duration::from_secs(15);
 
-pub async fn bridge_upgraded_websocket(
+pub(super) async fn bridge_upgraded_websocket(
     client_upgrade: hyper::upgrade::OnUpgrade,
     upstream_upgrade: hyper::upgrade::OnUpgrade,
-    telemetry: Option<(u64, u64, TrafficReporter)>,
+    exchange: Exchange,
     conn_guard: Option<Arc<ConnTelemetryGuard>>,
     is_websocket: bool,
     conn_cancel: CancellationToken,
@@ -36,20 +37,7 @@ pub async fn bridge_upgraded_websocket(
         },
     };
     let Some((client_io, upstream_io)) = upgraded else {
-        if let Some((conn_id, exchange_id, reporter)) = telemetry {
-            reporter.emit_lifecycle(TrafficEvent::HttpDirectAction {
-                conn_id,
-                action: HttpAction::ResponseFinished {
-                    exchange_id,
-                    timestamp_ms: now_unix_ms(),
-                    sse_events: Vec::new(),
-                    sse_truncated: false,
-                    aborted: true,
-                    error: Some("WebSocket upgrade failed or cancelled".to_string()),
-                },
-                rewrite: None,
-            });
-        }
+        // Drop finalizes an unsuccessful handoff, including an aborted task.
         return;
     };
 
@@ -58,7 +46,7 @@ pub async fn bridge_upgraded_websocket(
     bridge_upgraded_streams_with_grace(
         client,
         upstream,
-        telemetry,
+        exchange,
         is_websocket,
         conn_cancel,
         WS_HALF_CLOSE_GRACE,
@@ -67,10 +55,10 @@ pub async fn bridge_upgraded_websocket(
     .await;
 }
 
-pub(crate) async fn bridge_upgraded_streams_with_grace<C, U>(
+pub(super) async fn bridge_upgraded_streams_with_grace<C, U>(
     client: C,
     upstream: U,
-    telemetry: Option<(u64, u64, TrafficReporter)>,
+    exchange: Exchange,
     is_websocket: bool,
     conn_cancel: CancellationToken,
     half_close_grace: Duration,
@@ -79,155 +67,108 @@ pub(crate) async fn bridge_upgraded_streams_with_grace<C, U>(
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     U: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut cr, mut cw) = tokio::io::split(client);
-    let (mut ur, mut uw) = tokio::io::split(upstream);
-    let ws_telemetry = telemetry
-        .as_ref()
-        .filter(|_| is_websocket)
-        .map(|(cid, eid, rep)| (*cid, *eid, rep.clone()));
-    let decoder = ws_telemetry
-        .as_ref()
-        .map(|_| Arc::new(std::sync::Mutex::new(WebSocketDecoder::default())));
-    let ws_gap = Arc::new(AtomicBool::new(false));
-
-    let dec_c2s = decoder.clone();
-    let tel_c2s = ws_telemetry.clone();
-    let gap_c2s = Arc::clone(&ws_gap);
-    let auth_c2s = auth_gate.clone();
-    let c2s = async move {
-        let mut buf = [0u8; 8192];
-        let mut capture_gap = false;
-        loop {
-            let n = cr.read(&mut buf).await?;
-            if n == 0 {
-                let _ = uw.shutdown().await;
-                break;
-            }
-            if !capture_gap
-                && let (Some((conn_id, exchange_id, rep_c2s)), Some(dec_c2s)) =
-                    (tel_c2s.as_ref(), dec_c2s.as_ref())
-            {
-                let auth_ok = auth_c2s.as_ref().is_none_or(|g| g.is_authorized());
-                if !rep_c2s.is_recording() || !auth_ok {
-                    // Recording paused or HTTPS MITM revoked mid-session: stop capturing frames
-                    // immediately so no unauthorized plaintext is recorded and framing never desyncs.
-                    capture_gap = true;
-                    gap_c2s.store(true, Ordering::Release);
-                } else if let Ok(mut d) = dec_c2s.lock() {
-                    let frames = d.feed(
-                        Direction::Outbound,
-                        &buf[..n],
-                        now_unix_ms(),
-                        MAX_WS_FRAME_PAYLOAD,
-                    );
-                    if !frames.is_empty()
-                        && !rep_c2s.try_emit(TrafficEvent::HttpDirectAction {
-                            conn_id: *conn_id,
-                            action: HttpAction::WsFrames {
-                                exchange_id: *exchange_id,
-                                frames,
-                            },
-                            rewrite: None,
-                        })
-                    {
-                        capture_gap = true;
-                        gap_c2s.store(true, Ordering::Release);
-                    }
-                }
-            }
-            uw.write_all(&buf[..n]).await?;
-        }
-        Ok::<_, std::io::Error>(())
-    };
-
-    let dec_s2c = decoder;
-    let tel_s2c = ws_telemetry;
-    let gap_s2c = Arc::clone(&ws_gap);
-    let auth_s2c = auth_gate;
-    let s2c = async move {
-        let mut buf = [0u8; 8192];
-        let mut capture_gap = false;
-        loop {
-            let n = ur.read(&mut buf).await?;
-            if n == 0 {
-                let _ = cw.shutdown().await;
-                break;
-            }
-            if !capture_gap
-                && let (Some((conn_id, exchange_id, rep_s2c)), Some(dec_s2c)) =
-                    (tel_s2c.as_ref(), dec_s2c.as_ref())
-            {
-                let auth_ok = auth_s2c.as_ref().is_none_or(|g| g.is_authorized());
-                if !rep_s2c.is_recording() || !auth_ok {
-                    capture_gap = true;
-                    gap_s2c.store(true, Ordering::Release);
-                } else if let Ok(mut d) = dec_s2c.lock() {
-                    let frames = d.feed(
-                        Direction::Inbound,
-                        &buf[..n],
-                        now_unix_ms(),
-                        MAX_WS_FRAME_PAYLOAD,
-                    );
-                    if !frames.is_empty()
-                        && !rep_s2c.try_emit(TrafficEvent::HttpDirectAction {
-                            conn_id: *conn_id,
-                            action: HttpAction::WsFrames {
-                                exchange_id: *exchange_id,
-                                frames,
-                            },
-                            rewrite: None,
-                        })
-                    {
-                        capture_gap = true;
-                        gap_s2c.store(true, Ordering::Release);
-                    }
-                }
-            }
-            cw.write_all(&buf[..n]).await?;
-        }
-        Ok::<_, std::io::Error>(())
-    };
-
-    tokio::pin!(c2s);
-    tokio::pin!(s2c);
-
-    // Apply bounded half-close reaping uniformly across ALL upgraded bridges (including when
-    // recording is paused / `telemetry == None` or for non-WS 101 upgrades) so a half-closed
-    // socket with a silent peer never leaks tasks or FDs.
-    let aborted = tokio::select! {
-        _ = conn_cancel.cancelled() => true,
-        r1 = &mut c2s => match r1 {
-            Ok(()) => tokio::select! {
-                _ = conn_cancel.cancelled() => true,
-                drain = tokio::time::timeout(half_close_grace, &mut s2c) => {
-                    !matches!(drain, Ok(Ok(())))
-                }
-            },
-            Err(_) => true,
-        },
-        r2 = &mut s2c => match r2 {
-            Ok(()) => tokio::select! {
-                _ = conn_cancel.cancelled() => true,
-                drain = tokio::time::timeout(half_close_grace, &mut c2s) => {
-                    !matches!(drain, Ok(Ok(())))
-                }
-            },
-            Err(_) => true,
-        },
-    };
-
-    if let Some((conn_id, exchange_id, reporter)) = telemetry {
-        reporter.emit_lifecycle(TrafficEvent::HttpDirectAction {
+    let (cr, cw) = tokio::io::split(client);
+    let (ur, uw) = tokio::io::split(upstream);
+    let capture = exchange.upgrade_telemetry().filter(|_| is_websocket).map(
+        |(conn_id, exchange_id, reporter)| WsCapture {
             conn_id,
-            action: HttpAction::ResponseFinished {
-                exchange_id,
-                timestamp_ms: now_unix_ms(),
-                sse_events: Vec::new(),
-                sse_truncated: false,
-                aborted: aborted || ws_gap.load(Ordering::Acquire),
-                error: aborted.then(|| "upgraded tunnel closed abnormally".to_string()),
+            exchange_id,
+            reporter,
+            auth: auth_gate.as_deref(),
+            decoder: Mutex::default(),
+            gap: AtomicBool::new(false),
+        },
+    );
+
+    let aborted = {
+        let c2s = relay_direction(cr, uw, Direction::Outbound, capture.as_ref());
+        let s2c = relay_direction(ur, cw, Direction::Inbound, capture.as_ref());
+        tokio::pin!(c2s);
+        tokio::pin!(s2c);
+
+        // Apply bounded half-close reaping uniformly across ALL upgraded bridges (including when
+        // recording is paused or for non-WS 101 upgrades) so a half-closed
+        // socket with a silent peer never leaks tasks or FDs.
+        tokio::select! {
+            _ = conn_cancel.cancelled() => true,
+            r1 = &mut c2s => match r1 {
+                Ok(()) => tokio::select! {
+                    _ = conn_cancel.cancelled() => true,
+                    drain = tokio::time::timeout(half_close_grace, &mut s2c) => {
+                        !matches!(drain, Ok(Ok(())))
+                    }
+                },
+                Err(_) => true,
             },
-            rewrite: None,
-        });
+            r2 = &mut s2c => match r2 {
+                Ok(()) => tokio::select! {
+                    _ = conn_cancel.cancelled() => true,
+                    drain = tokio::time::timeout(half_close_grace, &mut c2s) => {
+                        !matches!(drain, Ok(Ok(())))
+                    }
+                },
+                Err(_) => true,
+            },
+        }
+    };
+
+    let gap = capture
+        .as_ref()
+        .is_some_and(|c| c.gap.load(Ordering::Acquire));
+    exchange.finish_upgrade(aborted, gap);
+}
+
+// Both directions share frame sequence numbers but lose framing independently.
+struct WsCapture<'a> {
+    conn_id: u64,
+    exchange_id: u64,
+    reporter: &'a TrafficReporter,
+    auth: Option<&'a LiveAuthGate>,
+    decoder: Mutex<WebSocketDecoder>,
+    gap: AtomicBool,
+}
+
+impl WsCapture<'_> {
+    fn record(&self, direction: Direction, bytes: &[u8]) -> bool {
+        if !self.reporter.is_recording() || self.auth.is_some_and(|g| !g.is_authorized()) {
+            return false;
+        }
+        let Ok(mut decoder) = self.decoder.lock() else {
+            return false;
+        };
+        let frames = decoder.feed(direction, bytes, now_unix_ms(), MAX_WS_FRAME_PAYLOAD);
+        frames.is_empty()
+            || self.reporter.try_emit(TrafficEvent::HttpDirectAction {
+                conn_id: self.conn_id,
+                action: HttpAction::WsFrames {
+                    exchange_id: self.exchange_id,
+                    frames,
+                },
+                rewrite: None,
+            })
+    }
+}
+
+async fn relay_direction(
+    mut reader: impl AsyncRead + Unpin,
+    mut writer: impl AsyncWrite + Unpin,
+    direction: Direction,
+    mut capture: Option<&WsCapture<'_>>,
+) -> std::io::Result<()> {
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            let _ = writer.shutdown().await;
+            return Ok(());
+        }
+        if let Some(ws) = capture
+            && !ws.record(direction, &buf[..n])
+        {
+            // Never resume mid-frame after a pause, authorization change or queue drop.
+            ws.gap.store(true, Ordering::Release);
+            capture = None;
+        }
+        writer.write_all(&buf[..n]).await?;
     }
 }

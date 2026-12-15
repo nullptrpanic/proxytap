@@ -400,10 +400,8 @@ impl TrafficView {
             )
             .child(self.render_selectable_editor(
                 sel_title,
-                t!(lang, "traffic.tcp.copy_content").to_string(),
                 sel_copy,
                 t!(lang, "traffic.toast.copied_ws_frame").to_string(),
-                None,
                 theme,
                 cx,
             ))

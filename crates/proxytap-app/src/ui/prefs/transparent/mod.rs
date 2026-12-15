@@ -26,11 +26,10 @@ use super::super::tag_input::{
     model_tokens_from_chips, port_token_error_detail,
 };
 use super::super::theme::{
-    section_card_bg, segmented_active_bg, segmented_track_bg, soft_border, soft_pill_bg,
-    success_color, warning_color,
+    section_card_bg, soft_border, soft_pill_bg, success_color, warning_color,
 };
 use super::super::tooltip::HoverTooltipExt;
-use super::widgets::count_chip;
+use super::widgets::{count_chip, subtab_button, subtab_track};
 use super::{PrefsTab, PrefsView, subscribe_port_tag_input, subscribe_tag_input};
 
 pub const BUILTIN_SERVER_ID: &str = "local";
@@ -1182,40 +1181,9 @@ impl PrefsView {
                     .justify_between()
                     .gap_3()
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_0p5()
-                            .p_0p5()
-                            .rounded(px(8.))
-                            .bg(segmented_track_bg(is_dark))
+                        subtab_track(is_dark)
                             .child(
-                                div()
-                                    .id("tp-subtab-rules")
-                                    .cursor_pointer()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded(px(6.))
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .text_xs()
-                                    .font_weight(if is_rules {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .bg(if is_rules {
-                                        segmented_active_bg(is_dark)
-                                    } else {
-                                        gpui_kit::transparent_black()
-                                    })
-                                    .when(is_rules, |el| el.shadow_xs())
-                                    .text_color(if is_rules {
-                                        theme.foreground
-                                    } else {
-                                        theme.muted_foreground
-                                    })
+                                subtab_button("tp-subtab-rules", is_rules, theme)
                                     .on_click(cx.listener(|this, _, _window, cx| {
                                         this.flush_selected_server_inputs(cx);
                                         this.tp.sub_tab = TransparentSubTab::Rules;
@@ -1225,32 +1193,7 @@ impl PrefsView {
                                     .child(count_chip(rules_total, is_dark, theme)),
                             )
                             .child(
-                                div()
-                                    .id("tp-subtab-servers")
-                                    .cursor_pointer()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded(px(6.))
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .text_xs()
-                                    .font_weight(if !is_rules {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .bg(if !is_rules {
-                                        segmented_active_bg(is_dark)
-                                    } else {
-                                        gpui_kit::transparent_black()
-                                    })
-                                    .when(!is_rules, |el| el.shadow_xs())
-                                    .text_color(if !is_rules {
-                                        theme.foreground
-                                    } else {
-                                        theme.muted_foreground
-                                    })
+                                subtab_button("tp-subtab-servers", !is_rules, theme)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.flush_selected_rule_inputs(window, cx);
                                         this.tp.sub_tab = TransparentSubTab::Servers;

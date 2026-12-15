@@ -10,24 +10,25 @@ use hyper::{Request, StatusCode, Uri};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use proxytap_logger::{LoggerEntry, debug, warn};
 use proxytap_mitm::{BlockedConnectMatch, is_valid_header_name_token};
-use proxytap_traffic::{HttpKind, TrafficReporter, now_unix_ms};
+use proxytap_traffic::{HttpKind, TrafficReporter};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::{Mutex, Notify, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::traffic_tap::ConnTelemetryGuard;
 
-use super::body_rewrite::{MAX_JSON_REWRITE_BODY_BYTES, maybe_rewrite_json_body};
+use super::body_rewrite::{
+    BodyRewriteResult, MAX_JSON_REWRITE_BODY_BYTES, maybe_rewrite_json_body,
+};
+use super::exchange::{Exchange, RequestTarget};
 use super::runtime::MitmRuntime;
 use super::telemetry_body::{
-    ExchangeFinishGuard, LiveAuthGate, MAX_HTTP1_HEADER_BUF_SIZE, MAX_HTTP1_HEADERS, ProxyBody,
-    RelayServiceError, TelemetryBody, apply_header_rewrites, build_host_flow_context,
-    classify_response_kind, emit_blocked_request_action, emit_request_started_action,
-    emit_response_started_action, empty_status_response, estimate_header_bytes,
-    estimate_header_pair_bytes, has_content_encoding, headers_to_pairs,
-    host_from_header_or_default, is_blocked_service_error, is_upgrade_request,
-    response_signals_connection_close, strip_hop_by_hop_headers_preserving_upgrade,
-    strip_http2_forbidden_headers,
+    LiveAuthGate, MAX_HTTP1_HEADER_BUF_SIZE, MAX_HTTP1_HEADERS, ProxyBody, RelayServiceError,
+    apply_header_rewrites, build_host_flow_context, classify_response_kind,
+    emit_blocked_request_action, empty_status_response, estimate_header_bytes,
+    estimate_header_pair_bytes, headers_to_pairs, host_from_header_or_default,
+    is_blocked_service_error, is_upgrade_request, response_signals_connection_close,
+    strip_hop_by_hop_headers_preserving_upgrade, strip_http2_forbidden_headers,
 };
 use super::ws_bridge::bridge_upgraded_websocket;
 
@@ -537,9 +538,9 @@ where
                 strip_hop_by_hop_headers_preserving_upgrade(req.headers_mut(), is_upgrade);
 
                 let (mut req_parts, req_incoming) = req.into_parts();
-                let (req_body_stream, req_body_changes, req_body_skip_reason) =
+                let req_body =
                     if https_authorized && !is_upgrade && plan.has_request_json_rewrites() {
-                        let rw = maybe_rewrite_json_body(
+                        maybe_rewrite_json_body(
                             &mut req_parts.headers,
                             req_incoming,
                             &plan.request_json_ops,
@@ -548,10 +549,9 @@ where
                             false,
                             auth_gate.as_deref(),
                         )
-                        .await;
-                        (rw.body, rw.records, rw.skip_reason)
+                        .await
                     } else {
-                        (req_incoming.boxed(), Vec::new(), None)
+                        BodyRewriteResult::passthrough(req_incoming.boxed(), None)
                     };
 
                 // Re-check authorization after awaiting request body so mid-body revocation
@@ -569,54 +569,21 @@ where
                 };
 
                 let exchange_id = next_ex_id.fetch_add(1, Ordering::Relaxed);
-                let started_at_ms = now_unix_ms();
-
-                let recorded_started = if req_still_authorized
-                    && telemetry.as_ref().is_some_and(|(_, r)| r.is_recording())
-                {
-                    emit_request_started_action(
-                        telemetry.as_ref(),
-                        exchange_id,
-                        req_method.as_str(),
+                let (mut exchange, req_body_stream) = Exchange::begin(
+                    telemetry.as_ref().filter(|_| req_still_authorized),
+                    exchange_id,
+                    &req_parts,
+                    RequestTarget {
                         scheme,
-                        &req_host,
-                        req_port,
-                        origin_path,
-                        "HTTP/1.1",
-                        headers_to_pairs(&req_parts.headers),
-                        estimate_header_bytes(&req_parts.headers),
-                        started_at_ms,
-                        plan.matched_rule_name.clone(),
-                        plan.matched_url_rule_pattern.clone(),
-                        req_changes,
-                        req_body_changes,
-                        req_body_skip_reason,
-                    )
-                } else {
-                    false
-                };
-
-                let mut finish_guard = if recorded_started {
-                    telemetry
-                        .as_ref()
-                        .map(|(cid, rep)| ExchangeFinishGuard::new(*cid, exchange_id, rep.clone()))
-                } else {
-                    None
-                };
-
-                let body_gap = Arc::new(AtomicBool::new(false));
-                let out_req_body = match telemetry.as_ref() {
-                    Some((conn_id, reporter)) => TelemetryBody::request(
-                        req_body_stream,
-                        *conn_id,
-                        exchange_id,
-                        reporter.clone(),
-                        recorded_started,
-                        Arc::clone(&body_gap),
-                        auth_gate.clone(),
-                    ),
-                    None => req_body_stream,
-                };
+                        host: &req_host,
+                        port: req_port,
+                        path: origin_path,
+                    },
+                    &plan,
+                    req_changes,
+                    req_body,
+                );
+                let out_req_body = exchange.wrap_request(req_body_stream, auth_gate.clone());
                 let out_req = Request::from_parts(req_parts, out_req_body);
 
                 let resp_res = {
@@ -636,9 +603,7 @@ where
                             .with_entry("error", err.clone());
                         warn!(entry = entry, "MITM HTTP/1.1 upstream request failed (502)");
                         let _ = upstream_closed_tx.send(true);
-                        if let Some(g) = finish_guard.take() {
-                            g.finish_with_status_and_error(502, "Bad Gateway", "HTTP/1.1", err);
-                        }
+                        exchange.bad_gateway(err);
                         let mut bad_gw = empty_status_response(StatusCode::BAD_GATEWAY);
                         bad_gw
                             .headers_mut()
@@ -663,27 +628,25 @@ where
 
                 let kind = classify_response_kind(resp.status(), resp.headers());
                 let (mut resp_parts, resp_incoming) = resp.into_parts();
-                let (resp_body_stream, resp_body_changes, resp_body_skip_reason) =
-                    if still_authorized_before_resp
-                        && !is_101
-                        && kind != HttpKind::Sse
-                        && req_method != hyper::Method::HEAD
-                        && plan.has_response_json_rewrites()
-                    {
-                        let rw = maybe_rewrite_json_body(
-                            &mut resp_parts.headers,
-                            resp_incoming,
-                            &plan.response_json_ops,
-                            MAX_JSON_REWRITE_BODY_BYTES,
-                            Some(resp_parts.status),
-                            false,
-                            auth_gate.as_deref(),
-                        )
-                        .await;
-                        (rw.body, rw.records, rw.skip_reason)
-                    } else {
-                        (resp_incoming.boxed(), Vec::new(), None)
-                    };
+                let resp_body = if still_authorized_before_resp
+                    && !is_101
+                    && kind != HttpKind::Sse
+                    && req_method != hyper::Method::HEAD
+                    && plan.has_response_json_rewrites()
+                {
+                    maybe_rewrite_json_body(
+                        &mut resp_parts.headers,
+                        resp_incoming,
+                        &plan.response_json_ops,
+                        MAX_JSON_REWRITE_BODY_BYTES,
+                        Some(resp_parts.status),
+                        false,
+                        auth_gate.as_deref(),
+                    )
+                    .await
+                } else {
+                    BodyRewriteResult::passthrough(resp_incoming.boxed(), None)
+                };
 
                 let still_authorized = still_authorized_before_resp
                     && auth_gate.as_ref().is_none_or(|g| g.is_authorized());
@@ -698,49 +661,20 @@ where
                         .insert(hyper::header::CONNECTION, HeaderValue::from_static("close"));
                     let _ = upstream_closed_tx.send(true);
                 }
-                let compressed = has_content_encoding(&resp_parts.headers);
-
-                let record_response = recorded_started && still_authorized;
-                if record_response {
-                    let proto = if kind == HttpKind::WebSocket {
-                        "WebSocket"
-                    } else {
-                        "HTTP/1.1"
-                    };
-                    emit_response_started_action(
-                        telemetry.as_ref(),
-                        exchange_id,
-                        resp_parts.status,
-                        proto,
-                        &resp_parts.headers,
-                        kind,
-                        plan.matched_rule_name.clone(),
-                        plan.matched_url_rule_pattern.clone(),
-                        resp_changes,
-                        resp_body_changes,
-                        resp_body_skip_reason,
-                    );
-                }
+                let resp_body_stream = exchange.response_started(
+                    &resp_parts,
+                    kind,
+                    &plan,
+                    resp_changes,
+                    resp_body,
+                    still_authorized,
+                );
 
                 if is_101 && let (Some(c_up), Some(u_up)) = (client_upgrade, upstream_upgrade) {
-                    if record_response {
-                        if let Some(g) = finish_guard.as_mut() {
-                            g.disarm();
-                        }
-                    } else {
-                        drop(finish_guard.take());
-                    }
-                    let ws_tel = if record_response {
-                        telemetry
-                            .as_ref()
-                            .map(|(cid, rep)| (*cid, exchange_id, rep.clone()))
-                    } else {
-                        None
-                    };
                     tokio::spawn(bridge_upgraded_websocket(
                         c_up,
                         u_up,
-                        ws_tel,
+                        exchange,
                         conn_guard,
                         kind == HttpKind::WebSocket,
                         req_cancel,
@@ -749,28 +683,8 @@ where
                     return Ok(hyper::Response::from_parts(resp_parts, resp_body_stream));
                 }
 
-                if record_response {
-                    if let Some(g) = finish_guard.as_mut() {
-                        g.disarm();
-                    }
-                } else {
-                    drop(finish_guard.take());
-                }
-                let final_resp_body = match telemetry.as_ref() {
-                    Some((conn_id, reporter)) if record_response => TelemetryBody::response(
-                        resp_body_stream,
-                        *conn_id,
-                        exchange_id,
-                        reporter.clone(),
-                        started_at_ms,
-                        kind,
-                        compressed,
-                        true,
-                        body_gap,
-                        auth_gate,
-                    ),
-                    _ => resp_body_stream,
-                };
+                let final_resp_body =
+                    exchange.into_response(resp_body_stream, kind, &resp_parts.headers, auth_gate);
                 Ok(hyper::Response::from_parts(resp_parts, final_resp_body))
             }
         })
@@ -1100,22 +1014,20 @@ where
                 }
 
                 let (mut req_parts, req_incoming) = req.into_parts();
-                let (req_body_stream, req_body_changes, req_body_skip_reason) =
-                    if https_authorized && plan.has_request_json_rewrites() {
-                        let rw = maybe_rewrite_json_body(
-                            &mut req_parts.headers,
-                            req_incoming,
-                            &plan.request_json_ops,
-                            MAX_JSON_REWRITE_BODY_BYTES,
-                            None,
-                            true,
-                            auth_gate.as_deref(),
-                        )
-                        .await;
-                        (rw.body, rw.records, rw.skip_reason)
-                    } else {
-                        (req_incoming.boxed(), Vec::new(), None)
-                    };
+                let req_body = if https_authorized && plan.has_request_json_rewrites() {
+                    maybe_rewrite_json_body(
+                        &mut req_parts.headers,
+                        req_incoming,
+                        &plan.request_json_ops,
+                        MAX_JSON_REWRITE_BODY_BYTES,
+                        None,
+                        true,
+                        auth_gate.as_deref(),
+                    )
+                    .await
+                } else {
+                    BodyRewriteResult::passthrough(req_incoming.boxed(), None)
+                };
 
                 let req_still_authorized =
                     https_authorized && auth_gate.as_ref().is_none_or(|g| g.is_authorized());
@@ -1135,64 +1047,21 @@ where
                 };
 
                 let exchange_id = next_ex_id.fetch_add(1, Ordering::Relaxed);
-                let started_at_ms = now_unix_ms();
-
-                let recorded_started = if req_still_authorized
-                    && telemetry.as_ref().is_some_and(|(_, r)| r.is_recording())
-                {
-                    let mut pairs = Vec::with_capacity(req_parts.headers.len() + 1);
-                    if let Some(auth) = req_parts.uri.authority()
-                        && !req_parts.headers.contains_key(hyper::header::HOST)
-                    {
-                        pairs.push(("host".to_string(), auth.as_str().to_string()));
-                    }
-                    pairs.extend(headers_to_pairs(&req_parts.headers));
-                    let header_bytes = estimate_header_pair_bytes(&pairs);
-                    emit_request_started_action(
-                        telemetry.as_ref(),
-                        exchange_id,
-                        req_method.as_str(),
+                let (mut exchange, req_body_stream) = Exchange::begin(
+                    telemetry.as_ref().filter(|_| req_still_authorized),
+                    exchange_id,
+                    &req_parts,
+                    RequestTarget {
                         scheme,
-                        &req_host,
-                        req_port,
-                        origin_path,
-                        "HTTP/2",
-                        pairs,
-                        header_bytes,
-                        started_at_ms,
-                        plan.matched_rule_name.clone(),
-                        plan.matched_url_rule_pattern.clone(),
-                        req_changes,
-                        req_body_changes,
-                        req_body_skip_reason,
-                    )
-                } else {
-                    false
-                };
-
-                // Guarantees `ResponseFinished { aborted: true }` even if Hyper drops this service
-                // future upon an HTTP/2 `RST_STREAM` before upstream response headers arrive.
-                let mut finish_guard = if recorded_started {
-                    telemetry
-                        .as_ref()
-                        .map(|(cid, rep)| ExchangeFinishGuard::new(*cid, exchange_id, rep.clone()))
-                } else {
-                    None
-                };
-
-                let body_gap = Arc::new(AtomicBool::new(false));
-                let out_req_body = match telemetry.as_ref() {
-                    Some((conn_id, reporter)) => TelemetryBody::request(
-                        req_body_stream,
-                        *conn_id,
-                        exchange_id,
-                        reporter.clone(),
-                        recorded_started,
-                        Arc::clone(&body_gap),
-                        auth_gate.clone(),
-                    ),
-                    None => req_body_stream,
-                };
+                        host: &req_host,
+                        port: req_port,
+                        path: origin_path,
+                    },
+                    &plan,
+                    req_changes,
+                    req_body,
+                );
+                let out_req_body = exchange.wrap_request(req_body_stream, auth_gate.clone());
                 let out_req = Request::from_parts(req_parts, out_req_body);
 
                 let resp_res = if let Err(err) = sender.ready().await {
@@ -1214,9 +1083,7 @@ where
                         if sender.is_closed() {
                             let _ = upstream_closed_tx.send(true);
                         }
-                        if let Some(g) = finish_guard.take() {
-                            g.finish_with_status_and_error(502, "Bad Gateway", "HTTP/2", err);
-                        }
+                        exchange.bad_gateway(err);
                         return Ok::<_, RelayServiceError>(empty_status_response(
                             StatusCode::BAD_GATEWAY,
                         ));
@@ -1233,26 +1100,24 @@ where
 
                 let kind = classify_response_kind(resp.status(), resp.headers());
                 let (mut resp_parts, resp_incoming) = resp.into_parts();
-                let (resp_body_stream, resp_body_changes, resp_body_skip_reason) =
-                    if still_authorized_before_resp
-                        && kind != HttpKind::Sse
-                        && req_method != hyper::Method::HEAD
-                        && plan.has_response_json_rewrites()
-                    {
-                        let rw = maybe_rewrite_json_body(
-                            &mut resp_parts.headers,
-                            resp_incoming,
-                            &plan.response_json_ops,
-                            MAX_JSON_REWRITE_BODY_BYTES,
-                            Some(resp_parts.status),
-                            true,
-                            auth_gate.as_deref(),
-                        )
-                        .await;
-                        (rw.body, rw.records, rw.skip_reason)
-                    } else {
-                        (resp_incoming.boxed(), Vec::new(), None)
-                    };
+                let resp_body = if still_authorized_before_resp
+                    && kind != HttpKind::Sse
+                    && req_method != hyper::Method::HEAD
+                    && plan.has_response_json_rewrites()
+                {
+                    maybe_rewrite_json_body(
+                        &mut resp_parts.headers,
+                        resp_incoming,
+                        &plan.response_json_ops,
+                        MAX_JSON_REWRITE_BODY_BYTES,
+                        Some(resp_parts.status),
+                        true,
+                        auth_gate.as_deref(),
+                    )
+                    .await
+                } else {
+                    BodyRewriteResult::passthrough(resp_incoming.boxed(), None)
+                };
 
                 let still_authorized = still_authorized_before_resp
                     && auth_gate.as_ref().is_none_or(|g| g.is_authorized());
@@ -1264,47 +1129,17 @@ where
                 } else {
                     Vec::new()
                 };
-                let compressed = has_content_encoding(&resp_parts.headers);
+                let resp_body_stream = exchange.response_started(
+                    &resp_parts,
+                    kind,
+                    &plan,
+                    resp_changes,
+                    resp_body,
+                    still_authorized,
+                );
 
-                let record_response = recorded_started && still_authorized;
-                if record_response {
-                    emit_response_started_action(
-                        telemetry.as_ref(),
-                        exchange_id,
-                        resp_parts.status,
-                        "HTTP/2",
-                        &resp_parts.headers,
-                        kind,
-                        plan.matched_rule_name.clone(),
-                        plan.matched_url_rule_pattern.clone(),
-                        resp_changes,
-                        resp_body_changes,
-                        resp_body_skip_reason,
-                    );
-                }
-
-                if record_response {
-                    if let Some(g) = finish_guard.as_mut() {
-                        g.disarm();
-                    }
-                } else {
-                    drop(finish_guard.take());
-                }
-                let final_resp_body = match telemetry.as_ref() {
-                    Some((conn_id, reporter)) if record_response => TelemetryBody::response(
-                        resp_body_stream,
-                        *conn_id,
-                        exchange_id,
-                        reporter.clone(),
-                        started_at_ms,
-                        kind,
-                        compressed,
-                        true,
-                        body_gap,
-                        auth_gate,
-                    ),
-                    _ => resp_body_stream,
-                };
+                let final_resp_body =
+                    exchange.into_response(resp_body_stream, kind, &resp_parts.headers, auth_gate);
                 Ok(hyper::Response::from_parts(resp_parts, final_resp_body))
             }
         })

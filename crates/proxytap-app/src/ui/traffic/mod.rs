@@ -1,5 +1,6 @@
 mod http_inspector;
 mod kv_panel;
+mod query;
 mod sse_pane;
 mod tables;
 mod tcp_inspector;
@@ -24,9 +25,8 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use proxytap_i18n::{t, tf};
 use proxytap_traffic::{
-    Direction, HttpExchangeSnapshot, HttpExchangeSummary, HttpKind, TcpConnectionSnapshot,
-    TcpGroupSnapshot, TcpProtocol, TrafficHub, TrafficSnapshot, export_traffic_to_zip_file,
-    now_unix_ms,
+    Direction, HttpExchangeSnapshot, HttpExchangeSummary, HttpKind, TcpGroupSnapshot, TrafficHub,
+    TrafficSnapshot, export_traffic_to_zip_file, now_unix_ms,
 };
 use proxytap_tray::AppLanguage;
 
@@ -205,9 +205,7 @@ pub(super) fn resolve_http_selection(
     selected_http_detail: Option<&Arc<HttpExchangeSnapshot>>,
     exchanges: &[HttpExchangeSummary],
 ) -> Option<ResolvedHttpSelection> {
-    let summary = selected_http_id
-        .and_then(|id| exchanges.iter().find(|e| e.id == id))
-        .or_else(|| exchanges.first())?;
+    let summary = query::selected_http(exchanges, selected_http_id)?;
     if let Some(detail) = selected_http_detail.filter(|d| d.id == summary.id) {
         Some(ResolvedHttpSelection::Full(Arc::clone(detail)))
     } else {
@@ -1109,214 +1107,17 @@ impl TrafficView {
         cx.notify();
     }
 
-    fn filtered_tcp_groups(&self, query: &str) -> Vec<TcpGroupSnapshot> {
-        let q = query.trim().to_ascii_lowercase();
-        let mut out = Vec::new();
-        for g in &self.snapshot.tcp_groups {
-            // Symmetric cross-filter when jumping from HTTP `↗ TCP #id`.
-            let candidate = if let Some(cid) = self.tcp_conn_filter {
-                let matching: Vec<_> = g
-                    .connections
-                    .iter()
-                    .filter(|c| {
-                        c.conn_id == cid
-                            && (self.tcp_filter != TcpFilter::Errors || c.error.is_some())
-                    })
-                    .cloned()
-                    .collect();
-                if matching.is_empty() {
-                    continue;
-                }
-                let active_count = matching.iter().filter(|c| c.active).count();
-                let error_count = matching.iter().filter(|c| c.error.is_some()).count();
-                let total_sent_bytes = matching.iter().map(|c| c.sent_bytes).sum();
-                let total_recv_bytes = matching.iter().map(|c| c.recv_bytes).sum();
-                let mut domains = Vec::new();
-                for c in &matching {
-                    let dom = c.tls.as_ref().and_then(|t| t.sni.as_deref()).or_else(|| {
-                        (!c.dest_host.is_empty() && c.dest_host != g.group_addr)
-                            .then_some(c.dest_host.as_str())
-                    });
-                    if let Some(d) = dom
-                        && !domains.iter().any(|existing| existing == d)
-                    {
-                        domains.push(d.to_string());
-                    }
-                }
-                TcpGroupSnapshot {
-                    group_key: g.group_key.clone(),
-                    group_addr: g.group_addr.clone(),
-                    dest_port: g.dest_port,
-                    ip_known: g.ip_known,
-                    active_count,
-                    error_count,
-                    total_count: matching.len(),
-                    total_sent_bytes,
-                    total_recv_bytes,
-                    domains,
-                    connections: matching,
-                }
-            } else {
-                let matches_chip = match self.tcp_filter {
-                    TcpFilter::All => true,
-                    TcpFilter::Active => g.active_count > 0,
-                    TcpFilter::Tls => g.connections.iter().any(|c| c.protocol == TcpProtocol::Tls),
-                    TcpFilter::WithHttp => g
-                        .connections
-                        .iter()
-                        .any(|c| c.protocol == TcpProtocol::Http || c.http_count > 0),
-                    TcpFilter::Errors => g.error_count > 0,
-                    TcpFilter::OtherPorts => g
-                        .connections
-                        .iter()
-                        .any(|c| !matches!(c.protocol, TcpProtocol::Tls | TcpProtocol::Http)),
-                };
-                if !matches_chip {
-                    continue;
-                }
-                if self.tcp_filter == TcpFilter::Errors {
-                    let failing: Vec<_> = g
-                        .connections
-                        .iter()
-                        .filter(|c| c.error.is_some())
-                        .cloned()
-                        .collect();
-                    TcpGroupSnapshot {
-                        group_key: g.group_key.clone(),
-                        group_addr: g.group_addr.clone(),
-                        dest_port: g.dest_port,
-                        ip_known: g.ip_known,
-                        active_count: failing.iter().filter(|c| c.active).count(),
-                        error_count: failing.len(),
-                        total_count: failing.len(),
-                        total_sent_bytes: failing.iter().map(|c| c.sent_bytes).sum(),
-                        total_recv_bytes: failing.iter().map(|c| c.recv_bytes).sum(),
-                        domains: g.domains.clone(),
-                        connections: failing,
-                    }
-                } else {
-                    g.clone()
-                }
-            };
-
-            if !q.is_empty() {
-                let matches_query = candidate.group_key.to_ascii_lowercase().contains(&q)
-                    || candidate
-                        .domains
-                        .iter()
-                        .any(|d| d.to_ascii_lowercase().contains(&q))
-                    || candidate.connections.iter().any(|c| {
-                        c.dest_host.to_ascii_lowercase().contains(&q)
-                            || c.protocol.label().to_ascii_lowercase().contains(&q)
-                            || c.route.as_str().to_ascii_lowercase().contains(&q)
-                            || c.error
-                                .as_deref()
-                                .is_some_and(|e| e.to_ascii_lowercase().contains(&q))
-                            || c.process
-                                .as_ref()
-                                .is_some_and(|p| p.name.to_ascii_lowercase().contains(&q))
-                    });
-                if !matches_query {
-                    continue;
-                }
-            }
-            let mut candidate = candidate;
-            candidate
-                .connections
-                .sort_by(|a, b| match self.tcp_time_sort {
-                    TimeSort::Desc => b
-                        .started_at_ms
-                        .cmp(&a.started_at_ms)
-                        .then_with(|| b.conn_id.cmp(&a.conn_id)),
-                    TimeSort::Asc => a
-                        .started_at_ms
-                        .cmp(&b.started_at_ms)
-                        .then_with(|| a.conn_id.cmp(&b.conn_id)),
-                });
-            out.push(candidate);
-        }
-        out.sort_by(|a, b| {
-            let a_ts = a
-                .connections
-                .iter()
-                .map(|c| c.started_at_ms)
-                .max()
-                .unwrap_or(0);
-            let b_ts = b
-                .connections
-                .iter()
-                .map(|c| c.started_at_ms)
-                .max()
-                .unwrap_or(0);
-            match self.tcp_time_sort {
-                TimeSort::Desc => b_ts.cmp(&a_ts).then_with(|| a.group_key.cmp(&b.group_key)),
-                TimeSort::Asc => a_ts.cmp(&b_ts).then_with(|| a.group_key.cmp(&b.group_key)),
-            }
-        });
-        out
-    }
-
-    fn filtered_http_exchanges(&self, query: &str) -> Vec<HttpExchangeSummary> {
-        let q = query.trim().to_ascii_lowercase();
-        let mut out: Vec<HttpExchangeSummary> = self
-            .snapshot
-            .http_exchanges
-            .iter()
-            .filter(|ex| {
-                if let Some(ref flt) = self.http_conn_filter
-                    && !flt.matches(ex.conn_id)
-                {
-                    return false;
-                }
-                match self.http_filter {
-                    HttpFilter::All => true,
-                    HttpFilter::Json => ex
-                        .content_type
-                        .as_deref()
-                        .is_some_and(|ct| ct.to_ascii_lowercase().contains("json")),
-                    HttpFilter::Sse => ex.kind == HttpKind::Sse,
-                    HttpFilter::WebSocket => ex.kind == HttpKind::WebSocket,
-                    HttpFilter::NetworkErrors => ex.has_network_error(),
-                    HttpFilter::Errors => ex.has_error(),
-                }
-            })
-            .filter(|ex| {
-                if q.is_empty() {
-                    return true;
-                }
-                ex.full_url().to_ascii_lowercase().contains(&q)
-                    || ex.method.to_ascii_lowercase().contains(&q)
-                    || ex.protocol.to_ascii_lowercase().contains(&q)
-                    || ex.status.is_some_and(|s| s.to_string().contains(&q))
-                    || ex
-                        .error
-                        .as_deref()
-                        .is_some_and(|e| e.to_ascii_lowercase().contains(&q))
-                    || ex
-                        .process
-                        .as_ref()
-                        .is_some_and(|p| p.name.to_ascii_lowercase().contains(&q))
-            })
-            .cloned()
-            .collect();
-        out.sort_by(|a, b| match self.http_time_sort {
-            TimeSort::Desc => b
-                .started_at_ms
-                .cmp(&a.started_at_ms)
-                .then_with(|| b.id.cmp(&a.id)),
-            TimeSort::Asc => a
-                .started_at_ms
-                .cmp(&b.started_at_ms)
-                .then_with(|| a.id.cmp(&b.id)),
-        });
-        out
-    }
-
     fn rebuild_tables(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let query = self.search_input.read(cx).value().to_string();
         let now_ms = now_unix_ms();
 
-        let tcp_groups = self.filtered_tcp_groups(&query);
+        let tcp_groups = query::filtered_tcp_groups(
+            &self.snapshot.tcp_groups,
+            &query,
+            self.tcp_filter,
+            self.tcp_conn_filter,
+            self.tcp_time_sort,
+        );
         let expanded = self.expanded_tcp_groups.clone();
         self.tcp_table.update(cx, |table, cx| {
             table.delegate_mut().set_groups(&tcp_groups, &expanded);
@@ -1327,7 +1128,13 @@ impl TrafficView {
             cx.notify();
         });
 
-        let http_exchanges = self.filtered_http_exchanges(&query);
+        let http_exchanges = query::filtered_http_exchanges(
+            &self.snapshot.http_exchanges,
+            &query,
+            self.http_filter,
+            self.http_conn_filter.as_ref(),
+            self.http_time_sort,
+        );
         let collapsed = self.collapsed_http_domains.clone();
         let http_sort = self.http_time_sort;
         self.http_dom_table.update(cx, |table, cx| {
@@ -1358,47 +1165,9 @@ impl TrafficView {
     }
 
     fn refresh_selected_http_detail(&mut self, summaries: &[HttpExchangeSummary]) {
-        let target_id = self
-            .selected_http_id
-            .filter(|id| summaries.iter().any(|s| s.id == *id))
-            .or_else(|| summaries.first().map(|s| s.id));
-        self.selected_http_detail = target_id
-            .and_then(|id| self.hub.http_exchange(id))
+        self.selected_http_detail = query::selected_http(summaries, self.selected_http_id)
+            .and_then(|s| self.hub.http_exchange(s.id))
             .map(Arc::new);
-    }
-
-    fn resolved_tcp_selection(
-        &self,
-        groups: &[TcpGroupSnapshot],
-    ) -> Option<(TcpGroupSnapshot, Option<TcpConnectionSnapshot>)> {
-        match self.selected_tcp.as_ref() {
-            Some(TcpSelection::Group(key)) => groups
-                .iter()
-                .find(|g| &g.group_key == key)
-                .or_else(|| groups.first())
-                .map(|g| (g.clone(), None)),
-            Some(TcpSelection::Conn { group_key, conn_id }) => {
-                if let Some(g) = groups.iter().find(|g| &g.group_key == group_key)
-                    && let Some(c) = g.connections.iter().find(|c| c.conn_id == *conn_id)
-                {
-                    return Some((g.clone(), Some(c.clone())));
-                }
-                // Resilient fallback when async remote DNS resolves and moves conn_id to its real IP:Port group.
-                if let Some(g) = groups
-                    .iter()
-                    .find(|g| g.connections.iter().any(|c| c.conn_id == *conn_id))
-                {
-                    let c = g
-                        .connections
-                        .iter()
-                        .find(|c| c.conn_id == *conn_id)
-                        .cloned();
-                    return Some((g.clone(), c));
-                }
-                groups.first().map(|g| (g.clone(), None))
-            }
-            None => groups.first().map(|g| (g.clone(), None)),
-        }
     }
 
     fn resolved_http_selection(

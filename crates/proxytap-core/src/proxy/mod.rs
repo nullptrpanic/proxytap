@@ -1,6 +1,7 @@
 pub(crate) mod body_rewrite;
 pub(crate) mod connect;
 pub(crate) mod dial;
+mod exchange;
 pub(crate) mod http_relay;
 pub(crate) mod plain_http;
 pub(crate) mod runtime;

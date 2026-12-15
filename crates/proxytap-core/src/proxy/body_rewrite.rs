@@ -27,6 +27,9 @@ pub const MAX_JSON_REWRITE_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// losslessly without blocking.
 const MAX_CONCURRENT_JSON_REWRITES: usize = 16;
 
+/// Total time to wait for a complete candidate, including continuously trickling streams.
+const JSON_BUFFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Maximum trailing header frames buffered per body rewrite to prevent frame-count amplification.
 const MAX_TRAILER_FRAMES: usize = 16;
 
@@ -50,6 +53,16 @@ pub struct BodyRewriteResult {
     pub body: ProxyBody,
     pub records: Vec<JsonBodyRewriteRecord>,
     pub skip_reason: Option<String>,
+}
+
+impl BodyRewriteResult {
+    pub(super) fn passthrough(body: ProxyBody, skip_reason: Option<String>) -> Self {
+        Self {
+            body,
+            records: Vec::new(),
+            skip_reason,
+        }
+    }
 }
 
 /// Streaming body that replays already-buffered `Frame`s before draining an optional trailing
@@ -305,11 +318,7 @@ pub async fn maybe_rewrite_json_body(
         || !content_type_allows_json_rewrite(headers)
         || auth_gate.is_some_and(|g| !g.is_authorized())
     {
-        return BodyRewriteResult {
-            body: incoming.boxed(),
-            records: Vec::new(),
-            skip_reason: None,
-        };
+        return BodyRewriteResult::passthrough(incoming.boxed(), None);
     }
 
     let explicit_json = is_explicit_json_content_type(headers);
@@ -319,27 +328,18 @@ pub async fn maybe_rewrite_json_body(
         && let Ok(cl) = cl_str.trim().parse::<u64>()
     {
         if cl == 0 {
-            return BodyRewriteResult {
-                body: incoming.boxed(),
-                records: Vec::new(),
-                skip_reason: None,
-            };
+            return BodyRewriteResult::passthrough(incoming.boxed(), None);
         }
         if cl > max_bytes as u64 {
-            return BodyRewriteResult {
-                body: incoming.boxed(),
-                records: Vec::new(),
-                skip_reason: explicit_json.then(|| SKIP_REASON_BODY_TOO_LARGE.to_string()),
-            };
+            return BodyRewriteResult::passthrough(
+                incoming.boxed(),
+                explicit_json.then(|| SKIP_REASON_BODY_TOO_LARGE.to_string()),
+            );
         }
     }
 
     let Ok(_permit) = JSON_REWRITE_SEMAPHORE.try_acquire() else {
-        return BodyRewriteResult {
-            body: incoming.boxed(),
-            records: Vec::new(),
-            skip_reason: None,
-        };
+        return BodyRewriteResult::passthrough(incoming.boxed(), Some("rewrite_busy".into()));
     };
 
     let encoding = collect_content_encoding(headers);
@@ -351,124 +351,121 @@ pub async fn maybe_rewrite_json_body(
     let mut trailers: Vec<HeaderMap> = Vec::new();
     let mut confirmed_json = false;
 
-    while let Some(frame_res) = incoming.frame().await {
+    let deadline = tokio::time::sleep(JSON_BUFFER_TIMEOUT);
+    tokio::pin!(deadline);
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = &mut deadline => {
+                return BodyRewriteResult::passthrough(build_passthrough_body(raw_bytes, trailers, None, Some(incoming), None), Some("buffer_timeout".into()));
+            }
+            frame = incoming.frame() => frame,
+        };
+        let frame = match next {
+            None => break,
+            Some(Ok(frame)) => frame,
+            // A consumed transport error must survive even if policy changed during the read.
+            Some(Err(err)) => {
+                return BodyRewriteResult::passthrough(
+                    build_passthrough_body(raw_bytes, trailers, None, None, Some(err)),
+                    None,
+                );
+            }
+        };
         if auth_gate.is_some_and(|g| !g.is_authorized()) {
-            let extra = frame_res.ok();
-            return BodyRewriteResult {
-                body: build_passthrough_body(raw_bytes, trailers, extra, Some(incoming), None),
-                records: Vec::new(),
-                skip_reason: None,
-            };
+            return BodyRewriteResult::passthrough(
+                build_passthrough_body(raw_bytes, trailers, Some(frame), Some(incoming), None),
+                None,
+            );
         }
-        match frame_res {
-            Ok(frame) => match frame.into_data() {
-                Ok(data) => {
-                    if data.is_empty() {
-                        continue;
-                    }
-                    if raw_bytes.len().saturating_add(data.len()) > max_bytes {
-                        let warn = explicit_json || confirmed_json;
-                        return BodyRewriteResult {
-                            body: build_passthrough_body(
+        match frame.into_data() {
+            Ok(data) => {
+                if data.is_empty() {
+                    continue;
+                }
+                if raw_bytes.len().saturating_add(data.len()) > max_bytes {
+                    let warn = explicit_json || confirmed_json;
+                    return BodyRewriteResult::passthrough(
+                        build_passthrough_body(
+                            raw_bytes,
+                            trailers,
+                            Some(Frame::data(data)),
+                            Some(incoming),
+                            None,
+                        ),
+                        warn.then(|| SKIP_REASON_BODY_TOO_LARGE.to_string()),
+                    );
+                }
+                if !was_compressed
+                    && !confirmed_json
+                    && let Some(&first_non_ws) = data.iter().find(|b| !b.is_ascii_whitespace())
+                {
+                    if first_non_ws == b'{' || first_non_ws == b'[' {
+                        confirmed_json = true;
+                    } else {
+                        // Uncompressed payload clearly does not start with a JSON object/array:
+                        // immediately resume streaming passthrough without buffering further.
+                        return BodyRewriteResult::passthrough(
+                            build_passthrough_body(
                                 raw_bytes,
                                 trailers,
                                 Some(Frame::data(data)),
                                 Some(incoming),
                                 None,
                             ),
-                            records: Vec::new(),
-                            skip_reason: warn.then(|| SKIP_REASON_BODY_TOO_LARGE.to_string()),
-                        };
-                    }
-                    if !was_compressed
-                        && !confirmed_json
-                        && let Some(&first_non_ws) = data.iter().find(|b| !b.is_ascii_whitespace())
-                    {
-                        if first_non_ws == b'{' || first_non_ws == b'[' {
-                            confirmed_json = true;
-                        } else {
-                            // Uncompressed payload clearly does not start with a JSON object/array:
-                            // immediately resume streaming passthrough without buffering further.
-                            return BodyRewriteResult {
-                                body: build_passthrough_body(
-                                    raw_bytes,
-                                    trailers,
-                                    Some(Frame::data(data)),
-                                    Some(incoming),
-                                    None,
-                                ),
-                                records: Vec::new(),
-                                skip_reason: None,
-                            };
-                        }
-                    }
-                    raw_bytes.extend_from_slice(&data);
-                    if !was_compressed
-                        && !explicit_json
-                        && !confirmed_json
-                        && raw_bytes.len() > MAX_AMBIGUOUS_WHITESPACE_SNIFF_BYTES
-                    {
-                        return BodyRewriteResult {
-                            body: build_passthrough_body(
-                                raw_bytes,
-                                trailers,
-                                None,
-                                Some(incoming),
-                                None,
-                            ),
-                            records: Vec::new(),
-                            skip_reason: None,
-                        };
+                            None,
+                        );
                     }
                 }
-                Err(non_data) => match non_data.into_trailers() {
-                    Ok(tr) => {
-                        if trailers.len() >= MAX_TRAILER_FRAMES {
-                            return BodyRewriteResult {
-                                body: build_passthrough_body(
-                                    raw_bytes,
-                                    trailers,
-                                    Some(Frame::trailers(tr)),
-                                    Some(incoming),
-                                    None,
-                                ),
-                                records: Vec::new(),
-                                skip_reason: None,
-                            };
-                        }
-                        trailers.push(tr);
-                    }
-                    Err(other) => {
-                        return BodyRewriteResult {
-                            body: build_passthrough_body(
+                raw_bytes.extend_from_slice(&data);
+                if !was_compressed
+                    && !explicit_json
+                    && !confirmed_json
+                    && raw_bytes.len() > MAX_AMBIGUOUS_WHITESPACE_SNIFF_BYTES
+                {
+                    return BodyRewriteResult::passthrough(
+                        build_passthrough_body(raw_bytes, trailers, None, Some(incoming), None),
+                        None,
+                    );
+                }
+            }
+            Err(non_data) => match non_data.into_trailers() {
+                Ok(tr) => {
+                    if trailers.len() >= MAX_TRAILER_FRAMES {
+                        return BodyRewriteResult::passthrough(
+                            build_passthrough_body(
                                 raw_bytes,
                                 trailers,
-                                Some(other),
+                                Some(Frame::trailers(tr)),
                                 Some(incoming),
                                 None,
                             ),
-                            records: Vec::new(),
-                            skip_reason: None,
-                        };
+                            None,
+                        );
                     }
-                },
+                    trailers.push(tr);
+                }
+                Err(other) => {
+                    return BodyRewriteResult::passthrough(
+                        build_passthrough_body(
+                            raw_bytes,
+                            trailers,
+                            Some(other),
+                            Some(incoming),
+                            None,
+                        ),
+                        None,
+                    );
+                }
             },
-            Err(err) => {
-                return BodyRewriteResult {
-                    body: build_passthrough_body(raw_bytes, trailers, None, None, Some(err)),
-                    records: Vec::new(),
-                    skip_reason: None,
-                };
-            }
         }
     }
 
     if raw_bytes.is_empty() || auth_gate.is_some_and(|g| !g.is_authorized()) {
-        return BodyRewriteResult {
-            body: build_passthrough_body(raw_bytes, trailers, None, None, None),
-            records: Vec::new(),
-            skip_reason: None,
-        };
+        return BodyRewriteResult::passthrough(
+            build_passthrough_body(raw_bytes, trailers, None, None, None),
+            None,
+        );
     }
 
     let working_bytes: Cow<'_, [u8]> =
@@ -476,20 +473,17 @@ pub async fn maybe_rewrite_json_body(
             match decompress_body(enc, &raw_bytes, max_bytes) {
                 Some(dec) if dec.truncated => {
                     let warn = explicit_json || looks_like_json_object_or_array(&dec.bytes);
-                    return BodyRewriteResult {
-                        body: build_passthrough_body(raw_bytes, trailers, None, None, None),
-                        records: Vec::new(),
-                        skip_reason: warn.then(|| SKIP_REASON_DECOMPRESSED_TOO_LARGE.to_string()),
-                    };
+                    return BodyRewriteResult::passthrough(
+                        build_passthrough_body(raw_bytes, trailers, None, None, None),
+                        warn.then(|| SKIP_REASON_DECOMPRESSED_TOO_LARGE.to_string()),
+                    );
                 }
                 Some(dec) => Cow::Owned(dec.bytes),
                 None => {
-                    return BodyRewriteResult {
-                        body: build_passthrough_body(raw_bytes, trailers, None, None, None),
-                        records: Vec::new(),
-                        skip_reason: explicit_json
-                            .then(|| SKIP_REASON_UNSUPPORTED_ENCODING.to_string()),
-                    };
+                    return BodyRewriteResult::passthrough(
+                        build_passthrough_body(raw_bytes, trailers, None, None, None),
+                        explicit_json.then(|| SKIP_REASON_UNSUPPORTED_ENCODING.to_string()),
+                    );
                 }
             }
         } else {
@@ -497,21 +491,19 @@ pub async fn maybe_rewrite_json_body(
         };
 
     if !looks_like_json_object_or_array(&working_bytes) {
-        return BodyRewriteResult {
-            body: build_passthrough_body(raw_bytes, trailers, None, None, None),
-            records: Vec::new(),
-            skip_reason: None,
-        };
+        return BodyRewriteResult::passthrough(
+            build_passthrough_body(raw_bytes, trailers, None, None, None),
+            None,
+        );
     }
 
     let parsed = serde_json::from_slice::<serde_json::Value>(&working_bytes);
     drop(working_bytes);
     let Ok(mut json_val) = parsed else {
-        return BodyRewriteResult {
-            body: build_passthrough_body(raw_bytes, trailers, None, None, None),
-            records: Vec::new(),
-            skip_reason: None,
-        };
+        return BodyRewriteResult::passthrough(
+            build_passthrough_body(raw_bytes, trailers, None, None, None),
+            None,
+        );
     };
 
     let outcomes = apply_json_body_rewrites(&mut json_val, ops);
@@ -519,11 +511,10 @@ pub async fn maybe_rewrite_json_body(
     // Re-check HTTPS MITM authorization right before committing any mutation or telemetry record.
     if auth_gate.is_some_and(|g| !g.is_authorized()) {
         drop(json_val);
-        return BodyRewriteResult {
-            body: build_passthrough_body(raw_bytes, trailers, None, None, None),
-            records: Vec::new(),
-            skip_reason: None,
-        };
+        return BodyRewriteResult::passthrough(
+            build_passthrough_body(raw_bytes, trailers, None, None, None),
+            None,
+        );
     }
 
     let modified = outcomes.iter().any(JsonRewriteOutcome::is_applied);
@@ -539,11 +530,10 @@ pub async fn maybe_rewrite_json_body(
 
     let Ok(serialized) = serde_json::to_vec(&json_val) else {
         drop(json_val);
-        return BodyRewriteResult {
-            body: build_passthrough_body(raw_bytes, trailers, None, None, None),
-            records: Vec::new(),
-            skip_reason: None,
-        };
+        return BodyRewriteResult::passthrough(
+            build_passthrough_body(raw_bytes, trailers, None, None, None),
+            None,
+        );
     };
     drop(json_val);
     drop(raw_bytes);
@@ -592,6 +582,120 @@ pub async fn maybe_rewrite_json_body(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use hyper_util::rt::TokioIo;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn open_json_stream() -> (Incoming, tokio::io::DuplexStream) {
+        let (client, mut peer) = tokio::io::duplex(4096);
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(client))
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let response = sender.send_request(
+            hyper::Request::get("/")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        );
+        let mut request = [0; 512];
+        assert!(peer.read(&mut request).await.unwrap() > 0);
+        peer.write_all(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\n{\"a\":1}\n\r\n",
+        )
+        .await
+        .unwrap();
+        (response.await.unwrap().into_body(), peer)
+    }
+
+    fn edit_a() -> JsonBodyRewriteAction {
+        JsonBodyRewriteAction {
+            id: "edit".into(),
+            enabled: true,
+            target: Default::default(),
+            op: MitmJsonRewriteOp::Edit,
+            path: "a".into(),
+            value: "2".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn rewrite_timeout_replays_prefix_then_live_tail() {
+        let (body, mut peer) = open_json_stream().await;
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            maybe_rewrite_json_body(
+                &mut headers,
+                body,
+                &[edit_a()],
+                1024,
+                Some(StatusCode::OK),
+                false,
+                None,
+            ),
+        )
+        .await
+        .expect("open stream must return to passthrough");
+        assert_eq!(out.skip_reason.as_deref(), Some("buffer_timeout"));
+        assert!(out.records.is_empty());
+        peer.write_all(b"4\r\ntail\r\n0\r\n\r\n").await.unwrap();
+        assert_eq!(
+            out.body.collect().await.unwrap().to_bytes(),
+            &b"{\"a\":1}\ntail"[..]
+        );
+    }
+
+    #[tokio::test]
+    async fn authorization_revocation_does_not_swallow_truncated_body_error() {
+        use crate::MitmRuntime;
+        use proxytap_mitm::{MitmCaManager, MitmFlowContext};
+        let dir = tempfile::tempdir().unwrap();
+        let rt = MitmRuntime::new(
+            std::sync::Arc::new(MitmCaManager::new(dir.path().into())),
+            Default::default(),
+            "test".into(),
+        );
+        let gate = LiveAuthGate::with_epoch(
+            rt.clone(),
+            MitmFlowContext::default(),
+            true,
+            rt.policy_epoch(),
+        );
+        let (body, mut peer) = open_json_stream().await;
+        let mut headers = HeaderMap::new();
+        let ops = [edit_a()];
+        let rewrite = maybe_rewrite_json_body(
+            &mut headers,
+            body,
+            &ops,
+            1024,
+            Some(StatusCode::OK),
+            false,
+            Some(&gate),
+        );
+        tokio::pin!(rewrite);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), rewrite.as_mut())
+                .await
+                .is_err()
+        );
+        rt.set_ca_trusted(false);
+        peer.shutdown().await.unwrap();
+        let mut out = rewrite.await;
+        assert!(out.records.is_empty());
+        assert_eq!(
+            out.body
+                .frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap(),
+            &b"{\"a\":1}\n"[..]
+        );
+        assert!(out.body.frame().await.unwrap().is_err());
+    }
 
     #[test]
     fn content_type_filter_allows_json_and_skips_binary_html_and_sse() {

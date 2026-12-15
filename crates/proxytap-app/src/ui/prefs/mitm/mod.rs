@@ -27,11 +27,10 @@ use super::super::tag_input::{
     chips_from_model_tokens, commit_tag_tokens, host_token_error_detail, model_tokens_from_chips,
 };
 use super::super::theme::{
-    danger_color, section_card_bg, segmented_active_bg, segmented_track_bg, soft_border,
-    soft_pill_bg, success_color, warning_color,
+    danger_color, section_card_bg, soft_border, soft_pill_bg, success_color, warning_color,
 };
 use super::super::tooltip::HoverTooltipExt;
-use super::widgets::count_chip;
+use super::widgets::{count_chip, subtab_button, subtab_track};
 use super::{PrefsView, subscribe_tag_input};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,6 +206,10 @@ pub struct MitmRuleDraft {
 }
 
 impl MitmRuleDraft {
+    fn url_mut(&mut self, id: &str) -> Option<&mut UrlRuleDraft> {
+        self.url_rules.iter_mut().find(|url| url.id == id)
+    }
+
     pub fn from_model(rule: MitmRule) -> Self {
         let effective = rule.effective_url_rules().into_owned();
         let url_rules = if effective.is_empty() {
@@ -425,6 +428,10 @@ impl PrefsView {
         self.mitm.rules.get_mut(idx)
     }
 
+    fn selected_mitm_url_mut(&mut self, id: &str) -> Option<&mut UrlRuleDraft> {
+        self.selected_mitm_rule_mut()?.url_mut(id)
+    }
+
     pub(super) fn flush_selected_mitm_rule_inputs(
         &mut self,
         window: &mut Window,
@@ -432,68 +439,31 @@ impl PrefsView {
     ) {
         let pending_name = self.mitm.rule_name_input.read(cx).value().to_string();
         let pending_apps = self.mitm.rule_apps_input.read(cx).value().to_string();
-        let url_vals: Vec<(String, String, String)> = self
-            .mitm
-            .url_inputs
-            .iter()
-            .map(|(uid, inp)| {
-                (
-                    uid.clone(),
-                    inp.host.read(cx).value().to_string(),
-                    inp.path.read(cx).value().to_string(),
-                )
-            })
-            .collect();
-        let rewrite_vals: Vec<((String, String), String, String)> = self
-            .mitm
-            .rewrite_inputs
-            .iter()
-            .map(|(key, inp)| {
-                (
-                    key.clone(),
-                    inp.name.read(cx).value().to_string(),
-                    inp.value.read(cx).value().to_string(),
-                )
-            })
-            .collect();
-        let json_vals: Vec<((String, String), String, String)> = self
-            .mitm
-            .json_inputs
-            .iter()
-            .map(|(key, inp)| {
-                (
-                    key.clone(),
-                    inp.path.read(cx).value().to_string(),
-                    inp.value.read(cx).value().to_string(),
-                )
-            })
-            .collect();
-
         if let Some(idx) = self.selected_mitm_rule_index()
             && let Some(rule) = self.mitm.rules.get_mut(idx)
         {
             rule.name = pending_name;
             commit_tag_tokens(&mut rule.apps, &pending_apps);
-            for (uid, host, path) in url_vals {
-                if let Some(u) = rule.url_rules.iter_mut().find(|u| u.id == uid) {
-                    u.host = host;
-                    u.path = path;
+            for (uid, input) in &self.mitm.url_inputs {
+                if let Some(u) = rule.url_mut(uid) {
+                    u.host = input.host.read(cx).value().to_string();
+                    u.path = input.path.read(cx).value().to_string();
                 }
             }
-            for ((uid, aid), hname, hval) in rewrite_vals {
-                if let Some(u) = rule.url_rules.iter_mut().find(|u| u.id == uid)
-                    && let Some(act) = u.header_rewrites.iter_mut().find(|a| a.id == aid)
+            for ((uid, aid), input) in &self.mitm.rewrite_inputs {
+                if let Some(u) = rule.url_mut(uid)
+                    && let Some(act) = u.header_rewrites.iter_mut().find(|a| a.id == *aid)
                 {
-                    act.name = hname;
-                    act.value = hval;
+                    act.name = input.name.read(cx).value().to_string();
+                    act.value = input.value.read(cx).value().to_string();
                 }
             }
-            for ((uid, jid), jpath, jval) in json_vals {
-                if let Some(u) = rule.url_rules.iter_mut().find(|u| u.id == uid)
-                    && let Some(act) = u.json_rewrites.iter_mut().find(|a| a.id == jid)
+            for ((uid, jid), input) in &self.mitm.json_inputs {
+                if let Some(u) = rule.url_mut(uid)
+                    && let Some(act) = u.json_rewrites.iter_mut().find(|a| a.id == *jid)
                 {
-                    act.path = jpath;
-                    act.value = jval;
+                    act.path = input.path.read(cx).value().to_string();
+                    act.value = input.value.read(cx).value().to_string();
                 }
             }
         }
@@ -514,10 +484,10 @@ impl PrefsView {
         cx: &mut Context<Self>,
     ) {
         let lang = self.language;
-        let url_rules: Vec<UrlRuleDraft> = self
+        let url_rules = self
             .selected_mitm_rule_index()
             .and_then(|i| self.mitm.rules.get(i))
-            .map(|r| r.url_rules.clone())
+            .map(|r| r.url_rules.as_slice())
             .unwrap_or_default();
 
         let keep_url_ids: HashSet<&str> = url_rules.iter().map(|u| u.id.as_str()).collect();
@@ -576,10 +546,7 @@ impl PrefsView {
                     move |this, input, event: &InputEvent, _window, cx| {
                         if matches!(event, InputEvent::Change) && !this.mitm.syncing_inputs {
                             let val = input.read(cx).value().to_string();
-                            if let Some(rule) = this.selected_mitm_rule_mut()
-                                && let Some(ur) =
-                                    rule.url_rules.iter_mut().find(|x| x.id == uid_host)
-                            {
+                            if let Some(ur) = this.selected_mitm_url_mut(&uid_host) {
                                 ur.host = val;
                                 cx.notify();
                             }
@@ -593,10 +560,7 @@ impl PrefsView {
                     move |this, input, event: &InputEvent, _window, cx| {
                         if matches!(event, InputEvent::Change) && !this.mitm.syncing_inputs {
                             let val = input.read(cx).value().to_string();
-                            if let Some(rule) = this.selected_mitm_rule_mut()
-                                && let Some(ur) =
-                                    rule.url_rules.iter_mut().find(|x| x.id == uid_path)
-                            {
+                            if let Some(ur) = this.selected_mitm_url_mut(&uid_path) {
                                 ur.path = val;
                                 cx.notify();
                             }
@@ -613,7 +577,7 @@ impl PrefsView {
                 );
             }
 
-            for act in u.header_rewrites {
+            for act in &u.header_rewrites {
                 let key = (u.id.clone(), act.id.clone());
                 if self.mitm.rewrite_inputs.contains_key(&key) {
                     continue;
@@ -641,9 +605,7 @@ impl PrefsView {
                     move |this, input, event: &InputEvent, _window, cx| {
                         if matches!(event, InputEvent::Change) && !this.mitm.syncing_inputs {
                             let val = input.read(cx).value().to_string();
-                            if let Some(rule) = this.selected_mitm_rule_mut()
-                                && let Some(ur) =
-                                    rule.url_rules.iter_mut().find(|ur| ur.id == uid_name)
+                            if let Some(ur) = this.selected_mitm_url_mut(&uid_name)
                                 && let Some(a) =
                                     ur.header_rewrites.iter_mut().find(|a| a.id == aid_name)
                             {
@@ -661,9 +623,7 @@ impl PrefsView {
                     move |this, input, event: &InputEvent, _window, cx| {
                         if matches!(event, InputEvent::Change) && !this.mitm.syncing_inputs {
                             let val = input.read(cx).value().to_string();
-                            if let Some(rule) = this.selected_mitm_rule_mut()
-                                && let Some(ur) =
-                                    rule.url_rules.iter_mut().find(|ur| ur.id == uid_val)
+                            if let Some(ur) = this.selected_mitm_url_mut(&uid_val)
                                 && let Some(a) =
                                     ur.header_rewrites.iter_mut().find(|a| a.id == aid_val)
                             {
@@ -684,7 +644,7 @@ impl PrefsView {
                 );
             }
 
-            for jact in u.json_rewrites {
+            for jact in &u.json_rewrites {
                 let key = (u.id.clone(), jact.id.clone());
                 if self.mitm.json_inputs.contains_key(&key) {
                     continue;
@@ -712,9 +672,7 @@ impl PrefsView {
                     move |this, input, event: &InputEvent, _window, cx| {
                         if matches!(event, InputEvent::Change) && !this.mitm.syncing_inputs {
                             let val = input.read(cx).value().to_string();
-                            if let Some(rule) = this.selected_mitm_rule_mut()
-                                && let Some(ur) =
-                                    rule.url_rules.iter_mut().find(|ur| ur.id == uid_jpath)
+                            if let Some(ur) = this.selected_mitm_url_mut(&uid_jpath)
                                 && let Some(a) =
                                     ur.json_rewrites.iter_mut().find(|a| a.id == jid_path)
                             {
@@ -732,9 +690,7 @@ impl PrefsView {
                     move |this, input, event: &InputEvent, _window, cx| {
                         if matches!(event, InputEvent::Change) && !this.mitm.syncing_inputs {
                             let val = input.read(cx).value().to_string();
-                            if let Some(rule) = this.selected_mitm_rule_mut()
-                                && let Some(ur) =
-                                    rule.url_rules.iter_mut().find(|ur| ur.id == uid_jval)
+                            if let Some(ur) = this.selected_mitm_url_mut(&uid_jval)
                                 && let Some(a) =
                                     ur.json_rewrites.iter_mut().find(|a| a.id == jid_val)
                             {
@@ -819,9 +775,7 @@ impl PrefsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(rule) = self.selected_mitm_rule_mut()
-            && let Some(ur) = rule.url_rules.iter_mut().find(|u| u.id == url_rule_id)
-        {
+        if let Some(ur) = self.selected_mitm_url_mut(url_rule_id) {
             ur.header_rewrites.push(HeaderRewriteAction {
                 id: format!("rw-{}", Uuid::new_v4()),
                 enabled: true,
@@ -842,9 +796,7 @@ impl PrefsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(rule) = self.selected_mitm_rule_mut()
-            && let Some(ur) = rule.url_rules.iter_mut().find(|u| u.id == url_rule_id)
-        {
+        if let Some(ur) = self.selected_mitm_url_mut(url_rule_id) {
             ur.header_rewrites.retain(|a| a.id != action_id);
             self.sync_selected_mitm_url_inputs(window, cx);
             cx.notify();
@@ -858,9 +810,7 @@ impl PrefsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(rule) = self.selected_mitm_rule_mut()
-            && let Some(ur) = rule.url_rules.iter_mut().find(|u| u.id == url_rule_id)
-        {
+        if let Some(ur) = self.selected_mitm_url_mut(url_rule_id) {
             ur.json_rewrites.push(JsonBodyRewriteAction {
                 id: format!("jr-{}", Uuid::new_v4()),
                 enabled: true,
@@ -881,9 +831,7 @@ impl PrefsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(rule) = self.selected_mitm_rule_mut()
-            && let Some(ur) = rule.url_rules.iter_mut().find(|u| u.id == url_rule_id)
-        {
+        if let Some(ur) = self.selected_mitm_url_mut(url_rule_id) {
             ur.json_rewrites.retain(|a| a.id != action_id);
             self.sync_selected_mitm_url_inputs(window, cx);
             cx.notify();
@@ -901,11 +849,11 @@ impl PrefsView {
         let current = self
             .selected_mitm_rule_index()
             .and_then(|i| self.mitm.rules.get(i))
-            .cloned();
-        if let Some(rule) = current {
+            .map(|rule| rule.name.clone());
+        if let Some(name) = current {
             self.mitm
                 .rule_name_input
-                .update(cx, |s, cx| s.set_value(rule.name, window, cx));
+                .update(cx, |s, cx| s.set_value(name, window, cx));
             self.mitm
                 .rule_apps_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
@@ -1208,40 +1156,9 @@ impl PrefsView {
                     .justify_between()
                     .gap_3()
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_0p5()
-                            .p_0p5()
-                            .rounded(px(8.))
-                            .bg(segmented_track_bg(is_dark))
+                        subtab_track(is_dark)
                             .child(
-                                div()
-                                    .id("mitm-subtab-rules")
-                                    .cursor_pointer()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded(px(6.))
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .text_xs()
-                                    .font_weight(if is_rules {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .bg(if is_rules {
-                                        segmented_active_bg(is_dark)
-                                    } else {
-                                        gpui_kit::transparent_black()
-                                    })
-                                    .when(is_rules, |el| el.shadow_xs())
-                                    .text_color(if is_rules {
-                                        theme.foreground
-                                    } else {
-                                        theme.muted_foreground
-                                    })
+                                subtab_button("mitm-subtab-rules", is_rules, theme)
                                     .on_click(cx.listener(|this, _, _window, cx| {
                                         this.mitm.sub_tab = MitmSubTab::Rules;
                                         cx.notify();
@@ -1250,32 +1167,7 @@ impl PrefsView {
                                     .child(count_chip(self.mitm.rules.len(), is_dark, theme)),
                             )
                             .child(
-                                div()
-                                    .id("mitm-subtab-ca")
-                                    .cursor_pointer()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded(px(6.))
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .text_xs()
-                                    .font_weight(if !is_rules {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .bg(if !is_rules {
-                                        segmented_active_bg(is_dark)
-                                    } else {
-                                        gpui_kit::transparent_black()
-                                    })
-                                    .when(!is_rules, |el| el.shadow_xs())
-                                    .text_color(if !is_rules {
-                                        theme.foreground
-                                    } else {
-                                        theme.muted_foreground
-                                    })
+                                subtab_button("mitm-subtab-ca", !is_rules, theme)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.flush_selected_mitm_rule_inputs(window, cx);
                                         this.mitm.sub_tab = MitmSubTab::Ca;

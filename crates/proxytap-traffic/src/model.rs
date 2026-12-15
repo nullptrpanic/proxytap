@@ -272,6 +272,47 @@ pub struct TcpGroupSnapshot {
     pub connections: Vec<TcpConnectionSnapshot>,
 }
 
+impl TcpGroupSnapshot {
+    /// Rebuild all derived fields for the supplied connections at one endpoint.
+    pub fn from_connections(
+        group_addr: String,
+        dest_port: u16,
+        connections: Vec<TcpConnectionSnapshot>,
+    ) -> Self {
+        let active_count = connections.iter().filter(|c| c.active).count();
+        let error_count = connections.iter().filter(|c| c.error.is_some()).count();
+        let total_count = connections.len();
+        let total_sent_bytes = connections.iter().map(|c| c.sent_bytes).sum();
+        let total_recv_bytes = connections.iter().map(|c| c.recv_bytes).sum();
+        let ip_known = connections.iter().any(|c| c.dest_ip.is_some());
+        let mut domains: Vec<String> = Vec::new();
+        for c in &connections {
+            let dom = c.tls.as_ref().and_then(|t| t.sni.as_deref()).or_else(|| {
+                (!c.dest_host.is_empty() && c.dest_host != group_addr)
+                    .then_some(c.dest_host.as_str())
+            });
+            if let Some(d) = dom
+                && !domains.iter().any(|existing| existing == d)
+            {
+                domains.push(d.to_string());
+            }
+        }
+        Self {
+            group_key: format!("{group_addr}:{dest_port}"),
+            group_addr,
+            dest_port,
+            ip_known,
+            active_count,
+            error_count,
+            total_count,
+            total_sent_bytes,
+            total_recv_bytes,
+            domains,
+            connections,
+        }
+    }
+}
+
 /// Operation type recorded when ProxyTap rewrites an HTTP header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

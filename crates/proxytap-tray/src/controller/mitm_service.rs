@@ -1,15 +1,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use proxytap_core::{LocalRoutePolicy, MitmRuntime, ProxyEngine};
+use proxytap_core::{MitmRuntime, ProxyEngine};
 use proxytap_logger::warn;
-use proxytap_mitm::{CaInfo, CaTrustStatus, MitmCaManager};
+use proxytap_mitm::{CaInfo, CaTrustStatus, MitmCaManager, MitmConfig};
 use proxytap_transparent::TransparentProxyBackend;
 
 use super::sysproxy_coord::SysProxyBackend;
 use super::transparent_coord::{TransparentFollowUp, bump_transparent_epoch};
 use super::{ControllerError, TrayAppController};
-use crate::config::{Config, ProxyMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MitmToggleOutcome {
@@ -82,26 +81,8 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             let trusted = self.mitm_ca.check_trust_status() == CaTrustStatus::Trusted;
             rt.set_ca_trusted(trusted);
         }
-        rt.update_route_policy(self.build_route_policy(&cfg));
+        rt.update_route_policy(self.build_route_policy(cfg.mode));
         rt
-    }
-
-    fn build_route_policy(&self, cfg: &Config) -> LocalRoutePolicy {
-        if cfg.mode == ProxyMode::Pac {
-            let cached = self.get_or_compile_pac();
-            LocalRoutePolicy::PacSplit {
-                proxy_domains: cached.proxy_domains.into_iter().collect(),
-                direct_domains: cached.direct_domains.into_iter().collect(),
-            }
-        } else {
-            LocalRoutePolicy::AlwaysProxy
-        }
-    }
-
-    pub(super) fn sync_engine_mitm_state(&self, cfg: &Config) {
-        self.engine.update_mitm_config(cfg.mitm.clone());
-        self.engine
-            .update_route_policy(self.build_route_policy(cfg));
     }
 
     /// Coordinates Root CA regeneration under `op_lock`: disables active MITM, revokes runtime
@@ -128,7 +109,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                         epoch = bump_transparent_epoch(guard);
                     },
                 )?;
-                self.sync_engine_mitm_state(&next_cfg);
+                self.engine.update_mitm_config(next_cfg.mitm);
                 if next_cfg.enabled && !self.is_shutting_down() && next_cfg.transparent.enabled {
                     TransparentFollowUp::Sync { epoch }
                 } else {
@@ -143,7 +124,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             self.sync_node_ca_env(false);
             (info, was_enabled, tp_follow_up)
         };
-        self.run_transparent_follow_up(tp_follow_up);
+        self.run_transparent_follow_up(tp_follow_up)?;
         Ok((info, was_enabled))
     }
 
@@ -169,23 +150,26 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                     epoch = bump_transparent_epoch(guard);
                 },
             )?;
-            let mitm_active = if enabled {
-                let trusted = self.mitm_ca.check_trust_status() == CaTrustStatus::Trusted;
-                self.engine.update_mitm_ca_trusted(trusted);
-                trusted
-            } else {
-                false
-            };
-            self.sync_node_ca_env(mitm_active);
-            self.sync_engine_mitm_state(&next_cfg);
+            self.apply_mitm_config(next_cfg.mitm);
             if next_cfg.enabled && !self.is_shutting_down() && next_cfg.transparent.enabled {
                 TransparentFollowUp::Sync { epoch }
             } else {
                 TransparentFollowUp::None
             }
         };
-        self.run_transparent_follow_up(tp_follow_up);
-        Ok(())
+        self.run_transparent_follow_up(tp_follow_up)
+    }
+
+    pub(super) fn apply_mitm_config(&self, config: MitmConfig) {
+        let mitm_active = if config.enabled {
+            let trusted = self.mitm_ca.check_trust_status() == CaTrustStatus::Trusted;
+            self.engine.update_mitm_ca_trusted(trusted);
+            trusted
+        } else {
+            false
+        };
+        self.sync_node_ca_env(mitm_active);
+        self.engine.update_mitm_config(config);
     }
 
     /// Toggles MITM decryption from external entry points (Tray menu / Traffic Dashboard).

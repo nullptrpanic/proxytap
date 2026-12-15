@@ -4,6 +4,7 @@ use std::time::Duration;
 use gpui_kit::App;
 use proxytap_logger::{LoggerEntry, error};
 use proxytap_transparent::TransparentStatus;
+use proxytap_tray::controller::ProxyRecovery;
 
 use crate::ui::alert_view::AlertKind;
 use crate::ui::window_shell::WindowTarget;
@@ -109,68 +110,47 @@ pub fn spawn_mitm_ca_watchdog(services: AppServices, cx: &mut App) {
     .detach();
 }
 
-/// Lightweight transparent proxy health & cold-boot recovery watchdog: only active while
-/// both the proxy master switch and transparent proxy are enabled. Recovers from cold
-/// macOS reboot races (when `nesessionmanager`/`sysextd` finish warming up after login),
-/// converges `Starting -> Running` status, and self-heals after sleep/wake drops.
+/// Recover interrupted proxy changes even while a switch is off. Idle checks
+/// read local state only. Persistent failures back off to once per minute.
 pub fn spawn_transparent_watchdog(services: AppServices, cx: &mut App) {
     cx.spawn(async move |cx| {
         let mut consecutive_failures: u32 = 0;
+        let mut state = services.controller.proxy_recovery();
         loop {
-            let (enabled, tp_enabled, engine_ready, tp_status) =
-                services.controller.transparent_watchdog_state();
-            let delay_secs = if !enabled || !tp_enabled {
-                consecutive_failures = 0;
-                5
-            } else if !engine_ready {
-                // Local HTTP/PAC engine is still starting up (or rolling back);
-                // wait briefly before checking again without counting a failure.
-                consecutive_failures = 0;
-                2
-            } else {
-                match tp_status {
-                    TransparentStatus::Running => {
-                        consecutive_failures = 0;
-                        15
-                    }
-                    TransparentStatus::Starting => 2,
-                    TransparentStatus::NeedsApproval | TransparentStatus::NotInApplications => 15,
+            let delay_secs = match state {
+                ProxyRecovery::Idle => 5,
+                ProxyRecovery::WaitingForEngine
+                | ProxyRecovery::Monitor(TransparentStatus::Starting) => 2,
+                ProxyRecovery::Monitor(
+                    TransparentStatus::Running
+                    | TransparentStatus::NeedsApproval
+                    | TransparentStatus::NotInApplications,
+                ) => 15,
+                ProxyRecovery::Pending
+                | ProxyRecovery::Monitor(
                     TransparentStatus::Stopped
                     | TransparentStatus::NotInstalled
-                    | TransparentStatus::Error(_) => match consecutive_failures {
-                        0 => 3,
-                        1 => 6,
-                        2 => 12,
-                        3 => 24,
-                        _ => 60,
-                    },
-                }
+                    | TransparentStatus::Error(_),
+                ) => [3, 6, 12, 24, 60][consecutive_failures.min(4) as usize],
             };
             cx.background_executor()
                 .timer(Duration::from_secs(delay_secs))
                 .await;
 
-            let (cur_enabled, cur_tp_enabled, cur_ready, _) =
-                services.controller.transparent_watchdog_state();
-            if !cur_enabled || !cur_tp_enabled || !cur_ready {
-                consecutive_failures = 0;
-                continue;
-            }
-            let task_ctrl = Arc::clone(&services.controller);
+            let ctrl = Arc::clone(&services.controller);
             let changed = cx
                 .background_executor()
-                .spawn(async move { task_ctrl.ensure_transparent_running_if_needed() })
+                .spawn(async move { ctrl.recover_proxy_if_needed() })
                 .await;
-            let (after_enabled, after_tp_enabled, _, after_status) =
-                services.controller.transparent_watchdog_state();
-            if matches!(
-                after_status,
-                TransparentStatus::Running | TransparentStatus::Starting
-            ) {
-                consecutive_failures = 0;
-            } else if after_enabled && after_tp_enabled {
-                consecutive_failures = consecutive_failures.saturating_add(1);
-            }
+            state = services.controller.proxy_recovery();
+            consecutive_failures = match state {
+                ProxyRecovery::Idle
+                | ProxyRecovery::WaitingForEngine
+                | ProxyRecovery::Monitor(
+                    TransparentStatus::Running | TransparentStatus::Starting,
+                ) => 0,
+                _ => consecutive_failures.saturating_add(1),
+            };
             if changed {
                 cx.update(|cx| {
                     sync_tray_and_windows(&services, cx);

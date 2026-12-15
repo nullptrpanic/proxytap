@@ -8,7 +8,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use proxytap_i18n::{t, tf};
 use proxytap_traffic::{
-    HttpExchangeSnapshot, HttpExchangeSummary, HttpKind, TcpConnectionSnapshot, TcpGroupSnapshot,
+    HttpExchangeMeta, HttpExchangeSummary, HttpKind, TcpConnectionSnapshot, TcpGroupSnapshot,
     TcpProtocol,
 };
 use proxytap_tray::AppLanguage;
@@ -324,62 +324,20 @@ pub fn render_method_badge(method: &str, kind: HttpKind, is_dark: bool) -> AnyEl
 
 pub fn render_http_status_badge(
     dot_id: impl Into<ElementId>,
-    ex: &HttpExchangeSnapshot,
+    ex: &HttpExchangeMeta,
     lang: AppLanguage,
     is_dark: bool,
-    muted_fg: Hsla,
 ) -> AnyElement {
-    render_http_status_badge_fields(
-        dot_id,
-        &ex.method,
-        ex.kind,
-        ex.status,
-        ex.active,
-        ex.incomplete,
-        ex.rewrite.as_ref().is_some_and(|r| r.blocked),
-        ex.error.as_deref(),
-        lang,
-        is_dark,
-        muted_fg,
-    )
-}
-
-pub fn render_http_summary_status_badge(
-    dot_id: impl Into<ElementId>,
-    ex: &HttpExchangeSummary,
-    lang: AppLanguage,
-    is_dark: bool,
-    muted_fg: Hsla,
-) -> AnyElement {
-    render_http_status_badge_fields(
-        dot_id,
-        &ex.method,
-        ex.kind,
-        ex.status,
-        ex.active,
-        ex.incomplete,
-        ex.blocked,
-        ex.error.as_deref(),
-        lang,
-        is_dark,
-        muted_fg,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_http_status_badge_fields(
-    dot_id: impl Into<ElementId>,
-    method: &str,
-    kind: HttpKind,
-    status: Option<u16>,
-    active: bool,
-    incomplete: bool,
-    blocked: bool,
-    error: Option<&str>,
-    lang: AppLanguage,
-    is_dark: bool,
-    muted_fg: Hsla,
-) -> AnyElement {
+    let HttpExchangeMeta {
+        kind,
+        status,
+        active,
+        incomplete,
+        blocked,
+        ..
+    } = *ex;
+    let method = ex.method.as_str();
+    let error = ex.error.as_deref();
     if blocked {
         let red = danger_color(is_dark);
         return render_status_pill(
@@ -504,7 +462,6 @@ fn render_http_status_badge_fields(
         }
         Some(code) => {
             let green = success_color(is_dark);
-            let _ = muted_fg;
             render_status_pill(dot_id, code.to_string(), false, green, green.opacity(0.16))
                 .into_any_element()
         }
@@ -1490,12 +1447,11 @@ impl TableDelegate for HttpDomainTableDelegate {
                     .w_full()
                     .flex()
                     .items_center()
-                    .child(render_http_summary_status_badge(
+                    .child(render_http_status_badge(
                         ("http-dom-ex-dot", row_ix),
                         ex,
                         self.lang,
                         is_dark,
-                        theme.muted_foreground,
                     ))
                     .into_any_element(),
                 4 => div()

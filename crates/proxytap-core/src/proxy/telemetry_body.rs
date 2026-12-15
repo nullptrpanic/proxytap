@@ -13,8 +13,8 @@ use proxytap_mitm::{
     HeaderRewriteAction, HeaderRewriteOp, MitmFlowContext, validate_header_action,
 };
 use proxytap_traffic::{
-    HeaderRewriteRecord, HttpAction, HttpKind, HttpRewriteSummary, JsonBodyRewriteRecord,
-    SseStreamParser, TrafficEvent, TrafficReporter, TrafficRewriteOp, now_unix_ms,
+    HeaderRewriteRecord, HttpAction, HttpKind, HttpRewriteSummary, SseStreamParser, TrafficEvent,
+    TrafficReporter, TrafficRewriteOp, now_unix_ms,
 };
 
 use super::runtime::MitmRuntime;
@@ -476,13 +476,9 @@ where
         conn_id: u64,
         exchange_id: u64,
         reporter: TrafficReporter,
-        recorded_started: bool,
         shared_gap: Arc<AtomicBool>,
         auth_gate: Option<Arc<LiveAuthGate>>,
     ) -> ProxyBody {
-        if !recorded_started {
-            return inner.boxed();
-        }
         Self {
             inner,
             conn_id,
@@ -510,13 +506,9 @@ where
         started_at_ms: i64,
         kind: HttpKind,
         compressed: bool,
-        recorded_started: bool,
         shared_gap: Arc<AtomicBool>,
         auth_gate: Option<Arc<LiveAuthGate>>,
     ) -> ProxyBody {
-        if !recorded_started {
-            return inner.boxed();
-        }
         // If upstream already marked END_STREAM on headers (e.g., 204/304/HEAD/302 with empty
         // body), emit clean EOF immediately and pass `inner` untouched so hyper sends END_STREAM
         // directly on the response HEADERS frame without injecting a spurious `content-length: 0`.
@@ -779,63 +771,6 @@ pub(crate) fn host_from_header_or_default(
     (default_host.to_string(), default_port)
 }
 
-/// Shared helper emitting `HttpAction::RequestStarted` with optional post-rewrite summary.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_request_started_action(
-    telemetry: Option<&(u64, TrafficReporter)>,
-    exchange_id: u64,
-    method: &str,
-    scheme: &str,
-    host: &str,
-    port: u16,
-    path: String,
-    protocol: &str,
-    headers: Vec<(String, String)>,
-    header_bytes: u64,
-    started_at_ms: i64,
-    matched_rule_name: Option<String>,
-    matched_rule_url: Option<String>,
-    request_changes: Vec<HeaderRewriteRecord>,
-    request_body_changes: Vec<JsonBodyRewriteRecord>,
-    request_body_skip_reason: Option<String>,
-) -> bool {
-    let Some((conn_id, reporter)) = telemetry else {
-        return false;
-    };
-    if !reporter.is_recording() {
-        return false;
-    }
-    let summary = HttpRewriteSummary {
-        matched_rule_name,
-        matched_rule_url,
-        blocked: false,
-        request_changes,
-        response_changes: Vec::new(),
-        request_body_changes,
-        response_body_changes: Vec::new(),
-        request_body_skip_reason,
-        response_body_skip_reason: None,
-    };
-    let rewrite = (!summary.is_empty()).then(|| Box::new(summary));
-    reporter.try_emit(TrafficEvent::HttpDirectAction {
-        conn_id: *conn_id,
-        action: HttpAction::RequestStarted {
-            exchange_id,
-            stream_id: None,
-            method: method.to_string(),
-            scheme: scheme.to_string(),
-            host: host.to_string(),
-            port,
-            path,
-            protocol: protocol.to_string(),
-            headers,
-            header_bytes,
-            timestamp_ms: started_at_ms,
-        },
-        rewrite,
-    })
-}
-
 /// Emits a complete blocked request lifecycle (`RequestStarted` with `blocked = true` +
 /// `ResponseFinished`) without touching upstream.
 #[allow(clippy::too_many_arguments)]
@@ -895,136 +830,5 @@ pub(crate) fn emit_blocked_request_action(
             },
             rewrite: None,
         });
-    }
-}
-
-/// Shared helper emitting `HttpAction::ResponseStarted` with optional post-rewrite summary.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_response_started_action(
-    telemetry: Option<&(u64, TrafficReporter)>,
-    exchange_id: u64,
-    status: StatusCode,
-    protocol: &str,
-    headers: &HeaderMap,
-    kind: HttpKind,
-    matched_rule_name: Option<String>,
-    matched_rule_url: Option<String>,
-    response_changes: Vec<HeaderRewriteRecord>,
-    response_body_changes: Vec<JsonBodyRewriteRecord>,
-    response_body_skip_reason: Option<String>,
-) {
-    let Some((conn_id, reporter)) = telemetry else {
-        return;
-    };
-    let summary = HttpRewriteSummary {
-        matched_rule_name,
-        matched_rule_url,
-        blocked: false,
-        request_changes: Vec::new(),
-        response_changes,
-        request_body_changes: Vec::new(),
-        response_body_changes,
-        request_body_skip_reason: None,
-        response_body_skip_reason,
-    };
-    let rewrite = (!summary.is_empty()).then(|| Box::new(summary));
-    reporter.emit_lifecycle(TrafficEvent::HttpDirectAction {
-        conn_id: *conn_id,
-        action: HttpAction::ResponseStarted {
-            exchange_id,
-            status: status.as_u16(),
-            status_text: status.canonical_reason().unwrap_or("").to_string(),
-            protocol: protocol.to_string(),
-            headers: headers_to_pairs(headers),
-            header_bytes: estimate_header_bytes(headers),
-            kind,
-            timestamp_ms: now_unix_ms(),
-        },
-        rewrite,
-    });
-}
-
-/// RAII guard that emits `HttpAction::ResponseFinished { aborted: true }` if a service future
-/// (e.g. HTTP/2 `RST_STREAM` before upstream response headers arrive) is dropped after
-/// `RequestStarted` was emitted and before ownership transfers to `TelemetryBody::response` or
-/// `bridge_upgraded_websocket`.
-pub struct ExchangeFinishGuard {
-    inner: Option<(u64, u64, TrafficReporter)>,
-    error: Option<String>,
-}
-
-impl ExchangeFinishGuard {
-    pub fn new(conn_id: u64, exchange_id: u64, reporter: TrafficReporter) -> Self {
-        Self {
-            inner: Some((conn_id, exchange_id, reporter)),
-            error: None,
-        }
-    }
-
-    pub fn disarm(&mut self) {
-        self.inner = None;
-    }
-
-    /// Emits a synthetic proxy error response (`status` such as `502 Bad Gateway`) together with
-    /// the exact failure reason and disarms the guard.
-    pub fn finish_with_status_and_error(
-        mut self,
-        status: u16,
-        status_text: &str,
-        protocol: &str,
-        error: String,
-    ) {
-        if let Some((conn_id, exchange_id, reporter)) = self.inner.take() {
-            let now = now_unix_ms();
-            reporter.emit_lifecycle(TrafficEvent::HttpDirectAction {
-                conn_id,
-                action: HttpAction::ResponseStarted {
-                    exchange_id,
-                    status,
-                    status_text: status_text.to_string(),
-                    protocol: protocol.to_string(),
-                    headers: Vec::new(),
-                    header_bytes: 0,
-                    kind: HttpKind::Http,
-                    timestamp_ms: now,
-                },
-                rewrite: None,
-            });
-            reporter.emit_lifecycle(TrafficEvent::HttpDirectAction {
-                conn_id,
-                action: HttpAction::ResponseFinished {
-                    exchange_id,
-                    timestamp_ms: now,
-                    sse_events: Vec::new(),
-                    sse_truncated: false,
-                    aborted: true,
-                    error: Some(error),
-                },
-                rewrite: None,
-            });
-        }
-    }
-}
-
-impl Drop for ExchangeFinishGuard {
-    fn drop(&mut self) {
-        if let Some((conn_id, exchange_id, reporter)) = self.inner.take() {
-            let error = self
-                .error
-                .take()
-                .or_else(|| Some("request aborted before upstream response".to_string()));
-            reporter.emit_lifecycle(TrafficEvent::HttpDirectAction {
-                conn_id,
-                action: HttpAction::ResponseFinished {
-                    exchange_id,
-                    timestamp_ms: now_unix_ms(),
-                    sse_events: Vec::new(),
-                    sse_truncated: false,
-                    aborted: true,
-                    error,
-                },
-                rewrite: None,
-            });
-        }
     }
 }

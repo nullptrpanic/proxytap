@@ -449,6 +449,22 @@ pub(crate) async fn resolve_direct_candidates(
     port: u16,
     local_addr: SocketAddr,
 ) -> Result<Vec<SocketAddr>, String> {
+    direct_candidates(host, port, local_addr, DnsFailure::ReturnError).await
+}
+
+enum DnsFailure {
+    ReturnError,
+    RetryByName,
+}
+
+// Only the ordinary dial path may fall back to a hostname. Policy checks require
+// the exact set of addresses that will be dialed.
+async fn direct_candidates(
+    host: &str,
+    port: u16,
+    local_addr: SocketAddr,
+    on_failure: DnsFailure,
+) -> Result<Vec<SocketAddr>, String> {
     let stripped = strip_brackets(host.trim());
     if let Ok(ip) = stripped.parse::<IpAddr>() {
         let sock = SocketAddr::new(ip, port);
@@ -474,6 +490,7 @@ pub(crate) async fn resolve_direct_candidates(
             }
             Ok(candidates)
         }
+        Ok(Err(_)) if matches!(on_failure, DnsFailure::RetryByName) => Ok(Vec::new()),
         Ok(Err(e)) => Err(format!("direct DNS lookup for {host}:{port} failed: {e}")),
         Err(_) => Err(format!("direct DNS lookup for {host}:{port} timed out")),
     }
@@ -523,74 +540,9 @@ pub(crate) async fn connect_upstream_tcp(
 
     let stripped = strip_brackets(host.trim());
     if matches!(mode, UpstreamDialMode::Direct) || ss_balancer.is_empty() {
-        if let Ok(ip) = stripped.parse::<IpAddr>() {
-            let sock = SocketAddr::new(ip, port);
-            if is_self_proxy_socket(sock, local_addr) {
-                return Err(SELF_LOOP_DIAL_ERR.to_string());
-            }
-            let addr = Address::SocketAddress(sock);
-            let stream = tokio::time::timeout(
-                UPSTREAM_CONNECT_TIMEOUT,
-                AutoProxyClientStream::connect_bypassed(ss_context, &addr),
-            )
-            .await
-            .map_err(|_| format!("direct connect to {host}:{port} timed out"))?
-            .map_err(|e| format!("direct connect to {host}:{port} failed: {e}"))?;
-            return Ok((
-                UpstreamStream::Shadowsocks(Box::new(stream)),
-                Some(ip.to_string()),
-            ));
-        }
-
-        match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, lookup_host((stripped, port))).await {
-            Ok(Ok(iter)) => {
-                // Interleave IPv4 and IPv6 candidates so unreachable IPv4s never starve reachable IPv6.
-                let raw_addrs = interleave_ipv4_ipv6(iter.collect());
-                let mut candidates = Vec::new();
-                let mut saw_self_loop = false;
-                for sock in raw_addrs.into_iter().take(6) {
-                    if is_self_proxy_socket(sock, local_addr) {
-                        saw_self_loop = true;
-                        continue;
-                    }
-                    candidates.push(sock);
-                }
-
-                if !candidates.is_empty() {
-                    let host_owned = host.to_string();
-                    let (stream, sock) = connect_happy_eyeballs(
-                        candidates,
-                        HAPPY_EYEBALLS_STAGGER,
-                        UPSTREAM_CONNECT_TIMEOUT,
-                        move |sock| {
-                            let ctx = Arc::clone(&ss_context);
-                            let h = host_owned.clone();
-                            async move {
-                                let addr = Address::SocketAddress(sock);
-                                AutoProxyClientStream::connect_bypassed(ctx, &addr)
-                                    .await
-                                    .map_err(|err| {
-                                        format!(
-                                            "direct connect to {h}:{port} ({sock}) failed: {err}"
-                                        )
-                                    })
-                            }
-                        },
-                    )
-                    .await?;
-                    return Ok((
-                        UpstreamStream::Shadowsocks(Box::new(stream)),
-                        Some(sock.ip().to_string()),
-                    ));
-                }
-                if saw_self_loop {
-                    return Err(SELF_LOOP_DIAL_ERR.to_string());
-                }
-            }
-            Ok(Err(_)) => {}
-            Err(_) => {
-                return Err(format!("direct DNS lookup for {host}:{port} timed out"));
-            }
+        let candidates = direct_candidates(host, port, local_addr, DnsFailure::RetryByName).await?;
+        if !candidates.is_empty() {
+            return connect_direct_candidates(ss_context, host, port, candidates).await;
         }
 
         let addr = build_socks_address(host, port);
@@ -672,6 +624,14 @@ where
 {
     if candidates.is_empty() {
         return Err("no candidate addresses to connect".to_string());
+    }
+
+    // Literal IPs and single-answer lookups do not need a separate racing task.
+    if let [sock] = candidates.as_slice() {
+        let stream = tokio::time::timeout(overall_timeout, connect(*sock))
+            .await
+            .map_err(|_| happy_eyeballs_timeout_error(None))??;
+        return Ok((stream, *sock));
     }
 
     let deadline = tokio::time::Instant::now() + overall_timeout;

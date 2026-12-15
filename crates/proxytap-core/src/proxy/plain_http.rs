@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -24,20 +24,21 @@ use crate::dns_resolve::RemoteDnsCache;
 use crate::process::{ResolvedLocalProcess, resolve_local_tcp_process_with_identities};
 use crate::traffic_tap::{ConnTelemetryGuard, MeteredTapStream};
 
-use super::body_rewrite::{MAX_JSON_REWRITE_BODY_BYTES, maybe_rewrite_json_body};
+use super::body_rewrite::{
+    BodyRewriteResult, MAX_JSON_REWRITE_BODY_BYTES, maybe_rewrite_json_body,
+};
 use super::connect::{
     SELF_LOOP_DIAL_ERR, UpstreamDialMode, is_self_proxy_host, literal_or_loopback_ip,
     parse_authority_with_default,
 };
 use super::dial::{connect_direct_candidates, connect_upstream_tcp, resolve_direct_candidates};
+use super::exchange::{Exchange, RequestTarget};
 use super::runtime::MitmRuntime;
 use super::telemetry_body::{
-    ExchangeFinishGuard, MAX_HTTP1_HEADER_BUF_SIZE, MAX_HTTP1_HEADERS, ProxyBody, ProxyResponse,
-    RelayServiceError, TelemetryBody, apply_header_rewrites, build_host_flow_context,
-    classify_response_kind, emit_blocked_request_action, emit_request_started_action,
-    emit_response_started_action, empty_status_response, estimate_header_bytes,
-    has_content_encoding, headers_to_pairs, is_blocked_service_error, is_upgrade_request,
-    strip_hop_by_hop_headers_preserving_upgrade,
+    MAX_HTTP1_HEADER_BUF_SIZE, MAX_HTTP1_HEADERS, ProxyBody, ProxyResponse, RelayServiceError,
+    apply_header_rewrites, build_host_flow_context, classify_response_kind,
+    emit_blocked_request_action, empty_status_response, estimate_header_bytes, headers_to_pairs,
+    is_blocked_service_error, is_upgrade_request, strip_hop_by_hop_headers_preserving_upgrade,
 };
 use super::tls_mitm::{LOCAL_PROCESS_RESOLVE_SEM, resolve_local_process_with_identities_async};
 use super::ws_bridge::bridge_upgraded_websocket;
@@ -745,55 +746,35 @@ async fn forward_single_plain_http_request(
     }
 
     let (mut req_parts, req_incoming) = req.into_parts();
-    let (req_body_stream, req_body_changes, req_body_skip_reason) =
-        if !is_upgrade && plan.has_request_json_rewrites() {
-            let rw = maybe_rewrite_json_body(
-                &mut req_parts.headers,
-                req_incoming,
-                &plan.request_json_ops,
-                MAX_JSON_REWRITE_BODY_BYTES,
-                None,
-                false,
-                None,
-            )
-            .await;
-            (rw.body, rw.records, rw.skip_reason)
-        } else {
-            (req_incoming.boxed(), Vec::new(), None)
-        };
-    let req_changes = apply_header_rewrites(&mut req_parts.headers, &plan.request_ops, false, None);
-    let started_at_ms = now_unix_ms();
-
-    let recorded_started = if telemetry.as_ref().is_some_and(|(_, r)| r.is_recording()) {
-        emit_request_started_action(
-            telemetry.as_ref(),
-            exchange_id,
-            req_method.as_str(),
-            "http",
-            &host,
-            port,
-            origin_path,
-            "HTTP/1.1",
-            headers_to_pairs(&req_parts.headers),
-            estimate_header_bytes(&req_parts.headers),
-            started_at_ms,
-            plan.matched_rule_name.clone(),
-            plan.matched_url_rule_pattern.clone(),
-            req_changes,
-            req_body_changes,
-            req_body_skip_reason,
+    let req_body = if !is_upgrade && plan.has_request_json_rewrites() {
+        maybe_rewrite_json_body(
+            &mut req_parts.headers,
+            req_incoming,
+            &plan.request_json_ops,
+            MAX_JSON_REWRITE_BODY_BYTES,
+            None,
+            false,
+            None,
         )
+        .await
     } else {
-        false
+        BodyRewriteResult::passthrough(req_incoming.boxed(), None)
     };
-
-    let mut finish_guard = if recorded_started {
-        telemetry
-            .as_ref()
-            .map(|(cid, rep)| ExchangeFinishGuard::new(*cid, exchange_id, rep.clone()))
-    } else {
-        None
-    };
+    let req_changes = apply_header_rewrites(&mut req_parts.headers, &plan.request_ops, false, None);
+    let (mut exchange, req_body_stream) = Exchange::begin(
+        telemetry.as_ref(),
+        exchange_id,
+        &req_parts,
+        RequestTarget {
+            scheme: "http",
+            host: &host,
+            port,
+            path: origin_path,
+        },
+        &plan,
+        req_changes,
+        req_body,
+    );
 
     let metered_upstream = match telemetry.as_ref() {
         Some((conn_id, reporter)) => {
@@ -823,9 +804,7 @@ async fn forward_single_plain_http_request(
             if let Some(g) = conn_guard.as_ref() {
                 g.set_error(err_str.clone());
             }
-            if let Some(g) = finish_guard.take() {
-                g.finish_with_status_and_error(502, "Bad Gateway", "HTTP/1.1", err_str);
-            }
+            exchange.bad_gateway(err_str);
             return Ok(empty_status_response(StatusCode::BAD_GATEWAY));
         }
     };
@@ -841,19 +820,7 @@ async fn forward_single_plain_http_request(
         drop(guard);
     });
 
-    let body_gap = Arc::new(AtomicBool::new(false));
-    let out_req_body = match telemetry.as_ref() {
-        Some((conn_id, reporter)) => TelemetryBody::request(
-            req_body_stream,
-            *conn_id,
-            exchange_id,
-            reporter.clone(),
-            recorded_started,
-            Arc::clone(&body_gap),
-            None,
-        ),
-        None => req_body_stream,
-    };
+    let out_req_body = exchange.wrap_request(req_body_stream, None);
     let out_req = Request::from_parts(req_parts, out_req_body);
 
     match sender.send_request(out_req).await {
@@ -871,12 +838,12 @@ async fn forward_single_plain_http_request(
 
             let kind = classify_response_kind(resp.status(), resp.headers());
             let (mut resp_parts, resp_incoming) = resp.into_parts();
-            let (resp_body_stream, resp_body_changes, resp_body_skip_reason) = if !is_101
+            let resp_body = if !is_101
                 && kind != HttpKind::Sse
                 && req_method != hyper::Method::HEAD
                 && plan.has_response_json_rewrites()
             {
-                let rw = maybe_rewrite_json_body(
+                maybe_rewrite_json_body(
                     &mut resp_parts.headers,
                     resp_incoming,
                     &plan.response_json_ops,
@@ -885,51 +852,20 @@ async fn forward_single_plain_http_request(
                     false,
                     None,
                 )
-                .await;
-                (rw.body, rw.records, rw.skip_reason)
+                .await
             } else {
-                (resp_incoming.boxed(), Vec::new(), None)
+                BodyRewriteResult::passthrough(resp_incoming.boxed(), None)
             };
             let resp_changes =
                 apply_header_rewrites(&mut resp_parts.headers, &plan.response_ops, false, None);
-            let compressed = has_content_encoding(&resp_parts.headers);
-
-            if recorded_started {
-                let proto = if kind == HttpKind::WebSocket {
-                    "WebSocket"
-                } else {
-                    "HTTP/1.1"
-                };
-                emit_response_started_action(
-                    telemetry.as_ref(),
-                    exchange_id,
-                    resp_parts.status,
-                    proto,
-                    &resp_parts.headers,
-                    kind,
-                    plan.matched_rule_name.clone(),
-                    plan.matched_url_rule_pattern.clone(),
-                    resp_changes,
-                    resp_body_changes,
-                    resp_body_skip_reason,
-                );
-            }
+            let resp_body_stream =
+                exchange.response_started(&resp_parts, kind, &plan, resp_changes, resp_body, true);
 
             if is_101 && let (Some(c_up), Some(u_up)) = (client_upgrade, upstream_upgrade) {
-                if let Some(g) = finish_guard.as_mut() {
-                    g.disarm();
-                }
-                let ws_tel = if recorded_started {
-                    telemetry
-                        .as_ref()
-                        .map(|(cid, rep)| (*cid, exchange_id, rep.clone()))
-                } else {
-                    None
-                };
                 tokio::spawn(bridge_upgraded_websocket(
                     c_up,
                     u_up,
-                    ws_tel,
+                    exchange,
                     conn_guard,
                     kind == HttpKind::WebSocket,
                     conn_cancel,
@@ -938,30 +874,15 @@ async fn forward_single_plain_http_request(
                 return Ok(hyper::Response::from_parts(resp_parts, resp_body_stream));
             }
 
-            if let Some(g) = finish_guard.as_mut() {
-                g.disarm();
-            }
-            let final_resp_body = match telemetry.as_ref() {
-                Some((conn_id, reporter)) => {
-                    let inner = TelemetryBody::response(
-                        resp_body_stream,
-                        *conn_id,
-                        exchange_id,
-                        reporter.clone(),
-                        started_at_ms,
-                        kind,
-                        compressed,
-                        recorded_started,
-                        body_gap,
-                        None,
-                    );
-                    GuardedBody {
-                        inner,
-                        _guard: conn_guard,
-                    }
-                    .boxed()
+            let inner = exchange.into_response(resp_body_stream, kind, &resp_parts.headers, None);
+            let final_resp_body = if telemetry.is_some() {
+                GuardedBody {
+                    inner,
+                    _guard: conn_guard,
                 }
-                None => resp_body_stream,
+                .boxed()
+            } else {
+                inner
             };
             Ok(hyper::Response::from_parts(resp_parts, final_resp_body))
         }
@@ -977,9 +898,7 @@ async fn forward_single_plain_http_request(
             if let Some(g) = conn_guard.as_ref() {
                 g.set_error(err_str.clone());
             }
-            if let Some(g) = finish_guard.take() {
-                g.finish_with_status_and_error(502, "Bad Gateway", "HTTP/1.1", err_str);
-            }
+            exchange.bad_gateway(err_str);
             Ok(empty_status_response(StatusCode::BAD_GATEWAY))
         }
     }

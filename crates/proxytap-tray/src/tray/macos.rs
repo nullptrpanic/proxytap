@@ -146,7 +146,7 @@ impl TrayMenuDelegate {
         // Single merged status + toggle button with native state badge (macOS 14+, fallback on 13).
         let (toggle_title, state_badge) = format_toggle_button(snapshot);
         let toggle = self.action_item(toggle_title, TrayEvent::ToggleEnabled, false);
-        apply_badge_or_suffix(&toggle, toggle_title, state_badge, false);
+        apply_badge_or_suffix(&toggle, toggle_title, state_badge);
         if let Some(sym) = power_symbol(snapshot.enabled) {
             toggle.setImage(Some(&sym));
         }
@@ -232,12 +232,7 @@ impl TrayMenuDelegate {
         let sys_title = t!(lang, "tray.system_proxy.title");
         let sys_checked = snapshot.system_proxy_enabled;
         let sys_item = self.action_item(sys_title, TrayEvent::ToggleSystemProxy, sys_checked);
-        apply_badge_or_suffix(
-            &sys_item,
-            sys_title,
-            format_system_proxy_badge(snapshot),
-            false,
-        );
+        apply_badge_or_suffix(&sys_item, sys_title, format_system_proxy_badge(snapshot));
         sys_item.setToolTip(Some(&NSString::from_str(t!(
             lang,
             "tray.system_proxy.tooltip"
@@ -257,12 +252,7 @@ impl TrayMenuDelegate {
                     | proxytap_transparent::TransparentStatus::Error(_)
             );
         let transparent = self.action_item(tp_title, TrayEvent::ToggleTransparentProxy, tp_checked);
-        apply_badge_or_suffix(
-            &transparent,
-            tp_title,
-            format_transparent_badge(snapshot),
-            false,
-        );
+        apply_badge_or_suffix(&transparent, tp_title, format_transparent_badge(snapshot));
         transparent.setToolTip(Some(&NSString::from_str(t!(
             lang,
             "tray.transparent.tooltip"
@@ -278,7 +268,6 @@ impl TrayMenuDelegate {
             &proxy_mode_item,
             proxy_mode_title,
             format_proxy_mode_badge(snapshot),
-            false,
         );
         proxy_mode_item.setToolTip(Some(&NSString::from_str(t!(
             lang,
@@ -296,7 +285,7 @@ impl TrayMenuDelegate {
         } else {
             t!(lang, "common.off")
         };
-        apply_badge_or_suffix(&mitm_item, mitm_title, mitm_badge, false);
+        apply_badge_or_suffix(&mitm_item, mitm_title, mitm_badge);
         mitm_item.setToolTip(Some(&NSString::from_str(t!(lang, "tray.mitm.tooltip"))));
         if let Some(symbol) = mitm_symbol() {
             mitm_item.setImage(Some(&symbol));
@@ -424,37 +413,15 @@ impl TrayController {
     }
 }
 
-fn apply_badge_or_suffix(item: &NSMenuItem, title: &str, badge_text: &str, bold_title: bool) {
+fn apply_badge_or_suffix(item: &NSMenuItem, title: &str, badge_text: &str) {
     let supports_badge = item.respondsToSelector(sel!(setBadge:));
     if supports_badge {
-        if bold_title {
-            let attr = build_bold_title(title);
-            item.setAttributedTitle(Some(&attr));
-        }
         let ns_text = NSString::from_str(badge_text);
         let badge = NSMenuItemBadge::initWithString(NSMenuItemBadge::alloc(), &ns_text);
         item.setBadge(Some(&badge));
     } else {
         let fallback = format!("{title}   {badge_text}");
-        if bold_title {
-            let attr = build_bold_title(&fallback);
-            item.setAttributedTitle(Some(&attr));
-        } else {
-            item.setTitle(&NSString::from_str(&fallback));
-        }
-    }
-}
-
-fn build_bold_title(text: &str) -> Retained<NSAttributedString> {
-    let bold_font = NSFont::boldSystemFontOfSize(13.0);
-    let attrs: Retained<NSDictionary<NSAttributedStringKey, objc2::runtime::AnyObject>> =
-        unsafe { NSDictionary::from_slices(&[NSFontAttributeName], &[bold_font.as_ref()]) };
-    unsafe {
-        NSAttributedString::initWithString_attributes(
-            NSAttributedString::alloc(),
-            &NSString::from_str(text),
-            Some(&attrs),
-        )
+        item.setTitle(&NSString::from_str(&fallback));
     }
 }
 

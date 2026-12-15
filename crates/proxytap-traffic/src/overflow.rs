@@ -335,6 +335,25 @@ impl TrafficQueueState {
         }
     }
 
+    /// Return the event if the main queue cannot accept it. New events cannot
+    /// overtake older lifecycle events waiting in the overflow buffer.
+    pub(crate) fn try_push(
+        &mut self,
+        event: QueuedTrafficEvent,
+        bytes: usize,
+    ) -> Option<QueuedTrafficEvent> {
+        let total = self.queue_bytes.saturating_add(bytes);
+        if !self.overflow.is_empty()
+            || self.queue.len() >= self.max_events
+            || total > self.max_queue_bytes
+        {
+            return Some(event);
+        }
+        self.queue.push_back((event, bytes));
+        self.queue_bytes = total;
+        None
+    }
+
     pub(crate) fn has_pending_work(&self) -> bool {
         !self.queue.is_empty() || !self.overflow.is_empty()
     }

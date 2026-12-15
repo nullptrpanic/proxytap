@@ -275,11 +275,9 @@ impl MitmRule {
 
     /// Returns true when this card has at least one enabled, valid header or JSON rewrite or block.
     pub fn has_enabled_header_rewrites(&self) -> bool {
-        self.has_enabled_http_actions()
-            || self
-                .effective_url_rules()
-                .iter()
-                .any(UrlRewriteRule::has_enabled_active_action)
+        self.effective_url_rules()
+            .iter()
+            .any(UrlRewriteRule::has_enabled_active_action)
     }
 }
 

@@ -1,8 +1,9 @@
 use chrono::Local;
 use proxytap_core::pac::{
-    CompiledRulesDetailed, compile_rules, compile_rules_detailed, decode_gfwlist,
+    CompiledRulesDetailed, PacError, compile_rules, compile_rules_detailed, decode_gfwlist,
+    parse_autoproxy_rule_line,
 };
-use proxytap_core::{CoreError, ProxyEngine};
+use proxytap_core::{CoreError, LocalRoutePolicy, ProxyEngine};
 use proxytap_transparent::TransparentProxyBackend;
 
 use super::sysproxy_coord::SysProxyBackend;
@@ -15,6 +16,17 @@ pub(super) struct CachedPac {
     pub(super) proxy_domains: Vec<String>,
     pub(super) direct_domains: Vec<String>,
     pub(super) rule_count: usize,
+}
+
+impl CachedPac {
+    pub(super) fn compile(subscription: &str, user_rules: &str) -> Self {
+        let compiled = compile_rules(subscription, user_rules);
+        Self {
+            rule_count: compiled.rule_count(),
+            proxy_domains: compiled.proxy_domains.into_iter().collect(),
+            direct_domains: compiled.direct_domains.into_iter().collect(),
+        }
+    }
 }
 
 impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppController<E, B, T> {
@@ -34,9 +46,12 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                 .op_lock
                 .lock()
                 .map_err(|_| ControllerError::LockPoisoned)?;
+            let subscription =
+                decode_gfwlist(&self.store.read_gfwlist_b64()).map_err(CoreError::Pac)?;
+            let fresh = CachedPac::compile(&subscription, text);
             let prev_rules = self.store.read_user_rules_raw()?;
             self.store.write_user_rules(text)?;
-            match self.apply_compiled_pac_update_locked(None) {
+            match self.apply_compiled_pac_update_locked(fresh, None) {
                 Ok(res) => res,
                 Err(err) => {
                     let _ = self.store.restore_user_rules_raw(prev_rules.as_deref());
@@ -44,7 +59,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                 }
             }
         };
-        self.run_transparent_follow_up(tp_follow_up);
+        self.run_transparent_follow_up(tp_follow_up)?;
         Ok(rule_count)
     }
 
@@ -87,9 +102,19 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                     proxytap_core::pac::PacError::Superseded,
                 )));
             }
+            // Validate the remote rules independently. User overrides may legitimately
+            // replace every remote entry in the merged list.
+            let subscription = decode_gfwlist(&raw_b64).map_err(CoreError::Pac)?;
+            if !subscription
+                .lines()
+                .any(|line| parse_autoproxy_rule_line(line).is_some())
+            {
+                return Err(CoreError::Pac(PacError::EmptyContent).into());
+            }
+            let fresh = CachedPac::compile(&subscription, &self.store.read_user_rules()?);
             let prev_gfw = self.store.read_gfwlist_b64_raw()?;
             self.store.write_gfwlist_b64(&raw_b64)?;
-            match self.apply_compiled_pac_update_locked(Some(timestamp.clone())) {
+            match self.apply_compiled_pac_update_locked(fresh, Some(timestamp.clone())) {
                 Ok(res) => res,
                 Err(err) => {
                     let _ = self.store.restore_gfwlist_b64_raw(prev_gfw.as_deref());
@@ -97,7 +122,7 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
                 }
             }
         };
-        self.run_transparent_follow_up(tp_follow_up);
+        self.run_transparent_follow_up(tp_follow_up)?;
 
         Ok((timestamp, rule_count))
     }
@@ -106,9 +131,9 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
     /// Transparent Proxy snapshot sync). Caller must hold `op_lock`.
     fn apply_compiled_pac_update_locked(
         &self,
+        fresh: CachedPac,
         updated_timestamp: Option<String>,
     ) -> Result<(usize, TransparentFollowUp), ControllerError> {
-        let fresh = self.compile_pac_fresh();
         let rule_count = fresh.rule_count;
 
         let mut tp_epoch = 0;
@@ -122,13 +147,16 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             },
             |guard, _| {
                 guard.cached_pac = Some(fresh);
-                if guard.config.transparent.enabled {
+                if guard.config.mode == ProxyMode::Pac {
                     tp_epoch = bump_transparent_epoch(guard);
                 }
             },
         )?;
 
-        self.sync_engine_mitm_state(&updated_cfg);
+        if updated_cfg.mode == ProxyMode::Pac {
+            self.engine
+                .update_route_policy(self.build_route_policy(updated_cfg.mode));
+        }
 
         // Sync updated PAC domain lists to Transparent Proxy when running in PAC mode.
         let tp_follow_up = if updated_cfg.enabled
@@ -143,6 +171,18 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         Ok((rule_count, tp_follow_up))
     }
 
+    pub(super) fn build_route_policy(&self, mode: ProxyMode) -> LocalRoutePolicy {
+        if mode == ProxyMode::Pac {
+            let cached = self.get_or_compile_pac();
+            LocalRoutePolicy::PacSplit {
+                proxy_domains: cached.proxy_domains.into_iter().collect(),
+                direct_domains: cached.direct_domains.into_iter().collect(),
+            }
+        } else {
+            LocalRoutePolicy::AlwaysProxy
+        }
+    }
+
     pub(super) fn get_or_compile_pac(&self) -> CachedPac {
         if let Ok(guard) = self.state.lock()
             && let Some(cached) = &guard.cached_pac
@@ -151,20 +191,14 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         }
         let compiled = self.compile_pac_fresh();
         if let Ok(mut guard) = self.state.lock() {
-            guard.cached_pac = Some(compiled.clone());
+            return guard.cached_pac.get_or_insert(compiled).clone();
         }
         compiled
     }
 
-    pub(super) fn compile_pac_fresh(&self) -> CachedPac {
+    fn compile_pac_fresh(&self) -> CachedPac {
         let gfwlist_text = decode_gfwlist(&self.store.read_gfwlist_b64()).unwrap_or_default();
         let user_rules = self.store.read_user_rules_lossy();
-        let compiled = compile_rules(&gfwlist_text, &user_rules);
-        let rule_count = compiled.rule_count();
-        CachedPac {
-            proxy_domains: compiled.proxy_domains.into_iter().collect(),
-            direct_domains: compiled.direct_domains.into_iter().collect(),
-            rule_count,
-        }
+        CachedPac::compile(&gfwlist_text, &user_rules)
     }
 }

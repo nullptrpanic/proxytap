@@ -31,7 +31,7 @@ impl TrafficStore {
             }
             keep
         });
-        self.finalize_remaining_exchanges_for_conn(id, ended_at_ms, true, None);
+        self.finalize_remaining_exchanges_for_conn(id, ended_at_ms, None);
     }
 
     fn record_evicted_conn_meta(&mut self, conn_id: u64, meta: EvictedConnMeta) {
