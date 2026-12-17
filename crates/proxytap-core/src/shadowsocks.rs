@@ -25,7 +25,11 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::dns_resolve::RemoteDnsCache;
-use crate::proxy::{MitmRuntime, serve_http_or_mitm_connection};
+use crate::engine::UpstreamEndpoint;
+use crate::proxy::MitmRuntime;
+use crate::proxy::connect::{UpstreamDialMode, UpstreamHttpProxy, is_self_proxy_host};
+use crate::proxy::tls_mitm::serve_connection;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use proxytap_traffic::TrafficReporter;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -407,16 +411,26 @@ impl ShadowsocksHttpServer {
         mitm_runtime: Option<Arc<MitmRuntime>>,
         traffic_reporter: TrafficReporter,
     ) -> Result<Self, ShadowsocksError> {
-        let bind_addr = resolve_bind_addr(listen_addr, port).await?;
-        let remote = build_server_addr(&endpoint.host, endpoint.port)?;
-        let mut ss_cfg = SsServerConfig::new(
-            remote,
-            endpoint.password.clone(),
-            endpoint.cipher.to_cipher_kind(),
+        Self::start_upstream(
+            listen_addr,
+            port,
+            &UpstreamEndpoint::Shadowsocks(endpoint.clone()),
+            conn_cancel,
+            mitm_runtime,
+            traffic_reporter,
         )
-        .map_err(|e| ShadowsocksError::InvalidServerConfig(e.to_string()))?;
-        ss_cfg.set_mode(Mode::TcpOnly);
+        .await
+    }
 
+    pub(crate) async fn start_upstream(
+        listen_addr: &str,
+        port: u16,
+        endpoint: &UpstreamEndpoint,
+        conn_cancel: CancellationToken,
+        mitm_runtime: Option<Arc<MitmRuntime>>,
+        traffic_reporter: TrafficReporter,
+    ) -> Result<Self, ShadowsocksError> {
+        let bind_addr = resolve_bind_addr(listen_addr, port).await?;
         let mut connect_opts = ConnectOpts::default();
         connect_opts.tcp.nodelay = true;
         connect_opts.tcp.keepalive = Some(Duration::from_secs(30));
@@ -424,12 +438,57 @@ impl ShadowsocksHttpServer {
         let mut service_ctx = ServiceContext::new();
         service_ctx.set_connect_opts(connect_opts);
         let context = Arc::new(service_ctx);
-        let mut balancer_builder = PingBalancerBuilder::new(Arc::clone(&context), Mode::TcpOnly);
-        balancer_builder.add_server(ServerInstanceConfig::with_server_config(ss_cfg));
-        let balancer = balancer_builder.build().await?;
-
         let listener = TcpListener::bind(bind_addr).await?;
         let local_addr = listener.local_addr()?;
+        let (primary, server_addr) = match endpoint {
+            UpstreamEndpoint::Shadowsocks(ss) => {
+                let remote = build_server_addr(&ss.host, ss.port)?;
+                let mut cfg =
+                    SsServerConfig::new(remote, ss.password.clone(), ss.cipher.to_cipher_kind())
+                        .map_err(|e| ShadowsocksError::InvalidServerConfig(e.to_string()))?;
+                cfg.set_mode(Mode::TcpOnly);
+                let mut builder = PingBalancerBuilder::new(Arc::clone(&context), Mode::TcpOnly);
+                builder.add_server(ServerInstanceConfig::with_server_config(cfg));
+                (
+                    UpstreamDialMode::Shadowsocks(builder.build().await?),
+                    format!("{}:{}", ss.host, ss.port),
+                )
+            }
+            UpstreamEndpoint::Http {
+                host,
+                port,
+                username,
+                password,
+            } => {
+                let host = host.trim();
+                if !UpstreamEndpoint::valid_http_host(host)
+                    || *port == 0
+                    || is_self_proxy_host(host, *port, local_addr)
+                {
+                    return Err(ShadowsocksError::InvalidServerConfig(
+                        "invalid HTTP proxy address or self-loop".into(),
+                    ));
+                }
+                let user = username.as_deref().unwrap_or("");
+                let pass = password.as_deref().unwrap_or("");
+                if !UpstreamEndpoint::valid_http_auth(user, pass) {
+                    return Err(ShadowsocksError::InvalidServerConfig(
+                        "invalid HTTP Basic credentials".into(),
+                    ));
+                }
+                let basic_auth = (!user.is_empty())
+                    .then(|| format!("Basic {}", STANDARD.encode(format!("{user}:{pass}"))));
+                let proxy = UpstreamHttpProxy {
+                    host: host.into(),
+                    port: *port,
+                    basic_auth,
+                };
+                (
+                    UpstreamDialMode::HttpProxy(Arc::new(proxy)),
+                    format!("{host}:{port}"),
+                )
+            }
+        };
 
         let accept_cancel = CancellationToken::new();
         let loop_accept_cancel = accept_cancel.clone();
@@ -445,7 +504,7 @@ impl ShadowsocksHttpServer {
                             Ok((stream, peer_addr)) => {
                                 let _ = stream.set_nodelay(true);
                                 let conn_ctx = Arc::clone(&context);
-                                let conn_balancer = balancer.clone();
+                                let upstream = primary.clone();
                                 let conn_mitm = mitm_runtime.clone();
                                 let conn_reporter = traffic_reporter.clone();
                                 let conn_dns = Arc::clone(&dns_cache);
@@ -457,12 +516,12 @@ impl ShadowsocksHttpServer {
                                         per_conn_cancel.clone(),
                                         Arc::clone(&monitor),
                                     );
-                                    let conn_fut = serve_http_or_mitm_connection(
+                                    let conn_fut = serve_connection(
                                         wrapped,
                                         peer_addr,
                                         local_addr,
                                         conn_ctx,
-                                        conn_balancer,
+                                        upstream,
                                         conn_mitm,
                                         conn_reporter,
                                         conn_dns,
@@ -501,7 +560,7 @@ impl ShadowsocksHttpServer {
 
         let entry = LoggerEntry::new()
             .with_entry("addr", local_addr.to_string())
-            .with_entry("server", format!("{}:{}", endpoint.host, endpoint.port));
+            .with_entry("server", server_addr);
         info!(entry = entry, "local http proxy listening");
 
         Ok(Self {

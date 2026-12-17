@@ -6,7 +6,10 @@ pub mod proxy;
 pub mod shadowsocks;
 mod traffic_tap;
 
-pub use engine::{CoreError, EngineStartSpec, EngineStatus, LocalProxyEngine, ProxyEngine};
+pub use engine::{
+    CoreError, EngineStartSpec, EngineStatus, ListenerAction, LocalProxyEngine, ProxyEngine,
+    UpstreamEndpoint,
+};
 pub use proxy as mitm_proxy;
 pub use proxy::{LocalRoutePolicy, MitmRuntime};
 pub use shadowsocks::{EndpointConfig, ShadowsocksCipher, ShadowsocksError, ShadowsocksHttpServer};

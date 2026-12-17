@@ -6,7 +6,7 @@ use percent_encoding::percent_decode_str;
 use thiserror::Error;
 use uuid::Uuid;
 
-use super::model::{CipherMethod, ServerConfig, format_host_port};
+use super::model::{CipherMethod, ServerConfig, UpstreamProtocol, format_host_port};
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum SsUrlFormatReason {
@@ -100,8 +100,7 @@ pub fn parse_ss_url(input: &str) -> Result<ServerConfig, SsUrlError> {
         remark: decoded_remark,
         host,
         port,
-        method,
-        password,
+        protocol: UpstreamProtocol::Shadowsocks { method, password },
     })
 }
 

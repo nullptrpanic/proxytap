@@ -11,12 +11,10 @@ use hyper::service::service_fn;
 use hyper::{Request, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
 use proxytap_logger::{LoggerEntry, warn};
-use proxytap_mitm::net_match::is_builtin_bypass_host;
 use proxytap_traffic::{
     HttpAction, HttpKind, TrafficEvent, TrafficReporter, TrafficRoute, TrafficSource, now_unix_ms,
 };
 use shadowsocks_service::local::context::ServiceContext;
-use shadowsocks_service::local::loadbalancing::PingBalancer;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::sync::CancellationToken;
 
@@ -266,7 +264,7 @@ impl<B: hyper::body::Body + Unpin> hyper::body::Body for GuardedBody<B> {
 }
 
 /// Serves a plaintext HTTP/1.1 proxy connection with per-request routing (direct for loopback
-/// and PAC-direct targets, Shadowsocks for proxy targets), per-upstream TCP telemetry records,
+/// and PAC-direct targets, selected upstream for proxy targets), per-upstream TCP telemetry records,
 /// live Header Rewriting (even when MITM is disabled), WebSocket upgrades, and exact post-rewrite
 /// streaming telemetry.
 #[allow(clippy::too_many_arguments)]
@@ -275,7 +273,7 @@ pub(crate) async fn serve_plain_http_connection<S>(
     peer_addr: SocketAddr,
     local_addr: SocketAddr,
     ss_context: Arc<ServiceContext>,
-    ss_balancer: PingBalancer,
+    primary: UpstreamDialMode,
     mitm_runtime: Option<Arc<MitmRuntime>>,
     traffic_reporter: TrafficReporter,
     dns_cache: Arc<RemoteDnsCache>,
@@ -288,7 +286,7 @@ where
     let next_ex_id = Arc::new(AtomicU64::new(1));
     let svc = service_fn(move |req: Request<Incoming>| {
         let ss_context = Arc::clone(&ss_context);
-        let ss_balancer = ss_balancer.clone();
+        let primary = primary.clone();
         let mitm_runtime = mitm_runtime.clone();
         let traffic_reporter = traffic_reporter.clone();
         let dns_cache = Arc::clone(&dns_cache);
@@ -303,7 +301,7 @@ where
                 peer_addr,
                 local_addr,
                 ss_context,
-                ss_balancer,
+                primary,
                 mitm_runtime,
                 traffic_reporter,
                 dns_cache,
@@ -369,7 +367,7 @@ async fn forward_single_plain_http_request(
     peer_addr: SocketAddr,
     local_addr: SocketAddr,
     ss_context: Arc<ServiceContext>,
-    ss_balancer: PingBalancer,
+    primary: UpstreamDialMode,
     mitm_runtime: Option<Arc<MitmRuntime>>,
     traffic_reporter: TrafficReporter,
     dns_cache: Arc<RemoteDnsCache>,
@@ -404,15 +402,8 @@ async fn forward_single_plain_http_request(
         .unwrap_or_else(|| "/".to_string());
     let req_method = req.method().clone();
 
-    let dial_direct = mitm_runtime.as_ref().map_or_else(
-        || is_builtin_bypass_host(&host),
-        |rt| rt.should_route_direct(&host),
-    );
-    let dial_mode = if dial_direct {
-        UpstreamDialMode::Direct
-    } else {
-        UpstreamDialMode::Shadowsocks
-    };
+    let dial_mode = primary.for_host(&host, mitm_runtime.as_deref());
+    let dial_direct = matches!(dial_mode, UpstreamDialMode::Direct);
     let route = if dial_direct {
         TrafficRoute::Direct
     } else {
@@ -432,8 +423,6 @@ async fn forward_single_plain_http_request(
     )
     .await;
 
-    let can_resolve_ip_locally =
-        matches!(dial_mode, UpstreamDialMode::Direct) || ss_balancer.is_empty();
     let (pre_dial_plan, needs_ip_resolution) = mitm_runtime
         .as_ref()
         .map(|rt| {
@@ -442,7 +431,7 @@ async fn forward_single_plain_http_request(
             rt.plan_http_request_policy_pre_resolve(&flow, "http", &origin_path)
         })
         .unwrap_or_default();
-    if pre_dial_plan.blocked && !(needs_ip_resolution && can_resolve_ip_locally) {
+    if pre_dial_plan.blocked && !(needs_ip_resolution && dial_direct) {
         if traffic_reporter.is_recording() {
             let req_conn_id = traffic_reporter.next_conn_id();
             let now = now_unix_ms();
@@ -482,7 +471,7 @@ async fn forward_single_plain_http_request(
         return Err(RelayServiceError::BlockedByRule);
     }
 
-    let connect_result = if needs_ip_resolution && can_resolve_ip_locally {
+    let connect_result = if needs_ip_resolution && dial_direct {
         match resolve_direct_candidates(&host, port, local_addr).await {
             Ok(candidates) if !candidates.is_empty() => {
                 let mut allowed_addrs = Vec::with_capacity(candidates.len());
@@ -552,28 +541,13 @@ async fn forward_single_plain_http_request(
                 connect_direct_candidates(Arc::clone(&ss_context), &host, port, allowed_addrs).await
             }
             Ok(_) => {
-                connect_upstream_tcp(
-                    Arc::clone(&ss_context),
-                    &ss_balancer,
-                    &host,
-                    port,
-                    &dial_mode,
-                    local_addr,
-                )
-                .await
+                connect_upstream_tcp(Arc::clone(&ss_context), &host, port, &dial_mode, local_addr)
+                    .await
             }
             Err(err) => Err(err),
         }
     } else {
-        connect_upstream_tcp(
-            Arc::clone(&ss_context),
-            &ss_balancer,
-            &host,
-            port,
-            &dial_mode,
-            local_addr,
-        )
-        .await
+        connect_upstream_tcp(Arc::clone(&ss_context), &host, port, &dial_mode, local_addr).await
     };
 
     let (upstream, resolved_ip) = match connect_result {
@@ -678,7 +652,9 @@ async fn forward_single_plain_http_request(
             peer_addr,
             local_addr.port(),
         );
-        if initial_ip.is_none() && !dial_direct {
+        if initial_ip.is_none()
+            && let UpstreamDialMode::Shadowsocks(ss_balancer) = &dial_mode
+        {
             dns_cache.resolve_in_background(
                 host.clone(),
                 req_conn_id,

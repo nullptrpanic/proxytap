@@ -5,7 +5,7 @@ use proxytap_core::{CoreError, EndpointConfig, EngineStartSpec, EngineStatus, Pr
 use proxytap_daemon::{DaemonErrorCode, DaemonStatus, SysProxyError};
 use proxytap_transparent::{TransparentBridgeError, TransparentBridgeErrorCode};
 use proxytap_tray::config::{
-    AppLanguage, CipherMethod, Config, ConfigStore, ProxyMode, ServerConfig,
+    AppLanguage, CipherMethod, Config, ConfigStore, ProxyMode, ServerConfig, UpstreamProtocol,
 };
 use proxytap_tray::controller::{SysProxyBackend, TrayAppController};
 use tempfile::tempdir;
@@ -171,8 +171,10 @@ fn sample_config(enabled: bool, mode: ProxyMode) -> Config {
         remark: "东京 01".to_string(),
         host: "jp1.example.com".to_string(),
         port: 8388,
-        method: CipherMethod::Aes256Gcm2022,
-        password: "secret".to_string(),
+        protocol: UpstreamProtocol::Shadowsocks {
+            method: CipherMethod::Aes256Gcm2022,
+            password: "secret".to_string(),
+        },
     };
     Config {
         enabled,
@@ -306,8 +308,10 @@ fn restart_failures_in_select_save_servers_and_save_prefs_roll_back_and_clear_pr
             remark: "新加坡 02".to_string(),
             host: "sg2.example.com".to_string(),
             port: 443,
-            method: CipherMethod::Aes256Gcm,
-            password: "secret".to_string(),
+            protocol: UpstreamProtocol::Shadowsocks {
+                method: CipherMethod::Aes256Gcm,
+                password: "secret".to_string(),
+            },
         });
         store.save(&cfg).unwrap();
 
@@ -586,8 +590,10 @@ fn select_server_hot_swaps_endpoint_and_disabled_transparent_skips_ne_ipc() {
         remark: "新加坡 02".to_string(),
         host: "sg2.example.com".to_string(),
         port: 443,
-        method: CipherMethod::Aes256Gcm,
-        password: "secret".to_string(),
+        protocol: UpstreamProtocol::Shadowsocks {
+            method: CipherMethod::Aes256Gcm,
+            password: "secret".to_string(),
+        },
     });
     store.save(&cfg).unwrap();
 
@@ -3604,8 +3610,10 @@ fn pac_mode_keeps_local_pac_split_consistent_across_transparent_and_sysproxy_tog
             remark: "s1".to_string(),
             host: "127.0.0.1".to_string(),
             port: 8388,
-            method: CipherMethod::Aes256Gcm,
-            password: "secret".to_string(),
+            protocol: UpstreamProtocol::Shadowsocks {
+                method: CipherMethod::Aes256Gcm,
+                password: "secret".to_string(),
+            },
         }],
         ..Config::default()
     };
@@ -4035,4 +4043,112 @@ fn failed_port_apply_does_not_skip_extension_or_reapply_after_disable() {
     ctrl.refresh_helper_status();
     assert!(!ctrl.has_pending_proxy_recovery());
     assert_eq!(sys.calls().last().unwrap(), "clear");
+}
+
+#[test]
+fn http_only_server_handles_plain_and_connect_without_ss_and_switches_cleanly() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
+
+    fn read_head(stream: &mut TcpStream) -> String {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            stream.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+            assert!(head.len() < 8192);
+        }
+        String::from_utf8(head).unwrap()
+    }
+
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dir = tempdir().unwrap();
+    let store = ConfigStore::new(dir.path().into());
+    let mut cfg = sample_config(false, ProxyMode::Global);
+    let mut ss = cfg.servers.pop().unwrap();
+    ss.protocol = UpstreamProtocol::Shadowsocks {
+        method: CipherMethod::Aes256Gcm,
+        password: "test".into(),
+    };
+    ss.host = "127.0.0.1".into();
+    cfg.http.port = 0;
+    cfg.system_proxy_enabled = false;
+    let http: ServerConfig = serde_json::from_value(serde_json::json!({
+        "id":"primary", "host":"127.0.0.1", "port":upstream.local_addr().unwrap().port(),
+        "remark":"HTTP", "protocol":"http", "username":"user", "password":"pass"
+    }))
+    .unwrap();
+    cfg.servers = vec![http.clone()];
+    cfg.selected_server = Some(http.id.clone());
+    store.save(&cfg).unwrap();
+    let engine = Arc::new(proxytap_core::LocalProxyEngine::new().unwrap());
+    let sys = Arc::new(FakeSysProxy::with_status(DaemonStatus::NotRegistered));
+    let ctrl = TrayAppController::new(store.clone(), engine.clone(), sys, None).unwrap();
+    engine.attach_mitm_runtime(ctrl.create_mitm_runtime());
+    engine.attach_traffic_reporter(ctrl.traffic_reporter());
+    ctrl.set_enabled(true).unwrap();
+    let local = || engine.status().http_addr.unwrap();
+    let mock = std::thread::spawn(move || {
+        for target in ["plain.example:80", "tls.example:443", "reject.example:443"] {
+            let (mut socket, _) = upstream.accept().unwrap();
+            let head = read_head(&mut socket);
+            assert!(head.starts_with(&format!("CONNECT {target} HTTP/1.1\r\n")));
+            if target == "reject.example:443" {
+                assert!(!head.contains("Proxy-Authorization"));
+                socket.write_all(b"HTTP/1.1 407 Rejected\r\n\r\n").unwrap();
+                return;
+            }
+            assert!(head.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
+            socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+            if target == "plain.example:80" {
+                let req = read_head(&mut socket);
+                assert!(req.starts_with("GET /test HTTP/1.1"));
+                assert!(!req.to_ascii_lowercase().contains("proxy-authorization"));
+                socket
+                    .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+            } else {
+                let mut buf = [0; 4];
+                socket.read_exact(&mut buf).unwrap();
+                assert_eq!(&buf, b"\x00req");
+                socket.write_all(b"pong").unwrap();
+            }
+        }
+    });
+    let mut plain = TcpStream::connect(local()).unwrap();
+    plain.write_all(b"GET http://plain.example/test HTTP/1.1\r\nHost: plain.example\r\nProxy-Authorization: Basic untrusted\r\n\r\n").unwrap();
+    assert!(read_head(&mut plain).starts_with("HTTP/1.1 204"));
+    let mut tunnel = TcpStream::connect(local()).unwrap();
+    tunnel
+        .write_all(b"CONNECT tls.example:443 HTTP/1.1\r\nHost: tls.example\r\n\r\n")
+        .unwrap();
+    assert!(read_head(&mut tunnel).starts_with("HTTP/1.1 200"));
+
+    ctrl.save_servers(vec![http.clone(), ss.clone()], Some(ss.id.clone()))
+        .unwrap();
+    assert!(engine.status().running);
+    // Binary prefix makes the tunnel distinguishable from a partial HTTP method.
+    tunnel.write_all(b"\x00req").unwrap();
+    let mut reply = [0; 4];
+    tunnel.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"pong");
+
+    ctrl.select_server(&http.id).unwrap();
+    let mut open = serde_json::to_value(&http).unwrap();
+    open.as_object_mut().unwrap().remove("username");
+    open.as_object_mut().unwrap().remove("password");
+    ctrl.save_servers(vec![serde_json::from_value(open).unwrap()], Some(http.id))
+        .unwrap();
+    let mut rejected = TcpStream::connect(local()).unwrap();
+    rejected
+        .write_all(b"CONNECT reject.example:443 HTTP/1.1\r\nHost: reject.example\r\n\r\n")
+        .unwrap();
+    assert!(read_head(&mut rejected).starts_with("HTTP/1.1 502"));
+    mock.join().unwrap();
+    assert_eq!(ctrl.config().selected(), store.load().unwrap().selected());
+    ctrl.set_enabled(false).unwrap();
 }

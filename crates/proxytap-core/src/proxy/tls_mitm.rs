@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use proxytap_logger::{LoggerEntry, debug, warn};
-use proxytap_mitm::net_match::{is_builtin_bypass_host, strip_brackets};
+use proxytap_mitm::net_match::strip_brackets;
 use proxytap_mitm::{BlockedConnectMatch, MitmFlowContext};
 use proxytap_traffic::protocol::parse_tls_client_hello;
 use proxytap_traffic::{
@@ -124,11 +124,45 @@ struct CompletedMitmHandshake<S> {
 /// and delegating plaintext/fallback HTTP traffic cleanly.
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_http_or_mitm_connection<S>(
-    mut stream: S,
+    stream: S,
     peer_addr: SocketAddr,
     local_addr: SocketAddr,
     ss_context: Arc<ServiceContext>,
     ss_balancer: PingBalancer,
+    mitm_runtime: Option<Arc<MitmRuntime>>,
+    traffic_reporter: TrafficReporter,
+    dns_cache: Arc<RemoteDnsCache>,
+    conn_cancel: CancellationToken,
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let primary = if ss_balancer.is_empty() {
+        UpstreamDialMode::Direct
+    } else {
+        UpstreamDialMode::Shadowsocks(ss_balancer)
+    };
+    serve_connection(
+        stream,
+        peer_addr,
+        local_addr,
+        ss_context,
+        primary,
+        mitm_runtime,
+        traffic_reporter,
+        dns_cache,
+        conn_cancel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn serve_connection<S>(
+    mut stream: S,
+    peer_addr: SocketAddr,
+    local_addr: SocketAddr,
+    ss_context: Arc<ServiceContext>,
+    primary: UpstreamDialMode,
     mitm_runtime: Option<Arc<MitmRuntime>>,
     traffic_reporter: TrafficReporter,
     dns_cache: Arc<RemoteDnsCache>,
@@ -150,7 +184,7 @@ where
         };
 
     // Plaintext HTTP (non-CONNECT): per-request HTTP/1.1 proxy forwarding so keep-alive
-    // connections route every request independently (loopback direct vs Shadowsocks),
+    // connections route every request independently (direct or selected upstream),
     // hot-apply newly added header rewrite rules, record exact per-upstream TCP endpoints,
     // and stream arbitrary binary bodies safely.
     if !is_connect_candidate {
@@ -181,7 +215,7 @@ where
             peer_addr,
             local_addr,
             ss_context,
-            ss_balancer,
+            primary,
             mitm_runtime,
             traffic_reporter,
             dns_cache,
@@ -254,7 +288,7 @@ where
             .as_ref()
             .is_some_and(|rt| rt.is_enabled() && rt.might_match_https_after_sni(&flow_ctx));
     let enter_tls_inspector = should_decrypt || ip_sni_probe;
-    let dial_mode = select_connect_dial_mode(&parsed, mitm_runtime.as_deref());
+    let dial_mode = select_connect_dial_mode(&parsed, mitm_runtime.as_deref(), primary);
 
     // Whole-host `*` Block (port 443 HTTPS, port 80 HTTP, or any-port `*` scheme):
     // NEVER dials upstream TCP or runs upstream DNS. When Traffic Dashboard is recording,
@@ -293,7 +327,6 @@ where
         peer_addr,
         local_addr,
         ss_context,
-        &ss_balancer,
         recording,
         &traffic_reporter,
         &dns_cache,
@@ -376,22 +409,18 @@ async fn reject_connect<S: AsyncWrite + Unpin>(
 pub(crate) fn select_connect_dial_mode(
     parsed: &ParsedConnect,
     mitm_runtime: Option<&MitmRuntime>,
+    primary: UpstreamDialMode,
 ) -> UpstreamDialMode {
-    if let Some(custom_proxy) = parsed.upstream_proxy.clone() {
-        UpstreamDialMode::HttpProxy(custom_proxy)
+    if let Some(custom_proxy) = &parsed.upstream_proxy {
+        UpstreamDialMode::HttpProxy(Arc::new(custom_proxy.clone()))
     } else if parsed.from_transparent {
         if parsed.transparent_direct || is_loopback_host(&parsed.host) {
             UpstreamDialMode::Direct
         } else {
-            UpstreamDialMode::Shadowsocks
+            primary
         }
-    } else if mitm_runtime.map_or_else(
-        || is_builtin_bypass_host(&parsed.host),
-        |rt| rt.should_route_direct(&parsed.host),
-    ) {
-        UpstreamDialMode::Direct
     } else {
-        UpstreamDialMode::Shadowsocks
+        primary.for_host(&parsed.host, mitm_runtime)
     }
 }
 
@@ -409,7 +438,6 @@ async fn establish_connect_tunnel<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
     peer_addr: SocketAddr,
     local_addr: SocketAddr,
     ss_context: Arc<ServiceContext>,
-    ss_balancer: &PingBalancer,
     recording: bool,
     traffic_reporter: &TrafficReporter,
     dns_cache: &Arc<RemoteDnsCache>,
@@ -474,7 +502,6 @@ async fn establish_connect_tunnel<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
     };
     let (upstream_tcp, resolved_ip) = match connect_upstream_tcp(
         Arc::clone(&ss_context),
-        ss_balancer,
         dial_host,
         parsed.port,
         dial_mode,
@@ -538,7 +565,7 @@ async fn establish_connect_tunnel<S: AsyncRead + AsyncWrite + Unpin + Send + 'st
     if recording
         && initial_dest_ip.is_none()
         && resolved_ip.is_none()
-        && matches!(dial_mode, UpstreamDialMode::Shadowsocks)
+        && let UpstreamDialMode::Shadowsocks(ss_balancer) = dial_mode
     {
         dns_cache.resolve_in_background(
             parsed.host.clone(),

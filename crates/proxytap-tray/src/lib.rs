@@ -5,7 +5,7 @@ pub mod tray;
 
 pub use config::{
     AppLanguage, CipherMethod, Config, ConfigError, ConfigStore, ProxyMode, ServerConfig,
-    SsUrlError, SsUrlFormatReason, parse_ss_url,
+    SsUrlError, SsUrlFormatReason, UpstreamProtocol, parse_ss_url,
 };
 pub use controller::{
     ControllerError, MitmToggleOutcome, RealSysProxyBackend, SysProxyBackend, TrayAppController,

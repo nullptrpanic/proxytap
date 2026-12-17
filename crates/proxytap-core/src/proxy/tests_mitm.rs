@@ -97,8 +97,21 @@ fn parse_connect_authenticates_internal_transparent_headers() {
     assert!(spoofed.app_identities.is_empty());
 }
 
-#[test]
-fn select_connect_dial_mode_honors_pac_split_regardless_of_mitm_state() {
+#[tokio::test]
+async fn select_connect_dial_mode_honors_pac_split_regardless_of_mitm_state() {
+    use shadowsocks::config::Mode;
+    use shadowsocks_service::local::{context::ServiceContext, loadbalancing::PingBalancerBuilder};
+    let ss = UpstreamDialMode::Shadowsocks(
+        PingBalancerBuilder::new(Arc::new(ServiceContext::new()), Mode::TcpOnly)
+            .build()
+            .await
+            .unwrap(),
+    );
+    let primary = UpstreamDialMode::HttpProxy(Arc::new(UpstreamHttpProxy {
+        host: "proxy.example".into(),
+        port: 3128,
+        basic_auth: None,
+    }));
     let dir = tempfile::tempdir().unwrap();
     let ca = Arc::new(MitmCaManager::new(dir.path().to_path_buf()));
 
@@ -131,7 +144,7 @@ fn select_connect_dial_mode_honors_pac_split_regardless_of_mitm_state() {
         .unwrap();
         assert!(
             matches!(
-                super::tls_mitm::select_connect_dial_mode(&baidu, Some(&rt)),
+                super::tls_mitm::select_connect_dial_mode(&baidu, Some(&rt), primary.clone()),
                 UpstreamDialMode::Direct
             ),
             "unmatched domestic host must dial Direct when mitm_enabled={mitm_enabled}"
@@ -144,11 +157,16 @@ fn select_connect_dial_mode_honors_pac_split_regardless_of_mitm_state() {
         .unwrap();
         assert!(
             matches!(
-                super::tls_mitm::select_connect_dial_mode(&google, Some(&rt)),
-                UpstreamDialMode::Shadowsocks
+                super::tls_mitm::select_connect_dial_mode(&google, Some(&rt), primary.clone()),
+                UpstreamDialMode::HttpProxy(_)
             ),
-            "GFWList proxy domain must dial Shadowsocks when mitm_enabled={mitm_enabled}"
+            "GFWList proxy domain must use the selected proxy when mitm_enabled={mitm_enabled}"
         );
+
+        assert!(matches!(
+            super::tls_mitm::select_connect_dial_mode(&google, Some(&rt), ss.clone()),
+            UpstreamDialMode::Shadowsocks(_)
+        ));
 
         let dl_google = parse_connect_request(
             b"CONNECT dl.google.com:443 HTTP/1.1\r\nHost: dl.google.com:443\r\n\r\n",
@@ -157,17 +175,35 @@ fn select_connect_dial_mode_honors_pac_split_regardless_of_mitm_state() {
         .unwrap();
         assert!(
             matches!(
-                super::tls_mitm::select_connect_dial_mode(&dl_google, Some(&rt)),
+                super::tls_mitm::select_connect_dial_mode(&dl_google, Some(&rt), primary.clone()),
                 UpstreamDialMode::Direct
             ),
             "direct override domain must dial Direct when mitm_enabled={mitm_enabled}"
         );
 
-        // Switching policy to AlwaysProxy (Global mode) routes non-loopback domains via Shadowsocks.
+        // Authenticated transparent rules outrank PAC and can override the selected HTTP node.
+        let route = |action: &str| {
+            let head = format!(
+                "CONNECT www.baidu.com:443 HTTP/1.1\r\nHost: www.baidu.com\r\nX-ProxyTap-Token: tok\r\nX-ProxyTap-Route: {action}\r\nX-ProxyTap-Upstream: custom.example:8080\r\n\r\n"
+            );
+            let req = parse_connect_request(head.as_bytes(), "tok").unwrap();
+            super::tls_mitm::select_connect_dial_mode(&req, Some(&rt), primary.clone())
+        };
+        assert!(matches!(route("proxy"),UpstreamDialMode::HttpProxy(p) if p.host=="proxy.example"));
+        assert!(
+            matches!(route("upstream"),UpstreamDialMode::HttpProxy(p) if p.host=="custom.example")
+        );
+        assert!(matches!(route("direct"), UpstreamDialMode::Direct));
+
+        // Global mode uses the selected upstream for non-local domains.
         rt.update_route_policy(LocalRoutePolicy::AlwaysProxy);
         assert!(matches!(
-            super::tls_mitm::select_connect_dial_mode(&baidu, Some(&rt)),
-            UpstreamDialMode::Shadowsocks
+            super::tls_mitm::select_connect_dial_mode(&baidu, Some(&rt), ss.clone()),
+            UpstreamDialMode::Shadowsocks(_)
+        ));
+        assert!(matches!(
+            super::tls_mitm::select_connect_dial_mode(&baidu, Some(&rt), primary.clone()),
+            UpstreamDialMode::HttpProxy(_)
         ));
     }
 }

@@ -9,7 +9,6 @@ use std::time::Duration;
 use proxytap_mitm::net_match::strip_brackets;
 use shadowsocks::relay::socks5::Address;
 use shadowsocks_service::local::context::ServiceContext;
-use shadowsocks_service::local::loadbalancing::PingBalancer;
 use shadowsocks_service::local::net::AutoProxyClientStream;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpStream, lookup_host};
@@ -528,50 +527,51 @@ pub(crate) async fn connect_direct_candidates(
 
 pub(crate) async fn connect_upstream_tcp(
     ss_context: Arc<ServiceContext>,
-    ss_balancer: &PingBalancer,
     host: &str,
     port: u16,
     mode: &UpstreamDialMode,
     local_addr: SocketAddr,
 ) -> Result<(UpstreamStream, Option<String>), String> {
-    if let UpstreamDialMode::HttpProxy(proxy) = mode {
-        return connect_via_upstream_http_proxy(proxy, host, port, local_addr).await;
-    }
-
-    let stripped = strip_brackets(host.trim());
-    if matches!(mode, UpstreamDialMode::Direct) || ss_balancer.is_empty() {
-        let candidates = direct_candidates(host, port, local_addr, DnsFailure::RetryByName).await?;
-        if !candidates.is_empty() {
-            return connect_direct_candidates(ss_context, host, port, candidates).await;
+    let ss_balancer = match mode {
+        UpstreamDialMode::HttpProxy(proxy) => {
+            return connect_via_upstream_http_proxy(proxy, host, port, local_addr).await;
         }
+        UpstreamDialMode::Shadowsocks(balancer) => balancer,
+        UpstreamDialMode::Direct => {
+            let candidates =
+                direct_candidates(host, port, local_addr, DnsFailure::RetryByName).await?;
+            if !candidates.is_empty() {
+                return connect_direct_candidates(ss_context, host, port, candidates).await;
+            }
 
-        let addr = build_socks_address(host, port);
-        let stream = tokio::time::timeout(
-            UPSTREAM_CONNECT_TIMEOUT,
-            AutoProxyClientStream::connect_bypassed(ss_context, &addr),
-        )
-        .await
-        .map_err(|_| format!("direct connect to {host}:{port} timed out"))?
-        .map_err(|e| format!("direct connect to {host}:{port} failed: {e}"))?;
-        Ok((UpstreamStream::Shadowsocks(Box::new(stream)), None))
-    } else {
-        let addr = build_socks_address(host, port);
-        let literal_ip = stripped.parse::<IpAddr>().ok().map(|ip| ip.to_string());
-        let server = ss_balancer.best_tcp_server();
-        let stream = tokio::time::timeout(
-            UPSTREAM_CONNECT_TIMEOUT,
-            AutoProxyClientStream::connect_with_opts(
-                ss_context,
-                server.as_ref(),
-                &addr,
-                server.connect_opts_ref(),
-            ),
-        )
-        .await
-        .map_err(|_| format!("shadowsocks connect to {host}:{port} timed out"))?
-        .map_err(|e| format!("shadowsocks connect to {host}:{port} failed: {e}"))?;
-        Ok((UpstreamStream::Shadowsocks(Box::new(stream)), literal_ip))
-    }
+            let addr = build_socks_address(host, port);
+            let stream = tokio::time::timeout(
+                UPSTREAM_CONNECT_TIMEOUT,
+                AutoProxyClientStream::connect_bypassed(ss_context, &addr),
+            )
+            .await
+            .map_err(|_| format!("direct connect to {host}:{port} timed out"))?
+            .map_err(|e| format!("direct connect to {host}:{port} failed: {e}"))?;
+            return Ok((UpstreamStream::Shadowsocks(Box::new(stream)), None));
+        }
+    };
+    let stripped = strip_brackets(host.trim());
+    let addr = build_socks_address(host, port);
+    let literal_ip = stripped.parse::<IpAddr>().ok().map(|ip| ip.to_string());
+    let server = ss_balancer.best_tcp_server();
+    let stream = tokio::time::timeout(
+        UPSTREAM_CONNECT_TIMEOUT,
+        AutoProxyClientStream::connect_with_opts(
+            ss_context,
+            server.as_ref(),
+            &addr,
+            server.connect_opts_ref(),
+        ),
+    )
+    .await
+    .map_err(|_| format!("shadowsocks connect to {host}:{port} timed out"))?
+    .map_err(|e| format!("shadowsocks connect to {host}:{port} failed: {e}"))?;
+    Ok((UpstreamStream::Shadowsocks(Box::new(stream)), literal_ip))
 }
 
 pub(crate) fn build_socks_address(host: &str, port: u16) -> Address {

@@ -1,5 +1,5 @@
 use proxytap_core::pac::effective_connect_host;
-use proxytap_core::{EndpointConfig, ShadowsocksCipher};
+use proxytap_core::{EndpointConfig, ShadowsocksCipher, UpstreamEndpoint};
 pub use proxytap_i18n::AppLanguage;
 use proxytap_mitm::MitmConfig;
 use proxytap_transparent::{TransparentConfig, TransparentMode};
@@ -48,8 +48,41 @@ pub struct ServerConfig {
     pub remark: String,
     pub host: String,
     pub port: u16,
-    pub method: CipherMethod,
-    pub password: String,
+    #[serde(flatten, deserialize_with = "read_protocol")]
+    pub protocol: UpstreamProtocol,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "protocol", rename_all = "lowercase")]
+pub enum UpstreamProtocol {
+    Shadowsocks {
+        method: CipherMethod,
+        password: String,
+    },
+    Http {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+    },
+}
+
+impl std::fmt::Debug for UpstreamProtocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Shadowsocks { method, .. } => f.debug_tuple("Shadowsocks").field(method).finish(),
+            Self::Http { .. } => f.write_str("Http"),
+        }
+    }
+}
+
+// Untagged records from earlier releases are always SS. Never infer HTTP from missing fields.
+fn read_protocol<'de, D: serde::Deserializer<'de>>(d: D) -> Result<UpstreamProtocol, D::Error> {
+    let mut fields = serde_json::Map::deserialize(d)?;
+    fields
+        .entry("protocol")
+        .or_insert_with(|| "shadowsocks".into());
+    serde_json::from_value(fields.into()).map_err(serde::de::Error::custom)
 }
 
 impl ServerConfig {
@@ -62,12 +95,22 @@ impl ServerConfig {
         }
     }
 
-    pub fn to_endpoint(&self) -> EndpointConfig {
-        EndpointConfig {
-            host: self.host.clone(),
-            port: self.port,
-            cipher: self.method,
-            password: self.password.clone(),
+    pub fn to_endpoint(&self) -> UpstreamEndpoint {
+        match &self.protocol {
+            UpstreamProtocol::Shadowsocks { method, password } => {
+                UpstreamEndpoint::Shadowsocks(EndpointConfig {
+                    host: self.host.clone(),
+                    port: self.port,
+                    cipher: *method,
+                    password: password.clone(),
+                })
+            }
+            UpstreamProtocol::Http { username, password } => UpstreamEndpoint::Http {
+                host: self.host.clone(),
+                port: self.port,
+                username: username.clone(),
+                password: password.clone(),
+            },
         }
     }
 }

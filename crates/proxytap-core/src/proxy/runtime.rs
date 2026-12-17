@@ -33,10 +33,10 @@ const UPSTREAM_TLS_SESSION_TTL: Duration = Duration::from_secs(300);
 /// `http_proxy=http://127.0.0.1:<port>`) dial upstream, completely independent of MITM state.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum LocalRoutePolicy {
-    /// Route all non-LAN/non-loopback traffic upstream via Shadowsocks (Global mode).
+    /// Route all non-LAN/non-loopback traffic through the selected server (Global mode).
     #[default]
     AlwaysProxy,
-    /// In PAC / Rule mode, route matching GFWList + user proxy domains via Shadowsocks and
+    /// In PAC / Rule mode, route matching GFWList + user proxy domains through the selected server and
     /// dial non-matching / direct-override / LAN hosts directly.
     PacSplit {
         proxy_domains: HashSet<String>,
@@ -45,7 +45,7 @@ pub enum LocalRoutePolicy {
 }
 
 impl LocalRoutePolicy {
-    /// Returns `true` if `host` should dial upstream directly instead of via Shadowsocks.
+    /// Returns `true` if `host` should dial upstream directly instead of via the selected server.
     pub fn should_dial_direct(&self, host: &str) -> bool {
         if is_builtin_bypass_host(host) {
             return true;

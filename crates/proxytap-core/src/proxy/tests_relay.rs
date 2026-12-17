@@ -2179,9 +2179,7 @@ async fn plain_http_blocked_and_502_register_pending_process_backfill() {
         UrlScheme,
     };
     use proxytap_traffic::{ProcessInfo, TrafficConfig, TrafficHub};
-    use shadowsocks::config::Mode;
     use shadowsocks_service::local::context::ServiceContext;
-    use shadowsocks_service::local::loadbalancing::PingBalancerBuilder;
     use std::net::SocketAddr;
     use std::sync::Mutex;
 
@@ -2213,10 +2211,6 @@ async fn plain_http_blocked_and_502_register_pending_process_backfill() {
     };
     let mitm = MitmRuntime::new(ca, cfg, "tok".to_string());
     let ss_ctx = Arc::new(ServiceContext::new());
-    let balancer = PingBalancerBuilder::new(Arc::clone(&ss_ctx), Mode::TcpOnly)
-        .build()
-        .await
-        .unwrap();
     let dns_cache = RemoteDnsCache::new();
     let peer: SocketAddr = "127.0.0.1:54321".parse().unwrap();
     let local: SocketAddr = "127.0.0.1:1087".parse().unwrap();
@@ -2234,7 +2228,7 @@ async fn plain_http_blocked_and_502_register_pending_process_backfill() {
             peer,
             local,
             Arc::clone(&ss_ctx),
-            balancer.clone(),
+            super::connect::UpstreamDialMode::Direct,
             Some(Arc::clone(&mitm)),
             reporter.clone(),
             Arc::clone(&dns_cache),
@@ -2295,7 +2289,7 @@ async fn plain_http_blocked_and_502_register_pending_process_backfill() {
             peer,
             local,
             Arc::clone(&ss_ctx),
-            balancer.clone(),
+            super::connect::UpstreamDialMode::Direct,
             Some(Arc::clone(&mitm)),
             reporter.clone(),
             Arc::clone(&dns_cache),

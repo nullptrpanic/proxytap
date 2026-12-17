@@ -6,8 +6,9 @@ use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, IndexPath};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use proxytap_core::UpstreamEndpoint;
 use proxytap_i18n::{t, tf};
-use proxytap_tray::config::{AppLanguage, CipherMethod, ServerConfig};
+use proxytap_tray::config::{AppLanguage, CipherMethod, ServerConfig, UpstreamProtocol};
 use uuid::Uuid;
 
 use super::i18n::format_controller_error;
@@ -16,14 +17,17 @@ use super::tooltip::HoverTooltipExt;
 use super::window_shell::close_window_deferred;
 use super::{NoticeCallback, SharedController};
 
+const HTTP: &str = "HTTP (CONNECT)";
+const SS: &str = "Shadowsocks";
+const DEFAULT_CIPHER: CipherMethod = CipherMethod::Aes256Gcm2022;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ServerDraft {
     id: String,
     remark: String,
     host: String,
     port_text: String,
-    method: CipherMethod,
-    password: String,
+    protocol: UpstreamProtocol,
 }
 
 impl ServerDraft {
@@ -33,8 +37,7 @@ impl ServerDraft {
             remark: cfg.remark,
             host: cfg.host,
             port_text: cfg.port.to_string(),
-            method: cfg.method,
-            password: cfg.password,
+            protocol: cfg.protocol,
         }
     }
 
@@ -51,20 +54,37 @@ impl ServerDraft {
         }
     }
 
-    fn endpoint_summary(&self, lang: AppLanguage) -> String {
-        if self.host.is_empty() {
-            format!(
-                "{} · {}",
-                t!(lang, "servers.address_not_set"),
-                self.method.as_str()
-            )
+    fn is_http(&self) -> bool {
+        matches!(self.protocol, UpstreamProtocol::Http { .. })
+    }
+
+    fn set_http(&mut self, http: bool) {
+        if self.is_http() == http {
+            return;
+        }
+        // A protocol change must never reuse a secret from the other protocol.
+        self.protocol = if http {
+            UpstreamProtocol::Http {
+                username: None,
+                password: None,
+            }
         } else {
-            format!(
-                "{}:{} · {}",
-                self.host,
-                self.port_text,
-                self.method.as_str()
-            )
+            UpstreamProtocol::Shadowsocks {
+                method: DEFAULT_CIPHER,
+                password: String::new(),
+            }
+        };
+    }
+
+    fn endpoint_summary(&self, lang: AppLanguage) -> String {
+        let address = if self.host.is_empty() {
+            t!(lang, "servers.address_not_set").to_string()
+        } else {
+            format!("{}:{}", self.host, self.port_text)
+        };
+        match &self.protocol {
+            UpstreamProtocol::Shadowsocks { method, .. } => format!("{address} · {method}"),
+            UpstreamProtocol::Http { .. } => format!("{address} · {HTTP}"),
         }
     }
 
@@ -75,16 +95,29 @@ impl ServerDraft {
         }
         let port =
             parse_port_field(&self.port_text).map_err(|_| t!(lang, "servers.err.invalid_port"))?;
-        if self.password.is_empty() {
-            return Err(t!(lang, "servers.err.missing_password"));
+        match &self.protocol {
+            UpstreamProtocol::Shadowsocks { password, .. } if password.is_empty() => {
+                return Err(t!(lang, "servers.err.missing_password"));
+            }
+            UpstreamProtocol::Http { username, password } => {
+                if !UpstreamEndpoint::valid_http_host(&host) {
+                    return Err(t!(lang, "servers.err.invalid_http_host"));
+                }
+                if !UpstreamEndpoint::valid_http_auth(
+                    username.as_deref().unwrap_or_default(),
+                    password.as_deref().unwrap_or_default(),
+                ) {
+                    return Err(t!(lang, "servers.err.invalid_http_auth"));
+                }
+            }
+            _ => {}
         }
         Ok(ServerConfig {
             id: self.id,
             remark: self.remark.trim().to_string(),
             host,
             port,
-            method: self.method,
-            password: self.password,
+            protocol: self.protocol,
         })
     }
 }
@@ -118,11 +151,13 @@ pub struct ServersView {
     selected_idx: Option<usize>,
     host_input: Entity<InputState>,
     port_input: Entity<InputState>,
+    protocol_select: Entity<SelectState<Vec<&'static str>>>,
     cipher_select: Entity<SelectState<Vec<&'static str>>>,
+    username_input: Entity<InputState>,
     password_input: Entity<InputState>,
     remark_input: Entity<InputState>,
-    selected_cipher: CipherMethod,
     saving: bool,
+    _protocol_sub: Subscription,
     _cipher_sub: Subscription,
 }
 
@@ -138,10 +173,21 @@ impl ServersView {
             InputState::new(window, cx).placeholder(t!(lang, "servers.placeholder.host"))
         });
         let port_input = cx.new(|cx| InputState::new(window, cx).placeholder("8388"));
+        let username_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t!(lang, "servers.placeholder.username"))
+        });
+        let protocol_select = cx.new(|cx| {
+            SelectState::new(
+                vec![SS, HTTP],
+                Some(IndexPath::default().row(0)),
+                window,
+                cx,
+            )
+        });
         let cipher_select = cx.new(|cx| {
             SelectState::new(
                 cipher_items(),
-                Some(cipher_index(CipherMethod::Aes256Gcm2022)),
+                Some(cipher_index(DEFAULT_CIPHER)),
                 window,
                 cx,
             )
@@ -155,19 +201,33 @@ impl ServersView {
             InputState::new(window, cx).placeholder(t!(lang, "servers.placeholder.remark"))
         });
 
+        let protocol_sub = cx.subscribe_in(
+            &protocol_select,
+            window,
+            |this, _, event: &SelectEvent<Vec<&'static str>>, window, cx| {
+                if let SelectEvent::Confirm(Some(label)) = event
+                    && let Some(idx) = this.selected_idx
+                    && let Some(draft) = this.drafts.get_mut(idx)
+                    && !this.saving
+                    && draft.is_http() != (*label == HTTP)
+                {
+                    draft.set_http(*label == HTTP);
+                    this.load_protocol_inputs(window, cx);
+                    cx.notify();
+                }
+            },
+        );
         let cipher_sub = cx.subscribe_in(
             &cipher_select,
             window,
             |this, _, event: &SelectEvent<Vec<&'static str>>, _window, cx| {
                 if let SelectEvent::Confirm(Some(raw)) = event
-                    && let Ok(method) = raw.parse::<CipherMethod>()
+                    && let Ok(value) = raw.parse::<CipherMethod>()
+                    && let Some(idx) = this.selected_idx
+                    && let Some(draft) = this.drafts.get_mut(idx)
+                    && let UpstreamProtocol::Shadowsocks { method, .. } = &mut draft.protocol
                 {
-                    this.selected_cipher = method;
-                    if let Some(idx) = this.selected_idx
-                        && let Some(draft) = this.drafts.get_mut(idx)
-                    {
-                        draft.method = method;
-                    }
+                    *method = value;
                     cx.notify();
                 }
             },
@@ -182,10 +242,12 @@ impl ServersView {
             selected_idx: None,
             host_input,
             port_input,
+            protocol_select,
+            username_input,
             cipher_select,
             password_input,
             remark_input,
-            selected_cipher: CipherMethod::Aes256Gcm2022,
+            _protocol_sub: protocol_sub,
             saving: false,
             _cipher_sub: cipher_sub,
         };
@@ -215,18 +277,22 @@ impl ServersView {
         cx.notify();
     }
 
-    fn current_drafts_with_live_inputs(&self, cx: &App) -> Vec<ServerDraft> {
-        let mut snap = self.drafts.clone();
-        if let Some(idx) = self.selected_idx
-            && let Some(draft) = snap.get_mut(idx)
-        {
-            draft.host = self.host_input.read(cx).value().trim().to_string();
-            draft.port_text = self.port_input.read(cx).value().trim().to_string();
-            draft.method = self.selected_cipher;
-            draft.password = self.password_input.read(cx).value().to_string();
-            draft.remark = self.remark_input.read(cx).value().trim().to_string();
+    fn selected_with_inputs(&self, cx: &App) -> Option<(usize, ServerDraft)> {
+        let idx = self.selected_idx?;
+        let mut draft = self.drafts.get(idx)?.clone();
+        draft.host = self.host_input.read(cx).value().trim().to_string();
+        draft.port_text = self.port_input.read(cx).value().trim().to_string();
+        draft.remark = self.remark_input.read(cx).value().trim().to_string();
+        let secret = self.password_input.read(cx).value().to_string();
+        match &mut draft.protocol {
+            UpstreamProtocol::Shadowsocks { password, .. } => *password = secret,
+            UpstreamProtocol::Http { username, password } => {
+                let user = self.username_input.read(cx).value().trim().to_string();
+                *username = (!user.is_empty()).then_some(user);
+                *password = (!secret.is_empty()).then_some(secret);
+            }
         }
-        snap
+        Some((idx, draft))
     }
 
     pub fn has_unsaved_changes(&self, cx: &App) -> bool {
@@ -234,8 +300,16 @@ impl ServersView {
             .selected_idx
             .and_then(|i| self.drafts.get(i))
             .map(|s| s.id.clone());
+        let live = self.selected_with_inputs(cx);
         cur_selected_id != self.baseline_selected_id
-            || self.current_drafts_with_live_inputs(cx) != self.baseline_drafts
+            || self.drafts.len() != self.baseline_drafts.len()
+            || self.drafts.iter().enumerate().any(|(i, draft)| {
+                let current = live
+                    .as_ref()
+                    .filter(|(idx, _)| *idx == i)
+                    .map_or(draft, |(_, d)| d);
+                current != &self.baseline_drafts[i]
+            })
     }
 
     /// Refreshes server state when refocusing the window without discarding unsaved user edits.
@@ -290,54 +364,53 @@ impl ServersView {
     }
 
     fn flush_inputs_into_selected(&mut self, cx: &App) {
-        let Some(idx) = self.selected_idx else {
-            return;
-        };
-        if let Some(draft) = self.drafts.get_mut(idx) {
-            draft.host = self.host_input.read(cx).value().trim().to_string();
-            draft.port_text = self.port_input.read(cx).value().trim().to_string();
-            draft.method = self.selected_cipher;
-            draft.password = self.password_input.read(cx).value().to_string();
-            draft.remark = self.remark_input.read(cx).value().trim().to_string();
+        if let Some((idx, draft)) = self.selected_with_inputs(cx) {
+            self.drafts[idx] = draft;
         }
     }
 
+    fn load_protocol_inputs(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let protocol = self
+            .selected_idx
+            .and_then(|i| self.drafts.get(i))
+            .map(|d| &d.protocol);
+        let (method, user, secret) = match protocol {
+            Some(UpstreamProtocol::Shadowsocks { method, password }) => {
+                (*method, "", password.as_str())
+            }
+            Some(UpstreamProtocol::Http { username, password }) => (
+                DEFAULT_CIPHER,
+                username.as_deref().unwrap_or_default(),
+                password.as_deref().unwrap_or_default(),
+            ),
+            None => (DEFAULT_CIPHER, "", ""),
+        };
+
+        self.cipher_select.update(cx, |s, cx| {
+            s.set_selected_index(Some(cipher_index(method)), window, cx)
+        });
+        self.username_input
+            .update(cx, |s, cx| s.set_value(user.to_string(), window, cx));
+        self.password_input
+            .update(cx, |s, cx| s.set_value(secret.to_string(), window, cx));
+    }
+
     fn load_selected_into_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let current = self.selected_idx.and_then(|i| self.drafts.get(i)).cloned();
-        match current {
-            Some(draft) => {
-                self.selected_cipher = draft.method;
-                self.cipher_select.update(cx, |s, cx| {
-                    s.set_selected_index(Some(cipher_index(draft.method)), window, cx);
-                });
-                self.host_input
-                    .update(cx, |s, cx| s.set_value(draft.host, window, cx));
-                self.port_input
-                    .update(cx, |s, cx| s.set_value(draft.port_text, window, cx));
-                self.password_input
-                    .update(cx, |s, cx| s.set_value(draft.password, window, cx));
-                self.remark_input
-                    .update(cx, |s, cx| s.set_value(draft.remark, window, cx));
-            }
-            None => {
-                self.selected_cipher = CipherMethod::Aes256Gcm2022;
-                self.cipher_select.update(cx, |s, cx| {
-                    s.set_selected_index(
-                        Some(cipher_index(CipherMethod::Aes256Gcm2022)),
-                        window,
-                        cx,
-                    );
-                });
-                self.host_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                self.port_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                self.password_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                self.remark_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-            }
+        let draft = self.selected_idx.and_then(|i| self.drafts.get(i));
+        let row = usize::from(draft.is_some_and(ServerDraft::is_http));
+        self.protocol_select.update(cx, |s, cx| {
+            s.set_selected_index(Some(IndexPath::default().row(row)), window, cx)
+        });
+        for (input, value) in [
+            (&self.host_input, draft.map(|d| &d.host)),
+            (&self.port_input, draft.map(|d| &d.port_text)),
+            (&self.remark_input, draft.map(|d| &d.remark)),
+        ] {
+            input.update(cx, |s, cx| {
+                s.set_value(value.cloned().unwrap_or_default(), window, cx)
+            });
         }
+        self.load_protocol_inputs(window, cx);
     }
 
     fn select_index(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -363,8 +436,10 @@ impl ServersView {
             remark,
             host: String::new(),
             port_text: "8388".to_string(),
-            method: CipherMethod::Aes256Gcm2022,
-            password: String::new(),
+            protocol: UpstreamProtocol::Shadowsocks {
+                method: DEFAULT_CIPHER,
+                password: String::new(),
+            },
         });
         self.selected_idx = Some(self.drafts.len() - 1);
         self.load_selected_into_inputs(window, cx);
@@ -498,11 +573,7 @@ impl Render for ServersView {
                                         |(idx, draft)| {
                                             let is_sel = self.selected_idx == Some(idx);
                                             let label = draft.display_label(lang);
-                                            let addr = if draft.host.is_empty() {
-                                                t!(lang, "servers.address_not_set").to_string()
-                                            } else {
-                                                format!("{}:{}", draft.host, draft.port_text)
-                                            };
+                                            let addr = draft.endpoint_summary(lang);
                                             div()
                                                 .id(("srv-item", idx))
                                                 .px_3()
@@ -765,13 +836,41 @@ impl Render for ServersView {
                                                     )),
                                                 ),
                                         )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_start()
+                                                .gap_3()
+                                                .child(
+                                                    div().w(px(164.)).child(field_block(
+                                                        t!(lang, "servers.field.protocol"),
+                                                        &theme,
+                                                        Select::new(&self.protocol_select)
+                                                            .disabled(self.saving),
+                                                    )),
+                                                )
+                                                .child(div().flex_1().min_w_0().child(
+                                                    if draft.is_http() {
+                                                        field_block(
+                                                            t!(lang, "servers.field.username"),
+                                                            &theme,
+                                                            Input::new(&self.username_input),
+                                                        )
+                                                    } else {
+                                                        field_block(
+                                                            t!(lang, "servers.field.cipher"),
+                                                            &theme,
+                                                            Select::new(&self.cipher_select),
+                                                        )
+                                                    },
+                                                )),
+                                        )
                                         .child(field_block(
-                                            t!(lang, "servers.field.cipher"),
-                                            &theme,
-                                            Select::new(&self.cipher_select),
-                                        ))
-                                        .child(field_block(
-                                            t!(lang, "servers.field.password"),
+                                            if draft.is_http() {
+                                                t!(lang, "servers.field.http_password")
+                                            } else {
+                                                t!(lang, "servers.field.password")
+                                            },
                                             &theme,
                                             Input::new(&self.password_input).mask_toggle(),
                                         ))
@@ -846,7 +945,53 @@ fn field_block(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_port_field;
+    use super::{AppLanguage, CipherMethod, ServerConfig, ServerDraft, parse_port_field};
+    use proxytap_tray::UpstreamProtocol;
+
+    #[test]
+    fn switching_protocol_clears_secrets_and_validates_http_inputs() {
+        let mut draft = ServerDraft::from_config(ServerConfig {
+            id: "node".into(),
+            remark: String::new(),
+            host: "proxy.example".into(),
+            port: 3128,
+            protocol: UpstreamProtocol::Shadowsocks {
+                method: CipherMethod::Aes128Gcm,
+                password: "ss-only".into(),
+            },
+        });
+        let lang = AppLanguage::En;
+        draft.set_http(true);
+        let http = draft.clone().into_server_config(lang).unwrap();
+        assert_eq!(http.port, 3128);
+        assert_eq!(
+            http.protocol,
+            UpstreamProtocol::Http {
+                username: None,
+                password: None
+            }
+        );
+        draft.protocol = UpstreamProtocol::Http {
+            username: None,
+            password: Some("http-only".into()),
+        };
+        assert!(draft.clone().into_server_config(lang).is_err());
+        draft.protocol = UpstreamProtocol::Http {
+            username: Some("a:b".into()),
+            password: None,
+        };
+        assert!(draft.clone().into_server_config(lang).is_err());
+        draft.protocol = UpstreamProtocol::Http {
+            username: Some("alice".into()),
+            password: Some("http-only".into()),
+        };
+        draft.host = "http://proxy.example:3128".into();
+        assert!(draft.clone().into_server_config(lang).is_err());
+        draft.host = "[::1]".into();
+        assert!(draft.clone().into_server_config(lang).is_ok());
+        draft.set_http(false);
+        assert!(draft.into_server_config(lang).is_err());
+    }
 
     #[test]
     fn parse_port_field_rejects_invalid_and_zero_ports() {

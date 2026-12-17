@@ -11,6 +11,47 @@ use crate::shadowsocks::{EndpointConfig, ShadowsocksError, ShadowsocksHttpServer
 use proxytap_mitm::MitmConfig;
 use proxytap_traffic::TrafficReporter;
 
+#[derive(Clone, PartialEq, Eq)]
+pub enum UpstreamEndpoint {
+    Shadowsocks(EndpointConfig),
+    Http {
+        host: String,
+        port: u16,
+        username: Option<String>,
+        password: Option<String>,
+    },
+}
+
+impl UpstreamEndpoint {
+    pub fn valid_http_host(host: &str) -> bool {
+        let host = host.trim();
+        if host.contains([':', '[', ']']) {
+            return proxytap_mitm::net_match::strip_brackets(host)
+                .parse::<std::net::Ipv6Addr>()
+                .is_ok();
+        }
+        !host.is_empty()
+            && !host.chars().any(|c| {
+                c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '@' | '\\')
+            })
+    }
+
+    pub fn valid_http_auth(user: &str, pass: &str) -> bool {
+        if user.is_empty() {
+            return pass.is_empty();
+        }
+        !user.trim().is_empty()
+            && !user.contains(':')
+            && !user.chars().chain(pass.chars()).any(char::is_control)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ListenerAction {
+    Start,
+    Switch,
+}
+
 #[derive(Debug, Clone)]
 pub struct EngineStartSpec {
     pub http_listen_addr: String,
@@ -39,6 +80,30 @@ pub enum CoreError {
 }
 
 pub trait ProxyEngine: Send + Sync {
+    /// Existing SS-only engine implementations continue to work and reject other protocols.
+    fn apply_upstream(
+        &self,
+        listen: &str,
+        port: u16,
+        endpoint: &UpstreamEndpoint,
+        action: ListenerAction,
+    ) -> Result<EngineStatus, CoreError> {
+        let UpstreamEndpoint::Shadowsocks(ss) = endpoint else {
+            return Err(ShadowsocksError::InvalidServerConfig(
+                "engine does not support HTTP upstreams".into(),
+            )
+            .into());
+        };
+        match action {
+            ListenerAction::Start => self.start(&EngineStartSpec {
+                http_listen_addr: listen.to_owned(),
+                http_port: port,
+                endpoint: ss.clone(),
+            }),
+            ListenerAction::Switch => self.switch_endpoint(listen, port, ss),
+        }
+    }
+
     fn start(&self, spec: &EngineStartSpec) -> Result<EngineStatus, CoreError>;
     fn switch_endpoint(
         &self,
@@ -129,101 +194,73 @@ impl LocalProxyEngine {
 
 impl ProxyEngine for LocalProxyEngine {
     fn start(&self, spec: &EngineStartSpec) -> Result<EngineStatus, CoreError> {
-        let _lifecycle = self
-            .lifecycle_lock
-            .lock()
-            .map_err(|_| CoreError::LockPoisoned)?;
-        let prev = {
-            let mut guard = self.running.lock().map_err(|_| CoreError::LockPoisoned)?;
-            guard.take()
-        };
-        self.stop_inner(prev);
-
-        let mitm_rt = self.current_mitm_runtime();
-        let traffic_rep = self.current_traffic_reporter();
-        let started = self.runtime.block_on(async {
-            let session_conn_cancel = CancellationToken::new();
-            let http = ShadowsocksHttpServer::start_with_mitm_and_traffic(
-                &spec.http_listen_addr,
-                spec.http_port,
-                &spec.endpoint,
-                session_conn_cancel.clone(),
-                mitm_rt,
-                traffic_rep,
-            )
-            .await
-            .map_err(CoreError::Shadowsocks)?;
-            Ok::<_, CoreError>(RunningServices {
-                http,
-                session_conn_cancel,
-            })
-        })?;
-
-        let status = EngineStatus {
-            running: true,
-            http_addr: Some(started.http.local_addr()),
-        };
-        let mut guard = self.running.lock().map_err(|_| CoreError::LockPoisoned)?;
-        *guard = Some(started);
-        Ok(status)
+        self.apply_upstream(
+            &spec.http_listen_addr,
+            spec.http_port,
+            &UpstreamEndpoint::Shadowsocks(spec.endpoint.clone()),
+            ListenerAction::Start,
+        )
     }
 
     fn switch_endpoint(
         &self,
-        http_listen_addr: &str,
-        http_port: u16,
+        listen: &str,
+        port: u16,
         endpoint: &EndpointConfig,
+    ) -> Result<EngineStatus, CoreError> {
+        self.apply_upstream(
+            listen,
+            port,
+            &UpstreamEndpoint::Shadowsocks(endpoint.clone()),
+            ListenerAction::Switch,
+        )
+    }
+
+    fn apply_upstream(
+        &self,
+        listen: &str,
+        port: u16,
+        endpoint: &UpstreamEndpoint,
+        action: ListenerAction,
     ) -> Result<EngineStatus, CoreError> {
         let _lifecycle = self
             .lifecycle_lock
             .lock()
             .map_err(|_| CoreError::LockPoisoned)?;
-        let prev = {
-            let mut guard = self.running.lock().map_err(|_| CoreError::LockPoisoned)?;
-            guard.take()
-        };
-        let Some(RunningServices {
-            http,
-            session_conn_cancel,
-        }) = prev
-        else {
-            return Err(CoreError::NotRunning);
-        };
-
-        let mitm_rt = self.current_mitm_runtime();
-        let traffic_rep = self.current_traffic_reporter();
-        let started = self.runtime.block_on(async {
-            // Stop only the listening socket so existing in-flight tunnels finish cleanly
-            // across endpoint switches; a later `stop()` cancels `session_conn_cancel` and
-            // aborts all tunnels (both pre-switch and post-switch).
-            http.shutdown_listener_only().await;
-            match ShadowsocksHttpServer::start_with_mitm_and_traffic(
-                http_listen_addr,
-                http_port,
-                endpoint,
-                session_conn_cancel.clone(),
-                mitm_rt,
-                traffic_rep,
-            )
-            .await
-            {
-                Ok(new_http) => Ok(RunningServices {
-                    http: new_http,
-                    session_conn_cancel,
-                }),
-                Err(err) => {
-                    session_conn_cancel.cancel();
-                    Err(CoreError::Shadowsocks(err))
-                }
+        let prev = self
+            .running
+            .lock()
+            .map_err(|_| CoreError::LockPoisoned)?
+            .take();
+        let session_conn_cancel = match action {
+            ListenerAction::Start => {
+                self.stop_inner(prev);
+                CancellationToken::new()
             }
-        })?;
-
+            ListenerAction::Switch => {
+                // Keep old tunnels alive across switches. A later stop cancels the entire session.
+                let prev = prev.ok_or(CoreError::NotRunning)?;
+                self.runtime.block_on(prev.http.shutdown_listener_only());
+                prev.session_conn_cancel
+            }
+        };
+        let started = self.runtime.block_on(ShadowsocksHttpServer::start_upstream(
+            listen,
+            port,
+            endpoint,
+            session_conn_cancel.clone(),
+            self.current_mitm_runtime(),
+            self.current_traffic_reporter(),
+        ));
+        let http = started.inspect_err(|_| session_conn_cancel.cancel())?;
         let status = EngineStatus {
             running: true,
-            http_addr: Some(started.http.local_addr()),
+            http_addr: Some(http.local_addr()),
         };
-        let mut guard = self.running.lock().map_err(|_| CoreError::LockPoisoned)?;
-        *guard = Some(started);
+        *self.running.lock().map_err(|_| CoreError::LockPoisoned)? = Some(RunningServices {
+            http,
+            session_conn_cancel,
+        });
         Ok(status)
     }
 

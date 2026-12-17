@@ -6,7 +6,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use tempfile::tempdir;
 
 use proxytap_tray::config::{
-    CipherMethod, Config, ConfigStore, ProxyMode, ServerConfig, parse_ss_url,
+    CipherMethod, Config, ConfigStore, ProxyMode, ServerConfig, UpstreamProtocol, parse_ss_url,
 };
 
 #[test]
@@ -19,8 +19,10 @@ fn save_and_load_roundtrip_sets_0600_permissions() {
         remark: "东京 01".to_string(),
         host: "jp1.example.com".to_string(),
         port: 8388,
-        method: CipherMethod::Aes256Gcm2022,
-        password: "secret".to_string(),
+        protocol: UpstreamProtocol::Shadowsocks {
+            method: CipherMethod::Aes256Gcm2022,
+            password: "secret".to_string(),
+        },
     };
     let cfg = Config {
         enabled: true,
@@ -76,8 +78,13 @@ fn parse_ss_url_supports_sip002_legacy_2022_ipv6_and_utf8_remarks() {
     let userinfo = URL_SAFE_NO_PAD.encode("aes-256-gcm:p@ss:word");
     let url1 = format!("ss://{userinfo}@jp1.example.com:8388#%E4%B8%9C%E4%BA%AC%2001");
     let s1 = parse_ss_url(&url1).unwrap();
-    assert_eq!(s1.method, CipherMethod::Aes256Gcm);
-    assert_eq!(s1.password, "p@ss:word");
+    assert_eq!(
+        s1.protocol,
+        UpstreamProtocol::Shadowsocks {
+            method: CipherMethod::Aes256Gcm,
+            password: "p@ss:word".into()
+        }
+    );
     assert_eq!(s1.host, "jp1.example.com");
     assert_eq!(s1.port, 8388);
     assert_eq!(s1.remark, "东京 01");
@@ -86,8 +93,13 @@ fn parse_ss_url_supports_sip002_legacy_2022_ipv6_and_utf8_remarks() {
     // 2. AEAD-2022 plaintext userinfo
     let url2 = "ss://2022-blake3-aes-256-gcm:YWJjZGVm@sg2.example.com:443#SG";
     let s2 = parse_ss_url(url2).unwrap();
-    assert_eq!(s2.method, CipherMethod::Aes256Gcm2022);
-    assert_eq!(s2.password, "YWJjZGVm");
+    assert_eq!(
+        s2.protocol,
+        UpstreamProtocol::Shadowsocks {
+            method: CipherMethod::Aes256Gcm2022,
+            password: "YWJjZGVm".into()
+        }
+    );
     assert_eq!(s2.host, "sg2.example.com");
     assert_eq!(s2.port, 443);
     assert_eq!(s2.remark, "SG");
@@ -95,8 +107,13 @@ fn parse_ss_url_supports_sip002_legacy_2022_ipv6_and_utf8_remarks() {
     // 3. Legacy full base64
     let legacy = STANDARD.encode("chacha20-ietf-poly1305:my-pass@1.2.3.4:9000");
     let s3 = parse_ss_url(&format!("ss://{legacy}#legacy")).unwrap();
-    assert_eq!(s3.method, CipherMethod::Chacha20IetfPoly1305);
-    assert_eq!(s3.password, "my-pass");
+    assert_eq!(
+        s3.protocol,
+        UpstreamProtocol::Shadowsocks {
+            method: CipherMethod::Chacha20IetfPoly1305,
+            password: "my-pass".into()
+        }
+    );
     assert_eq!(s3.host, "1.2.3.4");
     assert_eq!(s3.port, 9000);
     assert_eq!(s3.remark, "legacy");
@@ -212,4 +229,36 @@ fn corrupt_config_backups_are_unique_within_same_second_and_fail_closed_on_renam
         fs::read_to_string(store.config_path()).unwrap(),
         "{corrupt-readonly"
     );
+}
+
+#[test]
+fn mixed_http_and_legacy_ss_nodes_round_trip_without_fake_ciphers() {
+    let original = serde_json::json!({
+        "selected_server":"open",
+        "servers":[
+            {"id":"legacy","remark":"","host":"ss.example","port":8388,"method":"aes-256-gcm","password":"secret"},
+            {"id":"open","remark":"","host":"proxy.example","port":8080,"protocol":"http"},
+            {"id":"auth","remark":"corp","host":"::1","port":3128,"protocol":"http","username":"alice","password":"a:b"}
+        ]
+    });
+    let cfg: Config = serde_json::from_value(original.clone()).unwrap();
+    assert_eq!(
+        cfg.selected().unwrap().display_label(),
+        "proxy.example:8080"
+    );
+    let saved = serde_json::to_value(&cfg).unwrap();
+    assert_eq!(saved["servers"][0]["method"], "aes-256-gcm");
+    for idx in [1, 2] {
+        assert_eq!(saved["servers"][idx], original["servers"][idx]);
+    }
+    assert_eq!(serde_json::from_value::<Config>(saved).unwrap(), cfg);
+    let mut invalid = original["servers"][0].clone();
+    // Preserve support for old records with extra fields from earlier clients.
+    invalid["timeout"] = 60.into();
+    assert_eq!(
+        serde_json::from_value::<ServerConfig>(invalid.clone()).unwrap(),
+        cfg.servers[0]
+    );
+    invalid["protocol"] = "unknown".into();
+    assert!(serde_json::from_value::<ServerConfig>(invalid).is_err());
 }

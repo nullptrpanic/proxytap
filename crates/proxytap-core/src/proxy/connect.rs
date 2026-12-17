@@ -1,7 +1,12 @@
+use super::runtime::MitmRuntime;
+use shadowsocks_service::local::loadbalancing::PingBalancer;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
 use proxytap_mitm::MitmFlowContext;
-use proxytap_mitm::net_match::{normalize_host, normalize_ip, strip_brackets};
+use proxytap_mitm::net_match::{
+    is_builtin_bypass_host, normalize_host, normalize_ip, strip_brackets,
+};
 use proxytap_traffic::ProcessInfo;
 
 pub const INTERNAL_TOKEN_HEADER: &str = "x-proxytap-token";
@@ -15,7 +20,6 @@ pub(crate) const MAX_CONNECT_HEADER_BYTES: usize = 8 * 1024;
 pub(crate) const MAX_TLS_CLIENT_HELLO_RECORD_BYTES: usize = 18_432;
 pub(crate) const MAX_TLS_CLIENT_HELLO_TOTAL_BYTES: usize = 64 * 1024;
 pub(crate) const SELF_LOOP_DIAL_ERR: &str = "blocked self-loop dial to local ProxyTap listener";
-/// Caps concurrent macOS `proc_listpids` + `proc_pidinfo` scans so connection bursts never
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UpstreamHttpProxy {
@@ -24,11 +28,24 @@ pub(crate) struct UpstreamHttpProxy {
     pub(crate) basic_auth: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) enum UpstreamDialMode {
     Direct,
-    Shadowsocks,
-    HttpProxy(UpstreamHttpProxy),
+    Shadowsocks(PingBalancer),
+    HttpProxy(Arc<UpstreamHttpProxy>),
+}
+
+impl UpstreamDialMode {
+    pub(crate) fn for_host(self, host: &str, runtime: Option<&MitmRuntime>) -> Self {
+        if runtime.map_or_else(
+            || is_builtin_bypass_host(host),
+            |rt| rt.should_route_direct(host),
+        ) {
+            Self::Direct
+        } else {
+            self
+        }
+    }
 }
 
 pub(crate) struct ParsedConnect {

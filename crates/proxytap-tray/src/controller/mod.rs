@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use proxytap_core::pac::decode_gfwlist;
-use proxytap_core::{CoreError, EngineStartSpec, EngineStatus, ProxyEngine};
+use proxytap_core::{CoreError, EngineStatus, ListenerAction, ProxyEngine};
 use proxytap_daemon::SysProxyError;
 use proxytap_logger::{
     FileLogHandle, LOG_FILE_NAME, LoggerEntry, error, info, resolve_log_dir, warn,
@@ -956,55 +956,46 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
         self.engine.update_mitm_config(cfg.mitm.clone());
         self.engine
             .update_route_policy(self.build_route_policy(cfg.mode));
-        let spec = match self.build_start_spec(cfg) {
-            Ok(spec) => spec,
-            Err(err) => {
-                let stop_tp_epoch = self.rollback_after_startup_failure(&err);
-                return Err(RollbackFailure {
-                    err,
-                    stop_transparent_epoch: stop_tp_epoch,
-                });
-            }
-        };
-        if let Err(err) = self.engine.start(&spec) {
-            let ctrl_err = ControllerError::Core(err);
-            let stop_tp_epoch = self.rollback_after_startup_failure(&ctrl_err);
-            return Err(RollbackFailure {
-                err: ctrl_err,
-                stop_transparent_epoch: stop_tp_epoch,
-            });
-        }
-        Ok(())
+        self.apply_upstream_or_rollback(cfg, ListenerAction::Start)
     }
 
     fn switch_endpoint_or_rollback(&self, cfg: &Config) -> Result<(), RollbackFailure> {
         if !self.engine.status().running {
             return self.start_engine_or_rollback(cfg);
         }
-        let server = match cfg.selected() {
-            Some(server) => server,
-            None => {
-                let err = ControllerError::NoServerSelected;
-                let stop_tp_epoch = self.rollback_after_startup_failure(&err);
-                return Err(RollbackFailure {
-                    err,
-                    stop_transparent_epoch: stop_tp_epoch,
-                });
-            }
-        };
-        match self.engine.switch_endpoint(
-            &cfg.http.listen_addr,
-            cfg.http.port,
-            &server.to_endpoint(),
-        ) {
+        self.apply_upstream_or_rollback(cfg, ListenerAction::Switch)
+    }
+
+    fn apply_upstream_or_rollback(
+        &self,
+        cfg: &Config,
+        action: ListenerAction,
+    ) -> Result<(), RollbackFailure> {
+        let result = cfg
+            .selected()
+            .ok_or(ControllerError::NoServerSelected)
+            .and_then(|server| {
+                self.engine
+                    .apply_upstream(
+                        &cfg.http.listen_addr,
+                        cfg.http.port,
+                        &server.to_endpoint(),
+                        action,
+                    )
+                    .map_err(ControllerError::Core)
+            });
+        match result {
             Ok(_) => Ok(()),
-            Err(CoreError::NotRunning) => self.start_engine_or_rollback(cfg),
+            Err(ControllerError::Core(CoreError::NotRunning))
+                if action == ListenerAction::Switch =>
+            {
+                self.start_engine_or_rollback(cfg)
+            }
             Err(err) => {
-                let ctrl_err = ControllerError::Core(err);
-                let stop_tp_epoch = self.rollback_after_startup_failure(&ctrl_err);
+                let stop_transparent_epoch = self.rollback_after_startup_failure(&err);
                 Err(RollbackFailure {
-                    err: ctrl_err,
-                    stop_transparent_epoch: stop_tp_epoch,
+                    err,
+                    stop_transparent_epoch,
                 })
             }
         }
@@ -1057,14 +1048,5 @@ impl<E: ProxyEngine, B: SysProxyBackend, T: TransparentProxyBackend> TrayAppCont
             "engine start failed; rolled back to off and cleared system proxy"
         );
         stop_tp_epoch
-    }
-
-    fn build_start_spec(&self, cfg: &Config) -> Result<EngineStartSpec, ControllerError> {
-        let server = cfg.selected().ok_or(ControllerError::NoServerSelected)?;
-        Ok(EngineStartSpec {
-            http_listen_addr: cfg.http.listen_addr.clone(),
-            http_port: cfg.http.port,
-            endpoint: server.to_endpoint(),
-        })
     }
 }
