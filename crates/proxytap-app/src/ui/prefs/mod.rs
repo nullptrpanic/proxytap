@@ -514,7 +514,7 @@ impl Render for PrefsView {
         let content_el = match self.tab {
             PrefsTab::General => self.render_general_tab(lang, &theme, cx),
             PrefsTab::Http => self.render_http_tab(lang, &theme, cx),
-            PrefsTab::Pac => self.render_pac_tab(lang, &theme, cx),
+            PrefsTab::Pac => self.render_pac_tab(lang, &theme),
             PrefsTab::Transparent => self.render_transparent_tab(lang, &theme, window, cx),
             PrefsTab::Mitm => self.render_mitm_tab(lang, &theme, window, cx),
         };

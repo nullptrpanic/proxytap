@@ -16,9 +16,9 @@ use super::super::i18n::format_controller_error;
 use super::super::theme::{section_card_bg, soft_border};
 use super::super::tooltip::HoverTooltipExt;
 use super::super::window_shell::restore_window_focus;
+use super::PrefsView;
 use super::transparent::ServerSelection;
 use super::widgets::{aligned_row, settings_card, settings_page};
-use super::{PrefsTab, PrefsView};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct LanguageChoice {
@@ -483,7 +483,6 @@ impl PrefsView {
         &self,
         lang: AppLanguage,
         theme: &gpui_kit::component::Theme,
-        cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_dark = theme.is_dark();
         let last_updated_text = match &self.general.pac_last_updated {
@@ -527,62 +526,6 @@ impl PrefsView {
                                 .text_color(theme.muted_foreground)
                                 .child(last_updated_text),
                         )),
-                )
-                .child(
-                    div()
-                        .p_4()
-                        .rounded(px(12.))
-                        .border_1()
-                        .border_color(soft_border(is_dark))
-                        .bg(section_card_bg(is_dark))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_4()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.foreground)
-                                        .child(
-                                            Icon::new(gpui_kit::assets::IconName::KeyRound)
-                                                .size(px(12.))
-                                                .text_color(theme.muted_foreground),
-                                        )
-                                        .child(
-                                            div().flex_1().min_w(px(0.)).child(t!(
-                                                lang,
-                                                "prefs.pac.mitm_integration_title"
-                                            )),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(t!(lang, "prefs.pac.mitm_integration_desc")),
-                                ),
-                        )
-                        .child(
-                            div().flex_shrink_0().child(
-                                Button::new("prefs-pac-jump-mitm")
-                                    .small()
-                                    .label(t!(lang, "prefs.pac.open_mitm"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.select_tab(PrefsTab::Mitm, window, cx);
-                                    })),
-                            ),
-                        ),
                 )
             },
         )
