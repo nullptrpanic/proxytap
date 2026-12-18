@@ -2,24 +2,40 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PROFILE="debug"
-CARGO_FLAGS=()
-INSTALL=0
-NOTARIZE=0
-ARCH="arm64"
+PROFILE="release"
+INSTALL=1
+NOTARIZE=1
+if [[ "$(uname -m)" == "x86_64" ]]; then
+  ARCH="intel"
+else
+  ARCH="arm64"
+fi
 MIN_MACOS="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
+
+usage() {
+  echo "Usage: $0 [--release|--debug] [--arch arm64|intel|universal] [--notarize|--no-notarize] [--install|--no-install]"
+  echo "Defaults: --release --arch $ARCH --notarize --install"
+}
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --release)
       PROFILE="release"
-      CARGO_FLAGS+=(--release)
+      ;;
+    --debug)
+      PROFILE="debug"
       ;;
     --install)
       INSTALL=1
       ;;
+    --no-install)
+      INSTALL=0
+      ;;
     --notarize)
       NOTARIZE=1
+      ;;
+    --no-notarize)
+      NOTARIZE=0
       ;;
     --arch)
       shift
@@ -32,14 +48,23 @@ while [[ $# -gt 0 ]]; do
     --arch=*)
       ARCH="${1#*=}"
       ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
     *)
       echo "Unknown option: $1" >&2
-      echo "Usage: $0 [--release] [--arch arm64|intel|universal] [--notarize] [--install]" >&2
+      usage >&2
       exit 1
       ;;
   esac
   shift
 done
+
+CARGO_FLAGS=()
+if [[ "$PROFILE" == "release" ]]; then
+  CARGO_FLAGS+=(--release)
+fi
 
 case "$ARCH" in
   arm64|intel|universal) ;;
@@ -124,7 +149,10 @@ if [[ "$NOTARIZE" -eq 1 && "$IS_DEVELOPER_ID" -ne 1 ]]; then
 fi
 
 echo "Using signing identity: ${IDENTITY_LINE:-$IDENTITY} (Team $TEAM_ID)"
-echo "Target arch: $ARCH | MACOSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET"
+echo "Profile: $PROFILE | Target arch: $ARCH | Notarize: $NOTARIZE | Install: $INSTALL | MACOSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET"
+if [[ "$IS_DEVELOPER_ID" -eq 1 && "$NOTARIZE" -eq 0 ]]; then
+  echo "Warning: signing with Developer ID without --notarize; macOS sysextd rejects unnotarized Developer ID system extensions with Code=8 when SIP is enabled." >&2
+fi
 
 cd "$ROOT_DIR"
 
@@ -251,9 +279,11 @@ if [[ "$IS_DEVELOPER_ID" -eq 1 || "$NOTARIZE" -eq 1 ]]; then
   done
   TIMESTAMP_FLAG="--timestamp"
   cp "$APP_PROFILE" "$BUNDLE_DIR/Contents/embedded.provisionprofile"
+  chmod 644 "$BUNDLE_DIR/Contents/embedded.provisionprofile"
   APP_SIGN_EXTRA+=(--entitlements "$APP_ENTITLEMENTS")
   echo "Embedded Developer ID provisioning profile for ProxyTap.app."
   cp "$EXT_PROFILE" "$EXT_BUNDLE_DIR/Contents/embedded.provisionprofile"
+  chmod 644 "$EXT_BUNDLE_DIR/Contents/embedded.provisionprofile"
   EXT_SIGN_EXTRA+=(--entitlements "$EXT_ENTITLEMENTS")
   echo "Embedded Developer ID provisioning profile for $EXT_BUNDLE_ID.systemextension."
 fi
